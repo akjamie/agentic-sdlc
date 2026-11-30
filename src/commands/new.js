@@ -14,7 +14,7 @@ import { resolveWorkflowMode } from '../lib/config.js';
 import { ingestIntakeSources, extractIntakeContext } from '../lib/intake.js';
 import { recordEvent } from '../lib/telemetry.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
-import { triagePullRequest } from '../lib/triage.js';
+import { triagePullRequest, isBotOrSelfAuthor } from '../lib/triage.js';
 import { runLint } from './lint.js';
 
 function collectOption(val, prev = []) {
@@ -332,11 +332,6 @@ function extractOpenQuestions(clarText) {
     .filter((l) => /\[OPEN\]/i.test(l));
 }
 
-function isBotLogin(login) {
-  const s = String(login ?? '').toLowerCase();
-  return !s || s.endsWith('[bot]') || s === 'asdlc-bot' || s === 'github-actions';
-}
-
 /**
  * Spec-phase counterpart to `asdlc apply --from-pr`:
  * Pulls human answers to `[OPEN]` grill questions or Spec PR review comments without mutating
@@ -391,10 +386,11 @@ export async function syncSpecFromPr(changeId, opts = {}) {
 
   const humanThreadReplies = threads.filter((t) => {
     const comments = Array.isArray(t?.comments?.nodes) ? t.comments.nodes : (Array.isArray(t?.comments) ? t.comments : []);
-    return comments.some((c) => !isBotLogin(c?.author?.login));
+    const last = comments[comments.length - 1];
+    return Boolean(last && !isBotOrSelfAuthor(last?.author?.login));
   });
-  const humanIssueComments = issueComments.filter((c) => !isBotLogin(c?.author?.login));
-  const humanReviews = reviews.filter((r) => !isBotLogin(r?.author?.login) && String(r?.body || '').trim().length > 0);
+  const humanIssueComments = issueComments.filter((c) => !isBotOrSelfAuthor(c?.author?.login));
+  const humanReviews = reviews.filter((r) => !isBotOrSelfAuthor(r?.author?.login) && String(r?.body || '').trim().length > 0);
 
   const clarPath = path.join(cdir, 'clarifications.md');
   const clarText = exists(clarPath) ? readText(clarPath) : '';
