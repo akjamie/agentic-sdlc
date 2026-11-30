@@ -435,6 +435,7 @@ ${proposalText}
         '--target-branch', targetBranch,
         '--source-branch', currentBranch,
         '--label', `${labelPrefix},${secondaryLabel}`,
+        ...draftArgs,
       ], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
       prCreated = true;
       prUrl = out.trim();
@@ -527,7 +528,7 @@ ${proposalText}
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            title,
+            title: isDraftSpec && !title.startsWith('Draft: ') ? `Draft: ${title}` : title,
             description: body,
             source_branch: currentBranch,
             target_branch: targetBranch,

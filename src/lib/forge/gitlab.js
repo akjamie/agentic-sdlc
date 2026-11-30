@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { AsdlcError } from '../errors.js';
 import { git } from '../git.js';
-import { parseRemoteUrl } from '../../commands/pr.js';
+import { parseRemoteUrl } from '../remote.js';
 
 function defaultExec(repoRoot) {
   return (cmd, args) => spawnSync(cmd, args, {
