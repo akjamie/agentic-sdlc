@@ -332,11 +332,19 @@ export function applyGuard(changeId, opts = {}) {
         specRef: typeof opts.dispute === 'string' ? opts.dispute : null,
       });
       if (!opts.dryRun && !opts.prContext) {
-        if (plan.replyMutation) runGhGraphql(repoRoot, plan.replyMutation);
-        if (plan.shouldResolve && plan.resolveMutation) {
-          runGhGraphql(repoRoot, plan.resolveMutation);
-        } else if (plan.disputed) {
-          spawnSync('gh', ['pr', 'edit', prRef, '--add-label', 'asdlc:needs-human-arbitration'], {
+        if (plan.replyBody) {
+          runGhGraphql(repoRoot, {
+            query: 'mutation ReplyThread($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) { comment { id } } }',
+            variables: { threadId: plan.threadId, body: plan.replyBody },
+          });
+        }
+        if (plan.shouldResolve) {
+          runGhGraphql(repoRoot, {
+            query: 'mutation ResolveThread($threadId: ID!) { resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } } }',
+            variables: { threadId: plan.threadId },
+          });
+        } else if (plan.disputed && plan.escalationLabel) {
+          spawnSync('gh', ['pr', 'edit', prRef, '--add-label', plan.escalationLabel], {
             cwd: repoRoot,
             encoding: 'utf8',
             timeout: 8000,

@@ -136,17 +136,18 @@ test('Tier 3 resolution: applies Category B suggestion patch, builds GraphQL rep
     classification: { intent: 'SUGGESTION_BLOCK' },
   }, { commitSha: 'abcdef123456', summary: 'apply timeout suggestion' });
   assert.match(planB.commitMessage, /\(ref: #PRRT_sugg_1\)/);
+  assert.equal(planB.action, 'reply_and_resolve');
   assert.equal(planB.shouldResolve, true);
-  assert.equal(planB.resolveMutation.variables.threadId, 'PRRT_sugg_1');
+  assert.match(planB.replyBody, /abcdef1/);
 
   const planC = buildThreadResolutionPlan({
     id: 'PRRT_q_1',
     classification: { intent: 'INFORMATIONAL_QUESTION' },
   }, { answerBody: 'SHA256 matches content-addressable storage requirements.' });
+  assert.equal(planC.action, 'reply_only');
   assert.equal(planC.commitMessage, null);
   assert.equal(planC.shouldResolve, false);
-  assert.equal(planC.resolveMutation, null);
-  assert.match(planC.replyMutation.variables.body, /content-addressable/);
+  assert.match(planC.replyBody, /content-addressable/);
 });
 
 test('Anti-Thrashing Circuit Breaker: allows rounds 1-3 and trips cleanly on round 4 with human arbitration escalation', () => {
@@ -177,11 +178,11 @@ test('§6.2 Player != Referee: Disputed review thread cannot be auto-resolved by
     specRef: 'specs/refund/spec.md#decision-2',
   });
 
+  assert.equal(planDisputed.action, 'dispute');
   assert.equal(planDisputed.shouldResolve, false);
-  assert.equal(planDisputed.resolveMutation, null);
   assert.equal(planDisputed.disputed, true);
   assert.equal(planDisputed.escalationLabel, 'asdlc:needs-human-arbitration');
-  assert.match(planDisputed.replyMutation.variables.body, /Spec Conflict: Per approved specification `specs\/refund\/spec\.md#decision-2`/);
+  assert.match(planDisputed.replyBody, /Spec Conflict: Per approved specification `specs\/refund\/spec\.md#decision-2`/);
 });
 
 test('§6.3 computeReviewRound: parses formal review anchors and falls back to commit trailer batches', () => {
@@ -270,7 +271,7 @@ test('WP2 applyGuard --from-pr: trips Anti-Thrashing Circuit Breaker with exitCo
     assert.equal(exitDispute, 0);
     const disputeJson = JSON.parse(out);
     assert.equal(disputeJson.resolutionPlan.shouldResolve, false);
-    assert.equal(disputeJson.resolutionPlan.resolveMutation, null);
+    assert.equal(disputeJson.resolutionPlan.action, 'dispute');
   } finally {
     process.stdout.write = origOut;
     process.stderr.write = origErr;
