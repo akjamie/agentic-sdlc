@@ -306,3 +306,40 @@ test('asdlc approve: records lifecycle.transition in Single-PR mode', () => {
   }
 });
 
+test('B2 Day-1 Baseline & --report export: renders repo-level baseline on 0-archive repos with non-evaluation disclaimer and exports provenance report', () => {
+  const repo = setupTestRepo();
+  try {
+    // Seed an active in-flight change and a test-touching commit (0 archived changes)
+    const cdir = path.join(repo, 'openspec', 'changes', 'active-feat');
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'level: "L1"\nstatus: "ready_for_impl"\n');
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'test', 'sample.test.js'), 'test("ok", () => {});\n');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'add active change and test'], { cwd: repo });
+
+    const out = execFileSync(process.execPath, [bin, 'status', '--metrics', '--report', 'metrics-audit.md', '--repo-root', repo], { encoding: 'utf8' });
+    assert.match(out, /Day-1 Repository Baseline/);
+    assert.match(out, /Active In-Flight Changes\s*:\s*1/);
+    assert.match(out, /Repo Test-File Touch Ratio\s*:\s*100%/);
+    assert.match(out, /not for individual or team performance evaluation/);
+
+    const reportText = fs.readFileSync(path.join(repo, 'metrics-audit.md'), 'utf8');
+    assert.match(reportText, /# ASDLC Harness Observability Report/);
+    assert.match(reportText, /Repo Test-File Touch Ratio: 100%/);
+    assert.match(reportText, /not for individual or team performance evaluation/);
+
+    // Also verify `asdlc verify --report` emits approval provenance
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '## Why\nTest\n');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '- [x] 1.1 Done\n  - verify: `npm test` -> PASS\n');
+    try {
+      execFileSync(process.execPath, [bin, 'verify', 'active-feat', '--approved', '--skip-openspec', '--skip-external', '--report', 'verify-audit.md', '--repo-root', repo], { encoding: 'utf8', stdio: 'pipe' });
+    } catch { /* verify may exit 1 on missing spec sections, report is still emitted */ }
+    const verifyReport = fs.readFileSync(path.join(repo, 'verify-audit.md'), 'utf8');
+    assert.match(verifyReport, /# ASDLC Verification Audit Report/);
+    assert.match(verifyReport, /Approval Provenance\*\*: ci-flag \(--approved\)/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+

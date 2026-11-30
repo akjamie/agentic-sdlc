@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { exists, readText, walkFiles, listDir } from '../lib/fs.js';
+import { exists, readText, writeText, walkFiles, listDir } from '../lib/fs.js';
 import { changeDir, openspecDir, CHANGES_DIR } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { lastCommitTouching, resolveDefaultBranch } from '../lib/git.js';
@@ -7,7 +7,7 @@ import { verdictOf } from './lint.js';
 import { countUncheckedTasks } from './verify.js';
 import { log } from '../lib/log.js';
 import { resolveTopology } from '../lib/level.js';
-import { computeTeamMetrics, renderMetricsDashboard } from '../lib/telemetry.js';
+import { computeTeamMetrics, renderMetricsDashboard, renderMetricsReportMarkdown } from '../lib/telemetry.js';
 
 // "Where am I?" for a change - a read-only view of the 7 stages from the working
 // tree + git. Useful for humans and for an agent deciding the next command.
@@ -247,6 +247,11 @@ export function statusPortfolio(opts = {}) {
 export function statusMetrics(opts = {}) {
   const repoRoot = requireRepo(opts);
   const metrics = computeTeamMetrics(repoRoot, { days: opts.days ? Number(opts.days) : 30 });
+  if (opts.report) {
+    const reportPath = path.resolve(repoRoot, opts.report);
+    writeText(reportPath, renderMetricsReportMarkdown(metrics));
+    if (!opts.json) log.ok(`exported metrics report -> ${opts.report}`);
+  }
   if (opts.json) {
     jsonOut(metrics);
   } else {
@@ -263,6 +268,7 @@ export function register(program) {
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
     .option('--metrics', 'show team governance metrics & gate friction dashboard')
     .option('--days <count>', 'number of days to aggregate metrics for', '30')
+    .option('--report <path>', 'export metrics report to a Markdown file')
     .option('--repo-root <path>')
     .option('--json', 'output machine-readable JSON')
     .action((changeId, opts) => {

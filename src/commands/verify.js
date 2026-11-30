@@ -134,6 +134,26 @@ ${tableRows}
     // Fail-silent contract: Telemetry never throws or interferes with gate results
   }
 
+  if (opts.report && opts.repoRoot) {
+    const rows = processed.map((r) => `| \`${r.name}\` | ${r.status.toUpperCase()} | ${r.detail || ''} |`).join('\n');
+    const provenance = opts.approvalProvenance || (opts.approved ? 'ci-flag (--approved)' : 'local-review-md');
+    const reportMd = [
+      `# ASDLC Verification Audit Report — \`${opts.changeId || 'unknown'}\``,
+      '',
+      `- **Verdict**: ${failed === 0 ? 'PASS' : 'FAIL'} (${processed.length - failed}/${processed.length} passed)`,
+      `- **Spec SHA**: ${opts.specSha || 'N/A'}`,
+      `- **Approval Provenance**: ${provenance}`,
+      `- **Generated At**: ${new Date().toISOString()}`,
+      '',
+      '| Gate | Status | Detail |',
+      '| :--- | :--- | :--- |',
+      rows,
+      '',
+    ].join('\n');
+    writeText(path.resolve(opts.repoRoot, opts.report), reportMd);
+    if (!opts.json) log.ok(`exported verification audit report -> ${opts.report}`);
+  }
+
   if (opts.json) {
     jsonOut({
       verdict: failed === 0 ? 'PASS' : 'FAIL',
@@ -578,6 +598,8 @@ export function runVerify(changeId, opts = {}) {
     ...opts,
     repoRoot,
     changeId: slug,
+    specSha,
+    approvalProvenance: opts.approved ? 'ci-flag (--approved)' : (isCI ? 'unverified (CI)' : 'local-review-md'),
     iteration,
     startTime,
     addressedThreadIds,
@@ -599,6 +621,7 @@ export function register(program) {
     .option('--required', 'require AI verification gate to pass')
     .option('--skip-openspec', 'skip openspec validation')
     .option('--skip-external', 'skip external checks from config')
+    .option('--report <path>', 'export verification audit report to a Markdown file')
     .option('--json', 'print output in structured JSON')
     .action((changeId, opts) => {
       process.exitCode = runVerify(changeId, opts);
