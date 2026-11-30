@@ -12,8 +12,10 @@ import {
   writeGitHubStepSummary,
   computeTeamMetrics,
   renderMetricsDashboard,
+  renderMetricsReportMarkdown,
 } from '../src/lib/telemetry.js';
 import { stageImplementationChanges } from '../src/commands/pr.js';
+import { archiveChange } from '../src/commands/archive.js';
 
 const bin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'asdlc.js');
 
@@ -338,6 +340,46 @@ test('B2 Day-1 Baseline & --report export: renders repo-level baseline on 0-arch
     const verifyReport = fs.readFileSync(path.join(repo, 'verify-audit.md'), 'utf8');
     assert.match(verifyReport, /# ASDLC Verification Audit Report/);
     assert.match(verifyReport, /Approval Provenance\*\*: ci-flag \(--approved\)/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('telemetry: missing lead time renders N/A instead of 0m and archive syncs PR review rounds', () => {
+  const repo = setupTestRepo();
+  try {
+    const cdir = path.join(repo, 'openspec', 'changes', 'restore-runtime-baseline');
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'level: "L3"\nstatus: "ready_for_impl"\n');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Restore Runtime Baseline\n');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## ADDED Requirements\n### Requirement: R1\nSystem SHALL work.\n');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'seed change'], { cwd: repo });
+
+    archiveChange('restore-runtime-baseline', {
+      repoRoot: repo,
+      openspec: false,
+      graph: false,
+      agents: false,
+      fetchPrRounds: () => ({ reviewRounds: 3, escalated: false }),
+    });
+
+    const metrics = computeTeamMetrics(repo, { days: 30 });
+    assert.equal(metrics.totalTrackedChanges, 1);
+    assert.equal(metrics.convergence.counts.r3, 1);
+    assert.equal(metrics.convergence.counts.r1, 0);
+    assert.equal(metrics.convergence.r3Pct, 100);
+    assert.equal(metrics.leadTime.specP50Min, null);
+    assert.equal(metrics.leadTime.implP50Min, null);
+
+    const dashboard = renderMetricsDashboard(metrics);
+    assert.match(dashboard, /Round 3 Pass \(Converged Rd 3\)\s*:\s*100% \(1 PRs\)/);
+    assert.match(dashboard, /Stage new -> approve \(Spec Phase\):\s*N\/A/);
+    assert.match(dashboard, /Stage apply -> verify \(TDD Phase\):\s*N\/A/);
+
+    const md = renderMetricsReportMarkdown(metrics);
+    assert.match(md, /Spec Phase \(new -> approve\): N\/A/);
+    assert.match(md, /TDD Phase \(apply -> verify\): N\/A/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

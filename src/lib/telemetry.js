@@ -150,10 +150,15 @@ function getChangeGitTimestamps(repoRoot, cdirRel) {
 }
 
 function calculatePercentile(numbers, p) {
-  if (!numbers || numbers.length === 0) return 0;
+  if (!numbers || numbers.length === 0) return null;
   const sorted = [...numbers].sort((a, b) => a - b);
   const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
   return sorted[idx];
+}
+
+function formatLeadTimePair(p50, p90) {
+  if (p50 === null || p50 === undefined || p90 === null || p90 === undefined) return 'N/A';
+  return `${p50}m / ${p90}m`;
 }
 
 /**
@@ -197,10 +202,11 @@ export function computeTeamMetrics(repoRoot, { days = 30 } = {}) {
 
       // 1. Risk Tier breakdown
       const metaPath = path.join(cdir, '.openspec.yaml');
+      let meta = {};
       let lvl = 'unlevelled';
       if (exists(metaPath)) {
         try {
-          const meta = readYaml(metaPath) ?? {};
+          meta = readYaml(metaPath) ?? {};
           if (meta.level) {
             lvl = String(meta.level).toUpperCase();
           }
@@ -233,6 +239,10 @@ export function computeTeamMetrics(repoRoot, { days = 30 } = {}) {
           if (m) tApprove = new Date(m[1]).getTime();
         } catch {}
       }
+      if (!tApprove && meta?.approvedAt) {
+        const parsed = new Date(meta.approvedAt).getTime();
+        if (Number.isFinite(parsed)) tApprove = parsed;
+      }
 
       if (!tStart) {
         if (gitTimes?.earliestMs) {
@@ -253,7 +263,13 @@ export function computeTeamMetrics(repoRoot, { days = 30 } = {}) {
       }
 
       // 3. Autonomous PR convergence estimation
-      if (/asdlc:needs-human-arbitration/i.test(reviewText)) {
+      const metaRounds = Number(meta?.reviewRounds ?? meta?.reviewRound ?? 0) || 0;
+      const anchorRounds = [...reviewText.matchAll(/<!--\s*asdlc:review-round:(\d+)\s*-->/gi)]
+        .map((m) => Number(m[1]))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      const maxAnchorRound = anchorRounds.length > 0 ? Math.max(...anchorRounds) : 0;
+
+      if (meta?.escalated === true || /asdlc:needs-human-arbitration/i.test(reviewText)) {
         convergenceRounds.escalated += 1;
       } else {
         let trailerCount = (reviewText.match(/\(ref:\s*#PRRT_[^)]+\)/g) || []).length;
@@ -263,9 +279,11 @@ export function computeTeamMetrics(repoRoot, { days = 30 } = {}) {
           trailerCount = Math.max(trailerCount, commitMatches);
         } catch {}
 
-        if (trailerCount === 0) convergenceRounds.r1 += 1;
-        else if (trailerCount === 1) convergenceRounds.r2 += 1;
-        else convergenceRounds.r3 += 1;
+        const rounds = Math.max(metaRounds, maxAnchorRound, trailerCount > 0 ? trailerCount + 1 : 1);
+        if (rounds > 3) convergenceRounds.escalated += 1;
+        else if (rounds === 3) convergenceRounds.r3 += 1;
+        else if (rounds === 2) convergenceRounds.r2 += 1;
+        else convergenceRounds.r1 += 1;
       }
     }
   }
@@ -385,8 +403,8 @@ export function renderMetricsDashboard(metrics) {
   lines.push('');
 
   lines.push('3. ⏱️ Stage Lead Time (P50 / P90 via Git Provenance)');
-  lines.push(`   • Stage new -> approve (Spec Phase): ${metrics.leadTime.specP50Min}m / ${metrics.leadTime.specP90Min}m`);
-  lines.push(`   • Stage apply -> verify (TDD Phase): ${metrics.leadTime.implP50Min}m / ${metrics.leadTime.implP90Min}m`);
+  lines.push(`   • Stage new -> approve (Spec Phase): ${formatLeadTimePair(metrics.leadTime.specP50Min, metrics.leadTime.specP90Min)}`);
+  lines.push(`   • Stage apply -> verify (TDD Phase): ${formatLeadTimePair(metrics.leadTime.implP50Min, metrics.leadTime.implP90Min)}`);
   lines.push('');
 
   const l0 = metrics.riskLevels.L0 || 0;
@@ -426,8 +444,8 @@ export function renderMetricsReportMarkdown(metrics) {
     `- Human Escalated: ${metrics.convergence.escPct}% (${metrics.convergence.counts.escalated} PRs)`,
     '',
     '## Stage Lead Time (P50 / P90)',
-    `- Spec Phase (new -> approve): ${metrics.leadTime.specP50Min}m / ${metrics.leadTime.specP90Min}m`,
-    `- TDD Phase (apply -> verify): ${metrics.leadTime.implP50Min}m / ${metrics.leadTime.implP90Min}m`,
+    `- Spec Phase (new -> approve): ${formatLeadTimePair(metrics.leadTime.specP50Min, metrics.leadTime.specP90Min)}`,
+    `- TDD Phase (apply -> verify): ${formatLeadTimePair(metrics.leadTime.implP50Min, metrics.leadTime.implP90Min)}`,
     '',
     '## Risk Tier Breakdown',
     `- L0: ${metrics.riskLevels.L0 || 0} | L1: ${metrics.riskLevels.L1 || 0} | L2: ${metrics.riskLevels.L2 || 0} | L3: ${metrics.riskLevels.L3 || 0}`,

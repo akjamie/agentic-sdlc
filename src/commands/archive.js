@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { exists, readText, ensureDir, copyTree, removeDir, listDir, walkFiles } from '../lib/fs.js';
 import { changeDir, openspecDir } from '../lib/paths.js';
 import { requireRepo, toChangeSlug } from '../lib/cliutil.js';
@@ -7,6 +8,7 @@ import { runOpenspec } from '../lib/openspec.js';
 import { refreshAgents } from '../lib/agents.js';
 import { ensureFreshGraph } from '../lib/graphify.js';
 import { git } from '../lib/git.js';
+import { readYaml, writeYaml } from '../lib/yaml.js';
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { recordEvent } from '../lib/telemetry.js';
@@ -68,6 +70,52 @@ function compactChangeFallback(repoRoot, slug) {
   removeDir(cdir);
 }
 
+function resolvePrReviewRounds(repoRoot, slug, opts = {}) {
+  try {
+    if (typeof opts.fetchPrRounds === 'function') {
+      return opts.fetchPrRounds(slug, repoRoot) || null;
+    }
+    if (opts.syncPr === false) return null;
+
+    const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+    if (!remoteUrl) return null;
+
+    const raw = execFileSync(
+      'gh',
+      ['pr', 'list', '--search', slug, '--state', 'all', '--json', 'number,headRefName,body,comments,labels', '--limit', '10'],
+      { cwd: repoRoot, encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    const prs = JSON.parse(raw);
+    if (!Array.isArray(prs) || prs.length === 0) return null;
+
+    const pr = prs.find(
+      (p) =>
+        p.headRefName === slug ||
+        String(p.headRefName || '').endsWith(`/${slug}`) ||
+        String(p.body || '').includes(`\`${slug}\``),
+    );
+    if (!pr) return null;
+
+    const comments = Array.isArray(pr.comments) ? pr.comments : [];
+    const anchorRounds = comments
+      .flatMap((c) => [...String(c.body || '').matchAll(/<!--\s*asdlc:review-round:(\d+)\s*-->/gi)].map((m) => Number(m[1])))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    const aiReviewComments = comments.filter((c) => /##\s*🤖\s*AI Implementation Review/i.test(String(c.body || ''))).length;
+    const reviewRounds = Math.max(
+      anchorRounds.length > 0 ? Math.max(...anchorRounds) : 0,
+      aiReviewComments,
+    );
+    const escalated =
+      Array.isArray(pr.labels) &&
+      pr.labels.some((l) => String(l.name || l).toLowerCase() === 'asdlc:needs-human-arbitration');
+
+    if (reviewRounds === 0 && !escalated) return null;
+    return { reviewRounds: reviewRounds || 1, escalated };
+  } catch {
+    return null;
+  }
+}
+
 // Stage 7: Post-Merge Archive.
 // Compacts openspec/changes/<slug> -> openspec/changes/archive/ and syncs living specs
 // into openspec/specs/ WITHOUT polluting root README.md or routine AGENTS.md (zero merge-conflict hotspots).
@@ -76,6 +124,21 @@ export function archiveChange(changeId, opts = {}) {
   const slug = toChangeSlug(changeId);
   const cdir = changeDir(repoRoot, slug);
   if (!exists(cdir)) fail(`change '${slug}' not found`);
+
+  const metaPath = path.join(cdir, '.openspec.yaml');
+  if (exists(metaPath)) {
+    try {
+      const meta = readYaml(metaPath) ?? {};
+      if (!meta.reviewRounds) {
+        const prInfo = resolvePrReviewRounds(repoRoot, slug, opts);
+        if (prInfo && (prInfo.reviewRounds > 0 || prInfo.escalated)) {
+          if (prInfo.reviewRounds > 0) meta.reviewRounds = prInfo.reviewRounds;
+          if (prInfo.escalated) meta.escalated = true;
+          writeYaml(metaPath, meta);
+        }
+      }
+    } catch { /* fail-open */ }
+  }
 
   if (opts.openspec !== false) {
     const res = runOpenspec(['archive', slug, '--yes'], repoRoot);
