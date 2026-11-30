@@ -1,36 +1,6 @@
-/**
- * GraphQL query for fetching PR review threads, review decision, and commit anchor.
- */
-export const PULL_REQUEST_THREADS_QUERY = `
-query PullRequestReviewThreads($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      reviewDecision
-      headRefOid
-      commits(last: 1) { nodes { commit { committedDate, oid } } }
-      reviewThreads(first: 100) {
-        nodes {
-          id
-          isResolved
-          isOutdated
-          path
-          line
-          originalLine
-          comments(first: 20) {
-            nodes {
-              id
-              databaseId
-              author { login }
-              body
-              createdAt
-            }
-          }
-        }
-      }
-    }
-  }
-}
-`.trim();
+import { PULL_REQUEST_THREADS_QUERY } from './forge/github.js';
+
+export { PULL_REQUEST_THREADS_QUERY };
 
 const DEFAULT_AGENT_LOGINS = [
   'asdlc-bot',

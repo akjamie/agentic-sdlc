@@ -1,24 +1,32 @@
 import { spawnSync } from 'node:child_process';
 import { AsdlcError } from '../errors.js';
 import { git } from '../git.js';
-import { parseRemoteUrl } from '../../commands/pr.js';
+import { parseRemoteUrl } from '../remote.js';
 
 export const PULL_REQUEST_THREADS_QUERY = `
-query($owner: String!, $repo: String!, $number: Int!) {
+query PullRequestReviewThreads($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       reviewDecision
+      headRefOid
+      commits(last: 1) { nodes { commit { committedDate, oid } } }
       reviewThreads(first: 100) {
         pageInfo { hasNextPage endCursor }
         nodes {
           id
           isResolved
+          isOutdated
           path
           line
-          comments(first: 20) {
+          originalLine
+          comments(last: 20) {
+            pageInfo { hasPreviousPage }
             nodes {
+              id
+              databaseId
               author { login }
               body
+              createdAt
             }
           }
         }
@@ -48,8 +56,10 @@ function normalizeThread(t) {
   return {
     id: t?.id ?? null,
     isResolved: Boolean(t?.isResolved),
+    isOutdated: Boolean(t?.isOutdated),
     path: t?.path ?? null,
     line: t?.line ?? null,
+    originalLine: t?.originalLine ?? null,
     comments,
   };
 }
@@ -96,8 +106,8 @@ export function createGitHubAdapter({ repoRoot = null, remoteUrl = null, exec = 
 
       const gqlRes = run('gh', [
         'api', 'graphql',
-        '-F', `owner=${owner}`,
-        '-F', `repo=${repo}`,
+        '-f', `owner=${owner}`,
+        '-f', `repo=${repo}`,
         '-F', `number=${prNum}`,
         '-f', `query=${PULL_REQUEST_THREADS_QUERY}`,
       ]);
@@ -119,6 +129,14 @@ export function createGitHubAdapter({ repoRoot = null, remoteUrl = null, exec = 
         });
       }
 
+      const prNode = gqlJson?.data?.repository?.pullRequest;
+      if (!prNode) {
+        throw new AsdlcError(`PR #${prNum} not found or inaccessible on GitHub`, {
+          code: 'PR_FETCH_FAILED',
+          exitCode: 1,
+        });
+      }
+
       const viewRes = run('gh', ['pr', 'view', prRef, '--json', 'comments,reviews,reviewDecision']);
       ensureOk(viewRes, 'PR_FETCH_FAILED', `gh pr view for PR #${prRef}`);
 
@@ -132,19 +150,21 @@ export function createGitHubAdapter({ repoRoot = null, remoteUrl = null, exec = 
         });
       }
 
-      const prNode = gqlJson?.data?.repository?.pullRequest;
-      const rawThreads = prNode?.reviewThreads?.nodes || [];
-      const hasNextPage = Boolean(prNode?.reviewThreads?.pageInfo?.hasNextPage);
+      const rawThreads = prNode.reviewThreads?.nodes || [];
+      const hasNextPage = Boolean(prNode.reviewThreads?.pageInfo?.hasNextPage);
       const issueComments = Array.isArray(viewJson?.comments) ? viewJson.comments : [];
       const reviews = Array.isArray(viewJson?.reviews) ? viewJson.reviews : [];
-      const reviewDecision = prNode?.reviewDecision || viewJson?.reviewDecision || null;
+      const reviewDecision = prNode.reviewDecision || viewJson?.reviewDecision || null;
 
       const warnings = [];
       if (hasNextPage || rawThreads.length >= 100) {
         warnings.push('[WARN] GitHub reviewThreads reached the 100-thread cap; results may be truncated.');
       }
-      if (issueComments.length >= 20) {
-        warnings.push('[WARN] GitHub issueComments reached the 20-comment cap; results may be truncated.');
+      for (const t of rawThreads) {
+        const count = Array.isArray(t?.comments?.nodes) ? t.comments.nodes.length : (Array.isArray(t?.comments) ? t.comments.length : 0);
+        if (t?.comments?.pageInfo?.hasPreviousPage || count >= 20) {
+          warnings.push(`[WARN] GitHub review thread ${t?.id || 'unknown'} reached the 20-comment cap; earlier comments may be truncated.`);
+        }
       }
 
       return {
@@ -161,8 +181,8 @@ export function createGitHubAdapter({ repoRoot = null, remoteUrl = null, exec = 
       const res = run('gh', [
         'api', 'graphql',
         '-f', `query=${REPLY_THREAD_MUTATION}`,
-        '-F', `threadId=${threadId}`,
-        '-F', `body=${body}`,
+        '-f', `threadId=${threadId}`,
+        '-f', `body=${body}`,
       ]);
       ensureOk(res, 'FORGE_MUTATION_FAILED', `replyThread (${threadId})`);
       return { threadId, replied: true };
@@ -172,7 +192,7 @@ export function createGitHubAdapter({ repoRoot = null, remoteUrl = null, exec = 
       const res = run('gh', [
         'api', 'graphql',
         '-f', `query=${RESOLVE_THREAD_MUTATION}`,
-        '-F', `threadId=${threadId}`,
+        '-f', `threadId=${threadId}`,
       ]);
       ensureOk(res, 'FORGE_MUTATION_FAILED', `resolveThread (${threadId})`);
       return { threadId, resolved: true };

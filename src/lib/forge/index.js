@@ -1,6 +1,6 @@
 import { AsdlcError } from '../errors.js';
 import { git } from '../git.js';
-import { parseRemoteUrl } from '../../commands/pr.js';
+import { parseRemoteUrl } from '../remote.js';
 import { createGitHubAdapter, PULL_REQUEST_THREADS_QUERY } from './github.js';
 
 export { PULL_REQUEST_THREADS_QUERY };
