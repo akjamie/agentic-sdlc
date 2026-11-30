@@ -190,7 +190,11 @@ export function runLint(changeId, opts = {}) {
   if (exists(clarPath)) {
     const clarText = readText(clarPath);
     const unresolved = hasUnresolvedClarifications(clarText);
-    add('clarifications', unresolved ? 'fail' : 'pass', unresolved ? 'unresolved [OPEN] questions in clarifications.md' : 'all clarifications settled');
+    if (unresolved && opts.allowOpenClarifications) {
+      add('clarifications', 'pass', 'allowed in draft mode ([OPEN] questions pending on PR)');
+    } else {
+      add('clarifications', unresolved ? 'fail' : 'pass', unresolved ? 'unresolved [OPEN] questions in clarifications.md' : 'all clarifications settled');
+    }
   }
 
   // Spec-stage risk assessment: ground in artifacts and sync level/workflow mode

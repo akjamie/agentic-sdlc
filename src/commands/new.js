@@ -1,17 +1,21 @@
 import path from 'node:path';
 import { exists, readText, writeText, ensureDir } from '../lib/fs.js';
 import { changeDir, schemaAssetDir } from '../lib/paths.js';
-import { requireRepo, deriveChangeSlug, extractRequirementTerms, requireAgentRuntime } from '../lib/cliutil.js';
+import { requireRepo, deriveChangeSlug, extractRequirementTerms, requireAgentRuntime, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { ensureGraphify, ensureFreshGraph, graphifyQuery } from '../lib/graphify.js';
 import { runOpenspec } from '../lib/openspec.js';
 import { runShell } from '../lib/exec.js';
-import { fail } from '../lib/errors.js';
+import { lastCommitTouching, resolveDefaultBranch } from '../lib/git.js';
+import { fail, AsdlcError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { Option } from 'commander';
 import { inferInitialLevel } from '../lib/level.js';
 import { resolveWorkflowMode } from '../lib/config.js';
 import { ingestIntakeSources, extractIntakeContext } from '../lib/intake.js';
 import { recordEvent } from '../lib/telemetry.js';
+import { createForgeAdapter } from '../lib/forge/index.js';
+import { triagePullRequest } from '../lib/triage.js';
+import { runLint } from './lint.js';
 
 function collectOption(val, prev = []) {
   return [...prev, val];
@@ -321,6 +325,127 @@ ${intakeSectionMd}
   return slug;
 }
 
+function extractOpenQuestions(clarText) {
+  return String(clarText ?? '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /\[OPEN\]/i.test(l));
+}
+
+function isBotLogin(login) {
+  const s = String(login ?? '').toLowerCase();
+  return !s || s.endsWith('[bot]') || s === 'asdlc-bot' || s === 'github-actions';
+}
+
+/**
+ * Spec-phase counterpart to `asdlc apply --from-pr`:
+ * Pulls human answers to `[OPEN]` grill questions or Spec PR review comments without mutating
+ * the remote PR when no human reply exists (`NO_HUMAN_REPLY`, exitCode 3).
+ * Hard-blocks if the spec has already been approved (`SPEC_ALREADY_APPROVED`).
+ */
+export async function syncSpecFromPr(changeId, opts = {}) {
+  const repoRoot = requireRepo(opts);
+  const slug = toChangeSlug(changeId);
+  const cdir = changeDir(repoRoot, slug);
+  if (!exists(cdir)) {
+    fail(`change '${slug}' not found`, { code: 'CHANGE_NOT_FOUND' });
+  }
+
+  const metaPath = path.join(cdir, '.openspec.yaml');
+  const metaText = exists(metaPath) ? readText(metaPath) : '';
+  const statusMatch = metaText.match(/^\s*status:\s*['"]?([^\s'"]+)['"]?\s*$/m);
+  const shaMatch = metaText.match(/^\s*specSha:\s*['"]?([^\s'"]+)['"]?\s*$/m);
+  const branch = opts.targetBranch ?? opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
+  const locked = [`openspec/changes/${slug}/proposal.md`, `openspec/changes/${slug}/specs`];
+  const approvedSha = lastCommitTouching(repoRoot, branch, locked);
+
+  if ((statusMatch && statusMatch[1] === 'ready_for_impl') || (shaMatch && shaMatch[1]) || approvedSha) {
+    fail(`cannot sync '${slug}': spec is already approved (locked for implementation)`, {
+      code: 'SPEC_ALREADY_APPROVED',
+      exitCode: 1,
+      hint: 'Use `asdlc apply --from-pr` for implementation fixes or start a new change.',
+    });
+  }
+
+  const prRef = String(opts.fromPr || '').replace(/^#/, '');
+  const forge = opts.forge || createForgeAdapter({ repoRoot });
+
+  let fetched;
+  try {
+    fetched = await forge.fetchThreads({ pr: prRef });
+  } catch (err) {
+    if (err instanceof AsdlcError && err.code === 'PR_FETCH_FAILED') throw err;
+    throw new AsdlcError(`Failed to fetch PR #${prRef}: ${err?.message || err}`, {
+      code: 'PR_FETCH_FAILED',
+      exitCode: 1,
+    });
+  }
+
+  for (const w of fetched?.warnings || []) {
+    if (!opts.json) log.warn(w);
+  }
+
+  const threads = fetched?.threads || fetched?.reviewThreads || [];
+  const issueComments = fetched?.issueComments || [];
+  const reviews = fetched?.reviews || [];
+
+  const humanThreadReplies = threads.filter((t) => {
+    const comments = Array.isArray(t?.comments?.nodes) ? t.comments.nodes : (Array.isArray(t?.comments) ? t.comments : []);
+    return comments.some((c) => !isBotLogin(c?.author?.login));
+  });
+  const humanIssueComments = issueComments.filter((c) => !isBotLogin(c?.author?.login));
+  const humanReviews = reviews.filter((r) => !isBotLogin(r?.author?.login) && String(r?.body || '').trim().length > 0);
+
+  const clarPath = path.join(cdir, 'clarifications.md');
+  const clarText = exists(clarPath) ? readText(clarPath) : '';
+  const openQuestions = extractOpenQuestions(clarText);
+
+  const hasHumanReply = humanThreadReplies.length > 0 || humanIssueComments.length > 0 || humanReviews.length > 0;
+  if (!hasHumanReply) {
+    const pendingList = openQuestions.length > 0 ? `\n${openQuestions.map((q) => `  ${q}`).join('\n')}` : '';
+    if (!opts.json && pendingList) {
+      log.warn(`Pending [OPEN] questions awaiting human reply on PR #${prRef}:${pendingList}`);
+    }
+    throw new AsdlcError(`No human replies found on PR #${prRef}`, {
+      code: 'NO_HUMAN_REPLY',
+      exitCode: 3,
+      detail: pendingList || undefined,
+      hint: `Wait for a human reply on PR #${prRef}, then re-run \`asdlc new ${slug} --from-pr ${prRef}\`.`,
+    });
+  }
+
+  const triage = triagePullRequest({
+    reviewThreads: threads,
+    issueComments,
+    reviews,
+    reviewDecision: fetched?.reviewDecision || null,
+  });
+
+  if (!opts.dryRun && openQuestions.length === 0) {
+    const lintExit = runLint(slug, { repoRoot, json: true });
+    if (lintExit === 0) {
+      await forge.markReady({ pr: prRef });
+      await forge.addLabel({ pr: prRef, label: 'asdlc:spec-review' });
+    }
+  }
+
+  if (opts.json) {
+    jsonOut({
+      changeId: slug,
+      pr: prRef,
+      openQuestions,
+      humanReplyCount: humanThreadReplies.length + humanIssueComments.length + humanReviews.length,
+      triage,
+    });
+  } else {
+    log.ok(`[PR #${prRef}] Found ${humanThreadReplies.length + humanIssueComments.length + humanReviews.length} human reply/review item(s) for '${slug}'.`);
+    for (const c of humanIssueComments) {
+      log.info(`  [PR Comment] @${c.author?.login}: ${String(c.body || '').replace(/\s+/g, ' ').slice(0, 140)}`);
+    }
+  }
+  return 0;
+}
+
 export function register(program) {
   program
     .command('new [requirement]')
@@ -332,17 +457,29 @@ export function register(program) {
     .option('--from-issue <id>', 'external issue/ticket reference to intake (repeatable)', collectOption, [])
     .option('--ticket <id>', 'alias for --from-issue (repeatable)', collectOption, [])
     .option('--issue <id>', 'alias for --from-issue (repeatable)', collectOption, [])
+    .option('--from-pr <pr>', 'sync human grill answers / spec review comments from a PR (#N)')
     .option('--design', 'explicitly generate technical design (design.md)')
     .option('--no-design', 'skip generating technical design (design.md)')
     .option('--batch-grill', 'use batch-grill-me (present entire decision frontier in structured batches)')
     .option('--no-grill', 'skip interactive grilling interview (self-settle decisions in clarifications.md)')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--json', 'output machine-readable JSON (for --from-pr)')
     .option('--scaffold-only', 'only scaffold change directory and explore.md in terminal without an AI agent')
     .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())
     .addOption(new Option('--level <level>', 'internal governance level override (hidden)').hideHelp())
     .option('--repo-root <path>')
-    .action((requirement, opts) => {
+    .action(async (requirement, opts) => {
       requireAgentRuntime('new', opts);
+      if (opts.fromPr) {
+        if (!requirement) {
+          fail('changeId is required when using --from-pr', {
+            code: 'MISSING_CHANGE_ID',
+            hint: 'Run `asdlc new <changeId> --from-pr <pr>`',
+          });
+        }
+        process.exitCode = await syncSpecFromPr(requirement, opts);
+        return;
+      }
       newChange(requirement, opts);
     });
 }
