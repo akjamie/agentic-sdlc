@@ -275,9 +275,11 @@ test('WP4 checkToolHealth: detects missing commands and stale SKILL.md while ign
   assert.ok(drifted.drift.missingCommands.includes('asdlc-impl-review.md'));
 });
 
-test('WP3 assets/templates/asdlc-ai-review.yml: exists as opt-in template for GitHub Actions', () => {
+test('WP3 assets/templates/asdlc-ai-review.yml: exists as opt-in template for GitHub Actions and wires --approved dynamically', () => {
   const wf = fs.readFileSync(path.resolve('assets', 'templates', 'asdlc-ai-review.yml'), 'utf8');
   assert.match(wf, /asdlc:spec-review/);
   assert.match(wf, /asdlc:impl-review/);
   assert.match(wf, /asdlc verify/);
+  assert.match(wf, /reviewDecision/);
+  assert.match(wf, /--approved/);
 });

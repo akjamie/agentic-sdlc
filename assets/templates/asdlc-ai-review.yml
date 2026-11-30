@@ -3,6 +3,8 @@ name: ASDLC Governance & AI Review
 on:
   pull_request:
     types: [opened, synchronize, labeled]
+  pull_request_review:
+    types: [submitted]
 
 permissions:
   contents: read
@@ -42,7 +44,13 @@ jobs:
             asdlc lint "$CHANGE_ID"
           fi
           if echo "$LABELS" | grep -q "asdlc:impl-review"; then
-            asdlc verify "$CHANGE_ID" --protected-branch "origin/${{ github.base_ref }}"
+            APPROVED_FLAG=""
+            PR_NUM="${{ github.event.pull_request.number || github.event.review.pull_request.number }}"
+            REVIEW_DECISION=$(gh pr view "$PR_NUM" --json reviewDecision --jq '.reviewDecision' 2>/dev/null || echo "")
+            if [ "$REVIEW_DECISION" = "APPROVED" ]; then
+              APPROVED_FLAG="--approved"
+            fi
+            asdlc verify "$CHANGE_ID" --protected-branch "origin/${{ github.base_ref }}" $APPROVED_FLAG
           fi
 
       # Optional: configure repository variable ASDLC_AI_REVIEW_CMD + LLM secret to run a headless review agent

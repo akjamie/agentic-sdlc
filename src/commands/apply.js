@@ -1,5 +1,4 @@
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { Option } from 'commander';
 import { exists, readText, writeText } from '../lib/fs.js';
 import { changeDir } from '../lib/paths.js';
@@ -12,32 +11,20 @@ import { resolveWorkflowMode } from '../lib/config.js';
 import { assess } from '../assess/index.js';
 import {
   triagePullRequest,
-  PULL_REQUEST_THREADS_QUERY,
   checkAntiThrashingCircuitBreaker,
   buildThreadResolutionPlan,
 } from '../lib/triage.js';
 import { recordEvent } from '../lib/telemetry.js';
 import { generateTasksFromSpecs } from '../lib/tasks-gen.js';
+import { createForgeAdapter } from '../lib/forge/index.js';
 
-function runGhGraphql(repoRoot, mutation) {
-  return spawnSync('gh', [
-    'api', 'graphql',
-    '-f', `query=${mutation.query}`,
-    ...Object.entries(mutation.variables || {}).flatMap(([k, v]) => ['-F', `${k}=${v}`]),
-  ], { cwd: repoRoot, encoding: 'utf8', timeout: 8000 });
-}
-
-function postBreakerEscalation(repoRoot, prRef, breaker) {
-  spawnSync('gh', ['pr', 'comment', prRef, '--body', breaker.synthesisReport], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-    timeout: 8000,
-  });
-  spawnSync('gh', ['pr', 'edit', prRef, '--add-label', breaker.label], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-    timeout: 8000,
-  });
+function loadPrCommitMessages(repoRoot, branch, emitWarn) {
+  let raw = git(['log', `${branch}..HEAD`, '--format=%B'], repoRoot, { allowFail: true });
+  if (raw === null) {
+    emitWarn(`commit range '${branch}..HEAD' unavailable; falling back to last 20 commits`);
+    raw = git(['log', '-n', '20', '--format=%B'], repoRoot, { allowFail: true }) || '';
+  }
+  return raw.split(/\r?\n\r?\n/).filter(Boolean);
 }
 
 function printTriageThreads(triage, prRef) {
@@ -242,57 +229,22 @@ export function applyGuard(changeId, opts = {}) {
   if (opts.fromPr) {
     const prRef = String(opts.fromPr).replace(/^#/, '');
     const prNum = Number(prRef);
+    const forge = opts.forge || createForgeAdapter({ repoRoot });
     let prCtx = opts.prContext || null;
     if (!prCtx) {
-      let reviewThreads = [];
-      let reviewDecision = null;
-      const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true }) || '';
-      const repoMatch = remoteUrl.match(/[:/]([^/:\s]+)\/([^/:\s]+?)(?:\.git)?$/);
-      if (repoMatch && Number.isFinite(prNum) && prNum > 0) {
-        const gql = spawnSync('gh', [
-          'api', 'graphql',
-          '-F', `owner=${repoMatch[1]}`,
-          '-F', `repo=${repoMatch[2]}`,
-          '-F', `number=${prNum}`,
-          '-f', `query=${PULL_REQUEST_THREADS_QUERY}`,
-        ], { cwd: repoRoot, encoding: 'utf8', timeout: 8000 });
-        if (gql.status === 0 && gql.stdout) {
-          try {
-            const parsedGql = JSON.parse(gql.stdout);
-            const prNode = parsedGql?.data?.repository?.pullRequest;
-            reviewThreads = prNode?.reviewThreads?.nodes || [];
-            reviewDecision = prNode?.reviewDecision || null;
-          } catch {
-            // fallback to view
-          }
-        }
+      const fetched = forge.fetchThreads({ pr: prRef });
+      for (const w of fetched.warnings || []) {
+        emit(log.warn, w);
       }
-      const gh = spawnSync('gh', ['pr', 'view', prRef, '--json', 'comments,reviews,reviewDecision'], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-        timeout: 8000,
-      });
-      if (gh.status === 0 && gh.stdout) {
-        try {
-          const parsed = JSON.parse(gh.stdout);
-          prCtx = {
-            reviewThreads,
-            issueComments: parsed.comments || [],
-            reviewDecision: reviewDecision || parsed.reviewDecision || null,
-          };
-        } catch {
-          prCtx = { reviewThreads, reviewDecision };
-        }
-      } else if (reviewThreads.length > 0) {
-        prCtx = { reviewThreads, issueComments: [], reviewDecision };
-      }
+      prCtx = {
+        reviewThreads: fetched.reviewThreads || fetched.threads || [],
+        issueComments: fetched.issueComments || [],
+        reviews: fetched.reviews || [],
+        reviewDecision: fetched.reviewDecision || null,
+      };
     }
-    let commitMessages = [];
-    try {
-      const recentLog = git(['log', '-n', '20', '--format=%B'], repoRoot, { allowFail: true }) || '';
-      commitMessages = recentLog.split(/\r?\n\r?\n/).filter(Boolean);
-    } catch {}
-    const triage = triagePullRequest(prCtx || {}, { commitMessages });
+    const commitMessages = loadPrCommitMessages(repoRoot, branch, (msg) => emit(log.warn, msg));
+    const triage = triagePullRequest(prCtx, { commitMessages });
     const unresolvedThreads = [
       ...triage.actionableThreads,
       ...triage.suggestionThreads,
@@ -331,24 +283,14 @@ export function applyGuard(changeId, opts = {}) {
         disputed: Boolean(opts.dispute),
         specRef: typeof opts.dispute === 'string' ? opts.dispute : null,
       });
-      if (!opts.dryRun && !opts.prContext) {
+      if (!opts.dryRun && (!opts.prContext || opts.forge)) {
         if (plan.replyBody) {
-          runGhGraphql(repoRoot, {
-            query: 'mutation ReplyThread($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) { comment { id } } }',
-            variables: { threadId: plan.threadId, body: plan.replyBody },
-          });
+          forge.replyThread({ pr: prRef, threadId: plan.threadId, body: plan.replyBody });
         }
         if (plan.shouldResolve) {
-          runGhGraphql(repoRoot, {
-            query: 'mutation ResolveThread($threadId: ID!) { resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } } }',
-            variables: { threadId: plan.threadId },
-          });
+          forge.resolveThread({ pr: prRef, threadId: plan.threadId });
         } else if (plan.disputed && plan.escalationLabel) {
-          spawnSync('gh', ['pr', 'edit', prRef, '--add-label', plan.escalationLabel], {
-            cwd: repoRoot,
-            encoding: 'utf8',
-            timeout: 8000,
-          });
+          forge.addLabel({ pr: prRef, label: plan.escalationLabel });
         }
       }
       if (opts.json) {
@@ -362,8 +304,9 @@ export function applyGuard(changeId, opts = {}) {
     }
 
     if (breaker.tripped) {
-      if (!opts.dryRun && !opts.prContext) {
-        postBreakerEscalation(repoRoot, prRef, breaker);
+      if (!opts.dryRun && (!opts.prContext || opts.forge)) {
+        forge.postComment({ pr: prRef, body: breaker.synthesisReport });
+        forge.addLabel({ pr: prRef, label: breaker.label });
       }
       if (opts.json) {
         jsonOut({ changeId: slug, pr: prNum, triage, circuitBreaker: breaker });
