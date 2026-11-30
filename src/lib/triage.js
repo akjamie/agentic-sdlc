@@ -1,36 +1,6 @@
-/**
- * GraphQL query for fetching PR review threads, review decision, and commit anchor.
- */
-export const PULL_REQUEST_THREADS_QUERY = `
-query PullRequestReviewThreads($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      reviewDecision
-      headRefOid
-      commits(last: 1) { nodes { commit { committedDate, oid } } }
-      reviewThreads(first: 100) {
-        nodes {
-          id
-          isResolved
-          isOutdated
-          path
-          line
-          originalLine
-          comments(first: 20) {
-            nodes {
-              id
-              databaseId
-              author { login }
-              body
-              createdAt
-            }
-          }
-        }
-      }
-    }
-  }
-}
-`.trim();
+import { PULL_REQUEST_THREADS_QUERY } from './forge/github.js';
+
+export { PULL_REQUEST_THREADS_QUERY };
 
 const DEFAULT_AGENT_LOGINS = [
   'asdlc-bot',
@@ -319,8 +289,8 @@ export function applySuggestionToLines(fileContent, { startLine = null, endLine 
 
 /**
  * Tier 3 Resolution Plan:
- * Generates traceable commit trailer, GraphQL reply mutation, and optional thread resolution mutation.
- * Category C informational answers reply without committing or force-resolving the thread.
+ * Generates platform-agnostic resolution intent (commit trailer, reply body, resolve/dispute decision).
+ * Platform adapters (GitHubAdapter, GitLabAdapter, etc.) execute the actual API mutations.
  */
 export function buildThreadResolutionPlan(triagedThread, { commitSha = null, summary = '', answerBody = null, disputed = false, specRef = null } = {}) {
   const intent = triagedThread?.classification?.intent;
@@ -332,15 +302,12 @@ export function buildThreadResolutionPlan(triagedThread, { commitSha = null, sum
     const replyBody = answerBody || `Spec Conflict: ${specCitation}, requested change contradicts approved design. Escalated for human review.`;
     return {
       threadId,
+      action: 'dispute',
       commitMessage: null,
+      replyBody,
       shouldResolve: false,
       disputed: true,
       escalationLabel: 'asdlc:needs-human-arbitration',
-      replyMutation: {
-        query: 'mutation ReplyThread($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) { comment { id } } }',
-        variables: { threadId, body: replyBody },
-      },
-      resolveMutation: null,
     };
   }
 
@@ -348,13 +315,12 @@ export function buildThreadResolutionPlan(triagedThread, { commitSha = null, sum
     const replyBody = answerBody || summary || 'Answered in technical explanation above.';
     return {
       threadId,
+      action: 'reply_only',
       commitMessage: null,
+      replyBody,
       shouldResolve: false,
-      replyMutation: {
-        query: 'mutation ReplyThread($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) { comment { id } } }',
-        variables: { threadId, body: replyBody },
-      },
-      resolveMutation: null,
+      disputed: false,
+      escalationLabel: null,
     };
   }
 
@@ -365,16 +331,12 @@ export function buildThreadResolutionPlan(triagedThread, { commitSha = null, sum
 
   return {
     threadId,
+    action: 'reply_and_resolve',
     commitMessage,
+    replyBody,
     shouldResolve: true,
-    replyMutation: {
-      query: 'mutation ReplyThread($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) { comment { id } } }',
-      variables: { threadId, body: replyBody },
-    },
-    resolveMutation: {
-      query: 'mutation ResolveThread($threadId: ID!) { resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } } }',
-      variables: { threadId },
-    },
+    disputed: false,
+    escalationLabel: null,
   };
 }
 
