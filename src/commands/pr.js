@@ -106,7 +106,30 @@ export const ASDLC_LABELS = {
     color: '0e8a16',
     description: 'Agentic SDLC: Verified implementation',
   },
+  'asdlc:needs-grill': {
+    color: 'fbca04',
+    description: 'Agentic SDLC: Draft Spec PR awaiting async grill answers',
+  },
 };
+
+export function ensureGitLabLabels(repoRoot, remoteInfo, labelNames = Object.keys(ASDLC_LABELS)) {
+  if (!remoteInfo?.isGitLab || !remoteInfo.repoPath) return;
+  for (const name of labelNames) {
+    const meta = ASDLC_LABELS[name];
+    if (!meta) continue;
+    try {
+      execFileSync('glab', [
+        'api', '-X', 'POST',
+        `projects/${encodeURIComponent(remoteInfo.repoPath)}/labels`,
+        '-f', `name=${name}`,
+        '-f', `color=#${meta.color}`,
+        '-f', `description=${meta.description}`,
+      ], { cwd: repoRoot, stdio: 'ignore' });
+    } catch {
+      // ignore if glab is unavailable or label already exists
+    }
+  }
+}
 
 export function ensureRemoteLabels(repoRoot, labelNames = Object.keys(ASDLC_LABELS)) {
   for (const name of labelNames) {
@@ -325,9 +348,11 @@ ${proposalText}
   const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
   const remoteInfo = parseRemoteUrl(remoteUrl);
 
-  // Pre-provision governance labels on remote before PR creation (so gh pr create doesn't reject unknown labels)
+  // Pre-provision governance labels on remote before PR creation (so gh/glab doesn't reject unknown labels)
   if (remoteInfo?.isGitHub) {
     ensureRemoteLabels(repoRoot, labelsToApply);
+  } else if (remoteInfo?.isGitLab) {
+    ensureGitLabLabels(repoRoot, remoteInfo, labelsToApply);
   }
 
   // Attempt Tier 1: CLI (gh)
@@ -410,6 +435,7 @@ ${proposalText}
         '--target-branch', targetBranch,
         '--source-branch', currentBranch,
         '--label', `${labelPrefix},${secondaryLabel}`,
+        ...draftArgs,
       ], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
       prCreated = true;
       prUrl = out.trim();
@@ -502,7 +528,7 @@ ${proposalText}
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            title,
+            title: isDraftSpec && !title.startsWith('Draft: ') ? `Draft: ${title}` : title,
             description: body,
             source_branch: currentBranch,
             target_branch: targetBranch,
