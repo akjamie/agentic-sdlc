@@ -191,9 +191,13 @@ export async function createPR(changeId, targetBranch, opts = {}) {
   }
 
   const isSpec = prType === 'spec';
-  const labelPrefix = isSpec ? 'asdlc:spec-review' : 'asdlc:impl-review';
+  const isDraftSpec = Boolean(opts.draft);
+  if (isDraftSpec && !isSpec) {
+    fail('--draft is only supported for Spec PRs (Stage 2/3)');
+  }
+  const labelPrefix = isSpec ? (isDraftSpec ? 'asdlc:needs-grill' : 'asdlc:spec-review') : 'asdlc:impl-review';
   const secondaryLabel = isSpec ? 'spec' : 'impl';
-  const prTypeName = isSpec ? 'Spec PR' : 'Implementation PR';
+  const prTypeName = isSpec ? (isDraftSpec ? 'Draft Spec PR' : 'Spec PR') : 'Implementation PR';
 
   // 1. Stage & commit any unstaged changes BEFORE running pre-flight gates,
   // ensuring runVerify and runLint evaluate the true, complete state being pushed.
@@ -221,11 +225,11 @@ export async function createPR(changeId, targetBranch, opts = {}) {
   // 2. Pre-flight self-check (evaluates committed HEAD vs targetBranch)
   if (isSpec) {
     log.step(`running spec lint pre-flight for ${slug}...`);
-    const lintExit = runLint(slug, { repoRoot, json: true });
+    const lintExit = runLint(slug, { repoRoot, json: true, allowOpenClarifications: isDraftSpec });
     if (lintExit !== 0) {
       fail(`spec lint failed; fix all blocking findings before opening the Spec PR (run \`asdlc lint ${slug}\`)`);
     }
-    log.ok('spec lint passed (0 blockers)');
+    log.ok(isDraftSpec ? 'spec lint passed (draft mode: [OPEN] questions deferred to PR)' : 'spec lint passed (0 blockers)');
   } else {
     log.step(`running implementation verify pre-flight for ${slug}...`);
     const verifyExit = runVerify(slug, {
@@ -327,9 +331,11 @@ ${proposalText}
   }
 
   // Attempt Tier 1: CLI (gh)
+  const draftArgs = isDraftSpec ? ['--draft'] : [];
   try {
     const out = execFileSync('gh', [
       'pr', 'create',
+      ...draftArgs,
       '--title', title,
       '--body', body,
       '--base', targetBranch,
@@ -342,6 +348,7 @@ ${proposalText}
     try {
       const out = execFileSync('gh', [
         'pr', 'create',
+        ...draftArgs,
         '--title', title,
         '--body', body,
         '--base', targetBranch,
@@ -354,6 +361,7 @@ ${proposalText}
       try {
         const out = execFileSync('gh', [
           'pr', 'create',
+          ...draftArgs,
           '--title', title,
           '--body', body,
           '--base', targetBranch,
@@ -563,6 +571,7 @@ export function register(program) {
     .command('pr <changeId> [targetBranch]')
     .description('automatically open a Spec or Implementation PR: auto-detects stage, pre-flight checks, pushes branch, and attaches labels for CI AI review')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--draft', 'open a Draft Spec PR (asdlc:needs-grill) when clarifications.md still has [OPEN] items')
     .option('--repo-root <path>')
     .action(async (changeId, targetBranch, opts) => {
       await createPR(changeId, targetBranch, opts);
