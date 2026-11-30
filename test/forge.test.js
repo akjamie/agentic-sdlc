@@ -47,6 +47,8 @@ export function runForgeContract(label, makeAdapter) {
 runForgeContract('github', (deps) => createForgeAdapter({ platform: 'github', ...deps }));
 
 test('GitHubAdapter: pullRequest: null throws PR_FETCH_FAILED, 20-comment thread warns, and @-prefixed reply uses -f', async () => {
+  const { PULL_REQUEST_THREADS_QUERY } = await import('../src/lib/forge/index.js');
+  assert.match(PULL_REQUEST_THREADS_QUERY, /comments\(last: 20\)/);
   // 1. pullRequest: null -> PR_FETCH_FAILED
   const nullPrAdapter = createForgeAdapter({
     platform: 'github',

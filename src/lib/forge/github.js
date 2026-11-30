@@ -185,6 +185,19 @@ export function createGitHubAdapter({ repoRoot = null, remoteUrl = null, exec = 
         '-f', `body=${body}`,
       ]);
       ensureOk(res, 'FORGE_MUTATION_FAILED', `replyThread (${threadId})`);
+      if (res.stdout) {
+        try {
+          const parsed = JSON.parse(res.stdout);
+          if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+            throw new AsdlcError(`replyThread (${threadId}) GraphQL error: ${parsed.errors[0]?.message || 'unknown error'}`, {
+              code: 'FORGE_MUTATION_FAILED',
+              exitCode: 1,
+            });
+          }
+        } catch (err) {
+          if (err instanceof AsdlcError) throw err;
+        }
+      }
       return { threadId, replied: true };
     },
 
@@ -195,6 +208,19 @@ export function createGitHubAdapter({ repoRoot = null, remoteUrl = null, exec = 
         '-f', `threadId=${threadId}`,
       ]);
       ensureOk(res, 'FORGE_MUTATION_FAILED', `resolveThread (${threadId})`);
+      if (res.stdout) {
+        try {
+          const parsed = JSON.parse(res.stdout);
+          if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
+            throw new AsdlcError(`resolveThread (${threadId}) GraphQL error: ${parsed.errors[0]?.message || 'unknown error'}`, {
+              code: 'FORGE_MUTATION_FAILED',
+              exitCode: 1,
+            });
+          }
+        } catch (err) {
+          if (err instanceof AsdlcError) throw err;
+        }
+      }
       return { threadId, resolved: true };
     },
 
