@@ -32,12 +32,27 @@ export function runForgeContract(label, makeAdapter) {
   });
 
   test(`ForgeAdapter contract [${label}]: reaching the 100-thread cap warns instead of silently truncating`, async () => {
-    const threads = Array.from({ length: 100 }, (_, i) => ({
-      id: `T${i}`,
-      isResolved: false,
-      comments: { nodes: [{ author: { login: 'alice' }, body: 'hi' }] },
-    }));
-    const payload = JSON.stringify({ data: { repository: { pullRequest: { reviewDecision: null, reviewThreads: { nodes: threads } } } } });
+    const payload = label === 'gitlab'
+      ? JSON.stringify(Array.from({ length: 100 }, (_, i) => ({
+          id: `disc_${i}`,
+          notes: [{ author: { username: 'alice' }, body: 'hi', resolvable: true, resolved: false, position: { new_path: 'a.js', new_line: 1 } }],
+        })))
+      : JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                reviewDecision: null,
+                reviewThreads: {
+                  nodes: Array.from({ length: 100 }, (_, i) => ({
+                    id: `T${i}`,
+                    isResolved: false,
+                    comments: { nodes: [{ author: { login: 'alice' }, body: 'hi' }] },
+                  })),
+                },
+              },
+            },
+          },
+        });
     const adapter = makeAdapter({ exec: () => ({ status: 0, stdout: payload, stderr: '' }) });
     const res = await adapter.fetchThreads({ pr: 7 });
     assert.ok(res.warnings.some((w) => /\b100\b/.test(w)), 'expected a [WARN] mentioning the 100 cap');
@@ -45,6 +60,7 @@ export function runForgeContract(label, makeAdapter) {
 }
 
 runForgeContract('github', (deps) => createForgeAdapter({ platform: 'github', ...deps }));
+runForgeContract('gitlab', (deps) => createForgeAdapter({ platform: 'gitlab', ...deps }));
 
 test('GitHubAdapter: pullRequest: null throws PR_FETCH_FAILED, 20-comment thread warns, and @-prefixed reply uses -f', async () => {
   const { PULL_REQUEST_THREADS_QUERY } = await import('../src/lib/forge/index.js');
@@ -99,4 +115,98 @@ test('GitHubAdapter: pullRequest: null throws PR_FETCH_FAILED, 20-comment thread
   const bodyIdx = args.indexOf('body=@alice fixed');
   assert.ok(bodyIdx > 0, 'expected body=@alice fixed argument');
   assert.equal(args[bodyIdx - 1], '-f', 'must pass body via -f, not -F');
+});
+
+test('B1 GitLabAdapter: resolves nested group URLs, maps MR discussions, and passes shared triage classification parity', async () => {
+  const { triagePullRequest } = await import('../src/lib/triage.js');
+  const { buildThreadResolutionPlan } = await import('../src/lib/triage.js');
+
+  const glAdapter = createForgeAdapter({
+    remoteUrl: 'https://gitlab.corp.example.com/platform/payments/core/refund-service.git',
+    exec: (cmd, args) => {
+      assert.equal(cmd, 'glab');
+      if (args[1]?.includes('/discussions')) {
+        return {
+          status: 0,
+          stdout: JSON.stringify([
+            {
+              id: 'disc_101',
+              notes: [
+                {
+                  author: { username: 'reviewer' },
+                  body: 'Please fix null check here',
+                  resolvable: true,
+                  resolved: false,
+                  position: { new_path: 'src/refund.js', new_line: 42 },
+                },
+              ],
+            },
+            {
+              id: 'disc_102',
+              notes: [
+                {
+                  author: { username: 'architect' },
+                  body: 'Why did we pick TTL 60s?',
+                  resolvable: true,
+                  resolved: false,
+                  position: { new_path: 'src/refund.js', new_line: 10 },
+                },
+              ],
+            },
+          ]),
+          stderr: '',
+        };
+      }
+      return { status: 0, stdout: JSON.stringify({ iid: 12, approved: true }), stderr: '' };
+    },
+  });
+
+  assert.equal(glAdapter.platform, 'gitlab');
+  const proj = glAdapter.resolveProject();
+  assert.equal(proj.apiBase, 'https://gitlab.corp.example.com/api/v4');
+  assert.equal(proj.projectPath, 'platform/payments/core/refund-service');
+  assert.equal(proj.encodedProject, 'platform%2Fpayments%2Fcore%2Frefund-service');
+
+  const glFetched = await glAdapter.fetchThreads({ pr: 12 });
+  assert.equal(glFetched.reviewDecision, 'APPROVED');
+  assert.equal(glFetched.threads.length, 2);
+
+  // Parity check against identical GitHub-shaped threads
+  const ghAdapter = createForgeAdapter({
+    platform: 'github',
+    exec: (cmd, args) => {
+      if (args.includes('graphql')) {
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewDecision: 'APPROVED',
+                  reviewThreads: {
+                    nodes: [
+                      { id: 'disc_101', isResolved: false, path: 'src/refund.js', line: 42, comments: { nodes: [{ author: { login: 'reviewer' }, body: 'Please fix null check here' }] } },
+                      { id: 'disc_102', isResolved: false, path: 'src/refund.js', line: 10, comments: { nodes: [{ author: { login: 'architect' }, body: 'Why did we pick TTL 60s?' }] } },
+                    ],
+                  },
+                },
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      return { status: 0, stdout: JSON.stringify({ comments: [], reviews: [], reviewDecision: 'APPROVED' }), stderr: '' };
+    },
+  });
+
+  const ghFetched = await ghAdapter.fetchThreads({ pr: 12 });
+  const glTriage = triagePullRequest(glFetched);
+  const ghTriage = triagePullRequest(ghFetched);
+  assert.equal(glTriage.actionableThreads.length, ghTriage.actionableThreads.length);
+  assert.equal(glTriage.questionThreads.length, ghTriage.questionThreads.length);
+
+  const glPlan = buildThreadResolutionPlan(glTriage.actionableThreads[0], { commitSha: 'abc1234', summary: 'fix null' });
+  const ghPlan = buildThreadResolutionPlan(ghTriage.actionableThreads[0], { commitSha: 'abc1234', summary: 'fix null' });
+  assert.deepEqual(glPlan, ghPlan);
 });
