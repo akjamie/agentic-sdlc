@@ -2,6 +2,15 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [1.13.0] - 2026-11-30
+
+### Added & Changed
+- **Platform-Agnostic ForgeAdapter & GitHubAdapter (#56 / #53)**: Extracted `src/lib/forge/index.js` and `GitHubAdapter` (`src/lib/forge/github.js`) with fail-closed GraphQL/REST error handling (`PR_FETCH_FAILED`, `FORGE_MUTATION_FAILED`), `comments(last: 20)` latest-reply lookup, 100-thread cap warnings, and shared `ForgeAdapter` contract tests (`test/forge.test.js`).
+- **Triage & CI Hardening (#57 / #51)**: Wired `GitHubAdapter` into `asdlc apply --from-pr` and `asdlc new --from-pr` with strict fail-closed fetch/mutation semantics, `${targetBranch}..HEAD` commit range with `-n 20` fallback warning, and `pull_request_review` + `--approved` wiring in `assets/templates/asdlc-ai-review.yml`.
+- **Async Spec Grill Loop & Draft Spec PRs (#58 / #52)**: Added `asdlc pr --draft` and `asdlc new --from-pr` async grill loop with distinct exit codes (`1` fetch failure vs `2` awaiting human reply), non-mutating read-only polling, and `asdlc pr` auto-ready promotion on spec lint pass.
+- **GitLabAdapter & Multi-Forge Parity (#59 / #54)**: Implemented `GitLabAdapter` (`src/lib/forge/gitlab.js`) with MR discussions mapping, nested group remote parsing (`src/lib/remote.js`), GitLab `--draft` MR support (`src/commands/pr.js`), and shared `ForgeAdapter` + triage parity contract tests.
+- **Day-1 Baseline Metrics & Audit Report Export (#60 / #55)**: Added Day-1 repository baseline metrics (with non-performance-evaluation disclaimer) to `asdlc status --metrics` and `--report <path>` audit export with human approval provenance (`--approved` vs platform query) in `asdlc verify`.
+
 ## [1.12.0] - 2026-11-26
 
 ### Added & Changed
