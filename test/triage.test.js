@@ -277,3 +277,46 @@ test('WP2 applyGuard --from-pr: trips Anti-Thrashing Circuit Breaker with exitCo
     process.stderr.write = origErr;
   }
 });
+
+test('A0 applyGuard --from-pr: fails closed with PR_FETCH_FAILED on fetch error and FORGE_MUTATION_FAILED on resolve failure', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { applyGuard } = await import('../src/commands/apply.js');
+  const { createForgeAdapter } = await import('../src/lib/forge/index.js');
+
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-a0-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+  const cdir = path.join(repo, 'openspec', 'changes', 'fix-pr');
+  fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+  fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: L1\nstatus: ready_for_impl\n');
+  fs.writeFileSync(path.join(cdir, 'tasks.md'), '- [x] 1.1 Done\n');
+  execFileSync('git', ['add', '.'], { cwd: repo });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+
+  const failingForge = createForgeAdapter({ platform: 'github', exec: () => ({ status: 1, stdout: '', stderr: 'boom' }) });
+
+  assert.throws(
+    () => applyGuard('fix-pr', { repoRoot: repo, protectedBranch: 'main', fromPr: '44', forge: failingForge, json: true }),
+    (err) => err?.code === 'PR_FETCH_FAILED' && err.exitCode !== 0
+  );
+
+  assert.throws(
+    () => applyGuard('fix-pr', {
+      repoRoot: repo,
+      protectedBranch: 'main',
+      fromPr: '44',
+      prContext: {
+        reviewDecision: 'COMMENTED',
+        reviewThreads: [{ id: 'PRRT_1', isResolved: false, comments: { nodes: [{ author: { login: 'r' }, body: 'fix this' }] } }],
+      },
+      forge: failingForge,
+      resolveThread: 'PRRT_1',
+      reply: 'done',
+    }),
+    (err) => err?.code === 'FORGE_MUTATION_FAILED' && err.exitCode !== 0
+  );
+});

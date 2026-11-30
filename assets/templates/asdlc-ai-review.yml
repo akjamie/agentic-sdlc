@@ -42,7 +42,12 @@ jobs:
             asdlc lint "$CHANGE_ID"
           fi
           if echo "$LABELS" | grep -q "asdlc:impl-review"; then
-            asdlc verify "$CHANGE_ID" --protected-branch "origin/${{ github.base_ref }}"
+            APPROVED_FLAG=""
+            REVIEW_DECISION=$(gh pr view "${{ github.event.pull_request.number }}" --json reviewDecision --jq '.reviewDecision' 2>/dev/null || echo "")
+            if [ "$REVIEW_DECISION" = "APPROVED" ]; then
+              APPROVED_FLAG="--approved"
+            fi
+            asdlc verify "$CHANGE_ID" --protected-branch "origin/${{ github.base_ref }}" $APPROVED_FLAG
           fi
 
       # Optional: configure repository variable ASDLC_AI_REVIEW_CMD + LLM secret to run a headless review agent
