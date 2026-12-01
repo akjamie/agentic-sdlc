@@ -83,7 +83,7 @@ function resolvePrReviewRounds(repoRoot, slug, opts = {}) {
     const raw = execFileSync(
       'gh',
       ['pr', 'list', '--search', slug, '--state', 'all', '--json', 'number,headRefName,body,comments,labels', '--limit', '10'],
-      { cwd: repoRoot, encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] },
+      { cwd: repoRoot, encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'] },
     );
     const prs = JSON.parse(raw);
     if (!Array.isArray(prs) || prs.length === 0) return null;
