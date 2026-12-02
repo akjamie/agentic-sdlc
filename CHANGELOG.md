@@ -2,6 +2,12 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [1.13.1] - 2026-12-01
+
+### Fixed
+- **PR Review Round Telemetry Sync (`asdlc archive`)**: `asdlc archive` now performs a fail-open lookup of associated PRs (`gh pr list`, 10s timeout) to persist `reviewRounds` and `escalated` into `.openspec.yaml`, and `computeTeamMetrics()` aggregates `.openspec.yaml` `reviewRounds`, `<!-- asdlc:review-round:N -->` anchors, and `(ref: #PRRT_...)` trailers for accurate `Autonomous PR Convergence` reporting.
+- **Missing Lead Time Display (`N/A`)**: `calculatePercentile()` returns `null` on empty sample arrays so `asdlc status --metrics` and `--report` render `N/A` instead of misleading `0m / 0m`.
+
 ## [1.13.0] - 2026-11-30
 
 ### Added & Changed

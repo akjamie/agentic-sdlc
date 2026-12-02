@@ -1,10 +1,10 @@
 # agentic-sdlc
 
 [![npm version](https://img.shields.io/npm/v/@akjamie/agentic-sdlc?color=6366f1&label=npm)](https://www.npmjs.com/package/@akjamie/agentic-sdlc)
-[![version: v1.12.0](https://img.shields.io/badge/version-v1.12.0-6366f1.svg)](package.json)
+[![version: v1.13.1](https://img.shields.io/badge/version-v1.13.1-6366f1.svg)](package.json)
 [![license: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-10b981.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.19.0-38bdf8.svg)](https://nodejs.org/)
-[![tests](https://img.shields.io/badge/tests-246%20passing-10b981.svg)](#development--verification)
+[![tests](https://img.shields.io/badge/tests-270%20passing-10b981.svg)](#development--verification)
 [![architecture](https://img.shields.io/badge/governance-L0--L3%20Adaptive%20Dual--Track-f59e0b.svg)](#adaptive-risk-tiered-governance-l0l3)
 
 > **The Intelligent Governance Engine for Autonomous AI Coding.**
@@ -65,7 +65,7 @@ flowchart TD
     subgraph FAST_TRACK ["⚡ Fast-Track: Single PR Flow"]
         T_L0 --> SP1["Direct Implementation<br/>(Spec Delta & Code Co-Located)"]
         T_L1 --> SP1
-        SP1 --> V_AUTO["Local asdlc verify<br/>12 Quality Gates"]
+        SP1 --> V_AUTO["Local asdlc verify<br/>13 Core Gates / 19 Checks"]
         V_AUTO --> PR_AUTO["Single PR to main<br/>(Supervised Human Sign-Off / Auto-Merge in auto mode)"]
     end
 
@@ -164,7 +164,7 @@ Enterprise teams rely on deterministic code, not agent compliance or prompt enth
 │ ├─ assess/    Neuro-symbolic risk evaluation & hash-chain history     │
 │ ├─ speclint/  R0–R8 BDD/AC linting & scenario coverage traceability   │
 │ ├─ graphify/  Knowledge graph & code AST topology discovery           │
-│ └─ verify/    12 deterministic & structural quality gates              │
+│ └─ verify/    13 core gates / 19 atomic checks                         │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -216,7 +216,7 @@ asdlc new "add memory cache helper with TTL eviction"
 # 2. Directly implement using the task-level TDD loop (no Spec PR or `asdlc approve` needed!)
 asdlc apply memory-cache-helper
 
-# 3. Verify locally against 12 quality gates
+# 3. Verify locally against 13 core gates (19 atomic checks)
 asdlc verify memory-cache-helper
 
 # 4. Open Single PR (co-locates spec delta and code)
@@ -290,7 +290,7 @@ CLI (--mode) > Env (ASDLC_WORKFLOW_MODE) > Repo (.sdlc/policy.yaml) > Global (~/
 | [`asdlc-pr`](assets/skills/asdlc-pr/SKILL.md) | Smart PR dispatcher: automatically handles Spec PR vs. Implementation PR. |
 | [`asdlc-approve`](assets/skills/asdlc-approve/SKILL.md) | Stamps Git `specSha` lock and truthful merge provenance upon Spec PR merge (Track A Dual-PR; waived for Track B Single-PR). |
 | [`asdlc-apply`](assets/skills/asdlc-apply/SKILL.md) | Strict task-level TDD engine (`Red -> Green -> Refactor -> Evidence -> Converge`) with PR review triage (`--from-pr`). |
-| [`asdlc-verify`](assets/skills/asdlc-verify/SKILL.md) | Pre-flight audit across 13 gates (test presence, anti-test-weakening, evidence, tamper guard, schema). |
+| [`asdlc-verify`](assets/skills/asdlc-verify/SKILL.md) | Pre-flight audit across 13 core gates / 19 atomic checks (test presence, anti-test-weakening, evidence, tamper guard, schema). |
 | [`asdlc-spec-review`](assets/skills/asdlc-spec-review/SKILL.md) | Independent review agent: 6-dimensional spec review before human lead approval. |
 | [`asdlc-impl-review`](assets/skills/asdlc-impl-review/SKILL.md) | Independent review agent: Player ≠ Referee verification with test execution and Anthropic convergence rules. |
 | [`asdlc-archive`](assets/skills/asdlc-archive/SKILL.md) | Syncs specs to living catalog, refreshes AST graph, and updates system status. |
@@ -301,9 +301,9 @@ CLI (--mode) > Env (ASDLC_WORKFLOW_MODE) > Repo (.sdlc/policy.yaml) > Global (~/
 
 ---
 
-## 🔍 What `asdlc verify` Checks (13 Local & CI Gates)
+## 🔍 What `asdlc verify` Checks (3-Layer, 13 Core Gates / 19 Atomic Checks)
 
-Every implementation diff must pass the 13 deterministic gates in `asdlc verify`:
+Every implementation diff must pass the 13 core deterministic gates (19 atomic checks across 3 layers) in `asdlc verify`:
 
 ```mermaid
 flowchart TD
@@ -356,7 +356,7 @@ asdlc pr <ID> [target-branch]      # Smart PR creator (auto-handles Spec PR vs I
 asdlc approve <ID>                 # Record approvedSha & truthful merge provenance (Track A; no-op in Single-PR)
 asdlc apply <ID> [--from-pr #<N>]  # Guarded implementation launcher (checks approvedSha & triages PR review threads)
 asdlc test <ID> [--json]           # Execute real test runners mapped to AC annotations
-asdlc verify <ID>                  # Audit diff against all 13 quality gates (including anti-test-weakening)
+asdlc verify <ID>                  # Audit diff against all 13 core gates (19 atomic checks)
 asdlc archive [<ID> | --merged]    # Post-merge compaction: sync living specs & refresh code graph
 asdlc doctor [--fix]               # 12-point toolchain & governance health check
 asdlc status [<ID> | --metrics]    # Change progress, portfolio dashboard, or 30-day team observability metrics
@@ -380,6 +380,18 @@ npm test
 # Run end-to-end multi-language simulation tests
 node --test test/simulation.test.js
 ```
+
+---
+
+---
+
+## 🔒 1.x Schema & CLI Compatibility Contract (SemVer)
+
+Within the `1.x` major release line, `@akjamie/agentic-sdlc` guarantees backward compatibility (additive-only evolution; no breaking field removals or renames) for:
+- **CLI `--json` Payloads**: `asdlc lint --json`, `asdlc verify --json`, `asdlc test --json`, `asdlc status --json`, `asdlc status --metrics --json`, and `asdlc apply --from-pr --json`.
+- **Change Metadata (`.openspec.yaml`)**: `schema`, `level`, `workflowMode`, `governanceMode`, `status`, `specSha`, `approvedAt`, `reviewRounds`, and `escalated`.
+- **Tamper-Evident Risk Ledger (`.sdlc/risk-history.jsonl`)**: Append-only SHA-256 hash-chained records (`v`, `ts`, `level`, `prevHash`, `hash`, `signals`).
+- **AI Review Payload Contract (`asdlc.review/1`)**: Formal `<!-- asdlc:review-round:<n> -->` comment anchors, `(ref: #<threadId>)` commit trailers, and `asdlc:needs-human-arbitration` escalation markers.
 
 ---
 

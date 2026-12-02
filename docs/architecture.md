@@ -98,7 +98,7 @@ src/lib/
   init.js          ← initRepo(), detectTools() (already exported)
   doctor.js        ← doctor() (already exported)
   aiprompt.js      ← buildPrompt(), intent(), extractJson()
-  portfolio.js     ← listChanges(), summarizeAll() ← NEW (missing today)
+  portfolio.js     ← listChanges(), summarizeAll()
 ```
 
 ---
@@ -124,7 +124,7 @@ export function register(program) {
 }
 ```
 
-### New CLI commands needed
+### Core CLI commands
 
 | Command | Description | Calls |
 |---|---|---|
@@ -139,9 +139,9 @@ export function register(program) {
 
 ---
 
-## Plane 3 — IDE Skills / Slash Commands (what's missing today)
+## Plane 3 — IDE Skills / Slash Commands
 
-This is the biggest gap. IDE skills are **not wrappers around CLI** — they are conversations. They:
+IDE skills are **not wrappers around CLI** — they are conversations. They:
 1. Call the CLI (via shell, reading JSON output)
 2. Interpret and explain results in context
 3. Drive multi-step flows that span human turns
