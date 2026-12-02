@@ -2,6 +2,11 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [1.13.3] - 2026-12-02
+
+### Fixed
+- **Zero-CI-Dependency L2/L3 & PR Guardrails (`src/lib/agents.js`, `src/commands/new.js`)**: Explicitly prohibited bypassing `asdlc pr` with raw `gh pr create` / `glab mr create` or bundling L2/L3 spec and implementation into a Single PR in the `AGENTS.md` routing block, and added explicit `[SPEC-ONLY PHASE]` guidance in `asdlc new` when `workflowMode !== 'single-pr'`.
+
 ## [1.13.2] - 2026-12-02
 
 ### Fixed
