@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { assess, loadRiskHistory, loadLatestAssessment, renderCheckSummary, renderPRComment, renderLabels } from '../src/assess/index.js';
 import { computeRecordHash, validateRecordSchema, validateChainInvariants } from '../src/assess/schema.js';
 import { validateAIClassificationExpectation } from '../src/assess/ai_judge.js';
+import { runVerify } from '../src/commands/verify.js';
 
 test('assess: stage new initial evaluation and hash chain generation', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-assess-test-'));
@@ -514,5 +516,70 @@ test('assess: heuristic_seed does not masquerade as V1_AI_* or false-positive on
   assert.equal(rec.risk.level, 'L0');
   assert.equal(rec.vectors.v1_intent.evaluator_mode, 'heuristic_seed');
   assert.ok(!rec.vectors.v1_intent.evidence.some((e) => e.id === 'V1_AI_API_CONTRACT_INTENT'));
+});
+
+test('assess: migration/architecture requirement mentioning tests is not misclassified as L0 test_only', () => {
+  const rec = assess({
+    stage: 'spec',
+    changeId: 'migrate-rag',
+    requirement: 'Migrate ReActAgent to LangGraph StateGraph with PostgresSaver, Qdrant RRF, Neo4j Docker Compose and verify tests pass',
+    changedFiles: [],
+    persist: false,
+  });
+
+  assert.equal(rec.vectors.v1_intent.level, 'L1');
+  assert.equal(rec.risk.level, 'L1');
+  assert.ok(!rec.vectors.v1_intent.evidence.some((e) => e.id === 'V1_AI_TEST_EVALUATION'));
+});
+
+test('assess: impl stage with no substantive files does not downgrade to L0 test_only from text', () => {
+  const rec = assess({
+    stage: 'impl',
+    changeId: 'empty-impl',
+    requirement: 'add unit tests for service',
+    changedFiles: ['openspec/changes/empty-impl/.openspec.yaml'],
+    persist: false,
+  });
+
+  assert.equal(rec.vectors.v1_intent.level, 'L1');
+  assert.equal(rec.risk.level, 'L1');
+});
+
+test('verify: local runVerify includes uncommitted working-tree docker-compose.yml and escalates L1 -> L2', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-verify-wt-'));
+  try {
+    execFileSync('git', ['init'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['branch', '-M', 'main'], { cwd: tmp, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmp, 'README.md'), '# Repo\n');
+    execFileSync('git', ['add', '.'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: tmp, stdio: 'ignore' });
+
+    const cid = 'infra-change';
+    const cdir = path.join(tmp, 'openspec', 'changes', cid);
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'level: "L1"\nworkflowMode: "single-pr"\n');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '## Why\nAdd compose service\n');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '- [x] 1.1 Done\n  - verify: `echo ok` -> PASS\n');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## ADDED Requirements\n### Requirement: R1\nSystem SHALL run.\n\n#### Scenario: S1\n- **GIVEN** ready\n- **WHEN** started\n- **THEN** runs\n- [ ] AC1: runs (test: test/ok.test.js)\n');
+    execFileSync('git', ['checkout', '-b', `feat/${cid}`], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'seed change'], { cwd: tmp, stdio: 'ignore' });
+
+    // Uncommitted working-tree infrastructure file (typical before `asdlc pr` commits)
+    fs.writeFileSync(path.join(tmp, 'docker-compose.yml'), 'services:\n  neo4j:\n    image: neo4j:5\n');
+
+    runVerify(cid, { repoRoot: tmp, skipOpenspec: true, skipExternal: true, json: true });
+    process.exitCode = 0;
+    const history = loadRiskHistory(tmp, cid);
+    const latest = history[history.length - 1];
+    assert.equal(latest.risk.level, 'L2');
+    const updatedMeta = fs.readFileSync(path.join(cdir, '.openspec.yaml'), 'utf8');
+    assert.match(updatedMeta, /level:\s*"L2"/);
+    assert.match(updatedMeta, /escalatedInImpl:\s*"true"/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 

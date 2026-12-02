@@ -10,6 +10,10 @@
 import { execSync } from 'node:child_process';
 import { CANONICAL_DESTRUCTIVE_PATTERN, isTestOrDocFile, isChangeMetadataFile, isPureTestFile, isPureL0File } from './rules/builtin.js';
 
+const DOC_INTENT_PATTERN = /(?:\b(?:docs?|documentation|readme|typo|typos|comments?|whitespace|changelog|markdown|license)\b|文档|注释|错别字|说明文档)/i;
+const TEST_INTENT_PATTERN = /(?:\b(?:unit\s+tests?|integration\s+tests?|e2e\s+tests?|test\s+suites?|test\s+cases?|tests?|testing|mocks?|fixtures?)\b|单元测试|集成测试|测试用例)/i;
+const CODE_MUTATION_OR_ARCH_PATTERN = /(?:\b(?:refactor|rewrite|redesign|migrate|migration|state\s+machine|docker\s*compose|postgres(?:ql)?|qdrant|neo4j|redis|retriever|reranker)\b|重构|重写|迁移|替换|集成|架构|数据库|状态机)|(?:\b(?:implement|build|create|replace|integrate)\b.*\b(?:api|endpoint|service|controller|router|table|database|schema|handler|pipeline|graph)\b)|(?:实现|开发|创建|新增)\b.*(?:接口|服务|路由|数据表|表结构|控制器)/i;
+
 export const AI_CLASSIFICATION_SCHEMA = {
   type: 'object',
   required: ['is_pure_test', 'is_pure_doc', 'classification', 'rationale', 'evaluator_mode'],
@@ -84,13 +88,11 @@ export function validateAIClassificationExpectation(aiOutput, { changedFiles = [
   // author-agent self-assessment CANNOT claim pure_doc / pure_test unless the requirement text
   // itself deterministically indicates test or documentation work without code/API/security intent.
   if (substantiveFiles.length === 0 && reqLower.trim() && (aiOutput.is_pure_test || aiOutput.is_pure_doc)) {
-    const hasDocSignal = /(?:\b(?:docs?|documentation|readme|typo|typos|comments?|whitespace|changelog|markdown|license)\b|文档|注释|错别字|说明文档)/i.test(reqLower);
-    const hasTestSignal = /(?:\b(?:unit\s+tests?|integration\s+tests?|e2e\s+tests?|test\s+suites?|test\s+cases?|tests?|testing|mocks?|fixtures?)\b|单元测试|集成测试|测试用例)/i.test(reqLower);
+    const hasDocSignal = DOC_INTENT_PATTERN.test(reqLower);
+    const hasTestSignal = TEST_INTENT_PATTERN.test(reqLower);
 
-    // Substantive code refactoring or implementation cannot be claimed as pure doc (e.g. "重构订单状态机并补充注释" is code, not doc)
-    const hasCodeRefactorOrMutation = /(?:\b(?:refactor|rewrite|redesign|state\s+machine)\b|重构|重写|状态机)/i.test(reqLower) ||
-      /\b(?:implement|build|create)\b.*\b(?:api|endpoint|service|controller|router|table|database|schema|handler)\b/i.test(reqLower) ||
-      /(?:实现|开发|创建|新增)\b.*(?:接口|服务|路由|数据表|表结构|控制器)/i.test(reqLower) ||
+    // Substantive code refactoring, migration, or implementation cannot be claimed as pure doc/test
+    const hasCodeRefactorOrMutation = CODE_MUTATION_OR_ARCH_PATTERN.test(reqLower) ||
       CANONICAL_DESTRUCTIVE_PATTERN.test(reqLower);
 
     // Evaluate doc claim independently (prevents truth table bypass if both is_pure_doc and is_pure_test are set)
@@ -119,7 +121,7 @@ export function validateAIClassificationExpectation(aiOutput, { changedFiles = [
  * Semantic evaluation entrypoint:
  * Grounded in Agent session reasoning, environment model hooks, or validated heuristic baseline.
  */
-export function judgeChangeSemantics({ requirement = '', changedFiles = [], repoRoot = null, agentContext = null } = {}) {
+export function judgeChangeSemantics({ requirement = '', changedFiles = [], repoRoot = null, agentContext = null, stage = 'new' } = {}) {
   const req = String(requirement || '').toLowerCase();
   const normFiles = (changedFiles || []).map((f) => f.replace(/\\/g, '/'));
 
@@ -177,12 +179,10 @@ export function judgeChangeSemantics({ requirement = '', changedFiles = [], repo
     let isPureTest = allTestFiles;
     let isPureDoc = allDocFiles;
 
-    if (substantiveFiles.length === 0 && !hasDestructiveAction) {
-      const hasDocSignal = /(?:\b(?:docs?|documentation|readme|typo|typos|comments?|whitespace|changelog|markdown|license)\b|文档|注释|错别字|说明文档)/i.test(req);
-      const hasTestSignal = /(?:\b(?:unit\s+tests?|integration\s+tests?|e2e\s+tests?|test\s+suites?|test\s+cases?|tests?|testing|mocks?|fixtures?)\b|单元测试|集成测试|测试用例)/i.test(req);
-      const hasCodeRefactorOrMutation = /(?:\b(?:refactor|rewrite|redesign|state\s+machine)\b|重构|重写|状态机)/i.test(req) ||
-        /\b(?:implement|build|create)\b.*\b(?:api|endpoint|service|controller|router|table|database|schema|handler)\b/i.test(req) ||
-        /(?:实现|开发|创建|新增)\b.*(?:接口|服务|路由|数据表|表结构|控制器)/i.test(req);
+    if (substantiveFiles.length === 0 && stage !== 'impl' && !hasDestructiveAction) {
+      const hasDocSignal = DOC_INTENT_PATTERN.test(req);
+      const hasTestSignal = TEST_INTENT_PATTERN.test(req);
+      const hasCodeRefactorOrMutation = CODE_MUTATION_OR_ARCH_PATTERN.test(req);
 
       if (hasDocSignal && !hasCodeRefactorOrMutation) {
         isPureDoc = true;

@@ -2,6 +2,13 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [1.13.2] - 2026-12-02
+
+### Fixed
+- **Working-Tree Risk Detection in `asdlc verify` (`src/commands/verify.js`)**: Local `runVerify()` now merges uncommitted/untracked working-tree changes (`git status --porcelain -uall`) with `base...head` when `head === 'HEAD'` and `!isCI`, ensuring infrastructure and production edits (e.g., `docker-compose.yml`) trigger `HARD_SUPPLY_CHAIN` (`L2`) escalation before commit.
+- **Pre-Code & `impl` Heuristic L0 Guard (`src/assess/ai_judge.js`, `src/assess/rules/builtin.js`)**: Expanded `CODE_MUTATION_OR_ARCH_PATTERN` to prevent migration/architecture/infra requirements mentioning tests from being downgraded to `L0 test_only`, prevented `stage === 'impl'` with empty substantive files from inferring `L0` from text alone, and added `compose.yml`, `pyproject.toml`, `requirements*.txt`, `poetry.lock`, and `uv.lock` to `HARD_SUPPLY_CHAIN`.
+- **Archive `gh` Timeout & GA Readiness Polish**: Increased `gh pr list` timeout in `asdlc archive` to 10s, aligned `README.md` (`13 core gates / 19 atomic checks`), documented the `1.x` SemVer compatibility contract, and synced `.agents/workflows/`.
+
 ## [1.13.1] - 2026-12-01
 
 ### Fixed

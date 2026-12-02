@@ -364,8 +364,20 @@ export function runVerify(changeId, opts = {}) {
   const { specSha, status } = metaInfo;
   const changeLevel = effLevel?.effectiveLevel || metaInfo.level || null;
 
-  const changedFiles = (git(['diff', '--name-only', '--no-renames', `${base}...${head}`], repoRoot, { allowFail: true }) ?? '')
+  const isCI = opts.ci !== undefined
+    ? Boolean(opts.ci)
+    : (opts.openingPr ? false : Boolean(process.env.CI || process.env.GITHUB_ACTIONS || process.env.GITLAB_CI));
+
+  const committedChangedFiles = (git(['diff', '--name-only', '--no-renames', `${base}...${head}`], repoRoot, { allowFail: true }) ?? '')
     .split(/\r?\n/).filter(Boolean);
+  const workingTreeFiles = (!isCI && head === 'HEAD')
+    ? (git(['status', '--porcelain', '-uall'], repoRoot, { allowFail: true }) ?? '')
+        .split(/\r?\n/)
+        .map((line) => line.slice(3).trim().replace(/^"(.*)"$/, '$1'))
+        .map((f) => (f.includes(' -> ') ? f.split(' -> ').pop().trim() : f))
+        .filter((f) => f && !f.startsWith('.sdlc/') && !f.startsWith('graphify-out/'))
+    : [];
+  const changedFiles = Array.from(new Set([...committedChangedFiles, ...workingTreeFiles]));
   const changeOnMain = changeOnRef(repoRoot, branch, slug);
 
   // Single-PR privilege applies ONLY if the change is currently L0/L1 OR legitimately entered
@@ -424,10 +436,6 @@ export function runVerify(changeId, opts = {}) {
     add('flow-state', status === 'ready_for_impl' ? 'pass' : 'fail',
       status === 'ready_for_impl' ? 'READY_FOR_IMPL' : `status is ${status ?? 'unset'} (ensure target branch is fetched, then run: asdlc approve ${changeId})`);
   }
-
-  const isCI = opts.ci !== undefined
-    ? Boolean(opts.ci)
-    : (opts.openingPr ? false : Boolean(process.env.CI || process.env.GITHUB_ACTIONS || process.env.GITLAB_CI));
 
   const assessment = assess({
     stage: 'impl',
