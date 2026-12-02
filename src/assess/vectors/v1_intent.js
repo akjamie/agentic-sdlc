@@ -1,7 +1,7 @@
 import { LEVEL_RANK, CANONICAL_DESTRUCTIVE_PATTERN } from '../rules/builtin.js';
 import { judgeChangeSemantics } from '../ai_judge.js';
 
-export function evaluateV1Intent({ requirement = '', specDelta = '', changedFiles = [], changeType = null, agentContext = null } = {}) {
+export function evaluateV1Intent({ requirement = '', specDelta = '', changedFiles = [], changeType = null, agentContext = null, stage = 'new' } = {}) {
   const req = String(requirement || '').toLowerCase();
   const evidence = [];
   const unresolved = [];
@@ -37,7 +37,7 @@ export function evaluateV1Intent({ requirement = '', specDelta = '', changedFile
   }
 
   // 2. Semantic Evaluation: Agent Native Evaluation, External LLM Classifier, or Heuristic Baseline
-  const aiJudgment = judgeChangeSemantics({ requirement: req, changedFiles, agentContext });
+  const aiJudgment = judgeChangeSemantics({ requirement: req, changedFiles, agentContext, stage });
   const evalMode = aiJudgment.evaluator_mode || 'heuristic_seed';
   const isAiMode = evalMode !== 'heuristic_seed';
 

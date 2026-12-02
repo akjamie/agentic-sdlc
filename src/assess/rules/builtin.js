@@ -153,8 +153,9 @@ export const HARD_RULES = [
     mandatory_human_review: false,
     patterns: [
       /(^|\/)(package\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$/i,
+      /(^|\/)(pyproject\.toml|poetry\.lock|uv\.lock|requirements.*\.txt)$/i,
       /(^|\/)(go\.mod|go\.sum|Cargo\.toml|Cargo\.lock|pom\.xml|build\.gradle)$/i,
-      /(^|\/)(Dockerfile.*|Containerfile.*|docker-compose.*)$/i,
+      /(^|\/)(Dockerfile.*|Containerfile.*|docker-compose.*|compose\.ya?ml)$/i,
       /(^|\/)(helm|k8s|terraform)\//i
     ],
     summary: 'Touches dependency manifests, lockfiles, containers, or infra code'
