@@ -570,7 +570,7 @@ test('verify: local runVerify includes uncommitted working-tree docker-compose.y
     // Uncommitted working-tree infrastructure file (typical before `asdlc pr` commits)
     fs.writeFileSync(path.join(tmp, 'docker-compose.yml'), 'services:\n  neo4j:\n    image: neo4j:5\n');
 
-    runVerify(cid, { repoRoot: tmp, skipOpenspec: true, skipExternal: true, json: true });
+    runVerify(cid, { repoRoot: tmp, skipOpenspec: true, skipExternal: true, json: true, ci: false });
     process.exitCode = 0;
     const history = loadRiskHistory(tmp, cid);
     const latest = history[history.length - 1];
