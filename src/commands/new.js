@@ -321,6 +321,9 @@ ${intakeSectionMd}
     level: level || null,
   }, { repoRoot });
 
+  if (workflowMode !== 'single-pr') {
+    log.info(`  ▶ [SPEC-ONLY PHASE (${level})] Do NOT write implementation code or call \`gh pr create\` / \`glab mr create\` directly. After \`asdlc lint ${slug}\`, open the Spec PR via \`asdlc pr ${slug} main\` and wait for merge before \`asdlc apply ${slug}\`.`);
+  }
   log.info(`  ▶ Run \`asdlc lint ${slug}\`.`);
   return slug;
 }

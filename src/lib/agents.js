@@ -18,10 +18,10 @@ export function hasCurrentRouting(text = '') {
 const ROUTING_BLOCK = `${ROUTING_MARKER}
 ## Agentic SDLC — Two-Track Execution Flow
 
-Everything runs through \`asdlc\` - do NOT call \`openspec ...\` directly. Check current level and mode with \`asdlc status <ID>\`.
+Everything runs through \`asdlc\` - do NOT call \`openspec ...\` directly, and do NOT bypass \`asdlc pr\` with raw \`gh pr create\` / \`glab mr create\`. Check current level and mode with \`asdlc status <ID>\`.
 
 ### 📌 Track A: High-Risk & Core Modules (L2/L3 or spec-first)
-Dual-PR lifecycle with cryptographic intent lock:
+Dual-PR lifecycle with cryptographic intent lock (**NEVER bundle spec and implementation into a Single PR**):
 1. \`asdlc new "<intent>"\` (scaffold + explore + **grill-me interview embedded**, settle \`clarifications.md\`, then author proposal/specs) -> 
 2. \`asdlc lint <ID>\` -> 3. \`asdlc pr <ID> <target>\` (Spec PR) -> 4. Human merge & \`asdlc approve <ID>\` -> 
 5. \`asdlc apply <ID>\` (TDD loop) -> 6. \`asdlc verify <ID>\` -> 7. \`asdlc pr <ID> <target>\` (Impl PR) -> 8. \`asdlc archive <ID>\`.
