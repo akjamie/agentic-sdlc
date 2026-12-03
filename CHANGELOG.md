@@ -2,6 +2,12 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [1.14.0] - 2026-12-03
+
+### Added & Changed
+- **Multi-Language PR & Spec Authoring Control (`src/lib/i18n.js`)**: Eliminated mixed English/Chinese PR summaries by defaulting `renderPRComment()` to English (`en`) and supporting 5-tier language resolution (`--lang` > `ASDLC_LANG` > `.sdlc/policy.yaml` `language` anchored on `baseRef` > `asdlc config set language` > `en` default) while preserving invariant machine anchors (`Auto-Merge DENIED`, `L0–L3`, `workflow_mode`, `implementation_review`).
+- **CLI & Agent Language Alignment (`src/commands/pr.js`, `src/commands/new.js`, `src/commands/config.js`)**: Added `--lang <lang>` to `asdlc new` and `asdlc pr`, validated `language` / `ui.language` in `asdlc config set`, and emitted `[LANGUAGE: <lang>]` authoring guidance in `asdlc new`.
+
 ## [1.13.3] - 2026-12-02
 
 ### Fixed

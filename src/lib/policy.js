@@ -18,6 +18,7 @@ export const DEFAULT_POLICY = {
   },
   rollout_mode: {},
   web_search: 'allow',
+  language: null,
 };
 
 function deepMerge(base, over) {

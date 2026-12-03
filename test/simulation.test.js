@@ -345,7 +345,7 @@ test('Simulation 10: PR Comment renders high-visibility Level and Action highlig
     requirement: 'refactor internal math helper',
     persist: false
   });
-  const l1Comment = renderPRComment(l1Rec);
+  const l1Comment = renderPRComment(l1Rec, { language: 'zh-CN' });
   assert.match(l1Comment, /最终治理等级.*L1/);
   assert.match(l1Comment, /受控单 PR 模式 \(Supervised\)/);
   assert.match(l1Comment, /需人工确认合入/);
@@ -358,7 +358,7 @@ test('Simulation 10: PR Comment renders high-visibility Level and Action highlig
     mode: 'auto',
     persist: false
   });
-  const l1AutoComment = renderPRComment(l1AutoRec);
+  const l1AutoComment = renderPRComment(l1AutoRec, { language: 'zh-CN' });
   assert.match(l1AutoComment, /最终治理等级.*L1/);
   assert.match(l1AutoComment, /AI 自动合入.*Auto-Merge Eligible/);
 
@@ -369,7 +369,7 @@ test('Simulation 10: PR Comment renders high-visibility Level and Action highlig
     transition: { direction: 'up', from_level: 'L1', to_level: 'L2' },
     governance: { workflow_mode: 'single-pr', implementation_review: 'ai+human' }
   };
-  const l2Comment = renderPRComment(l2EscalatedRec);
+  const l2Comment = renderPRComment(l2EscalatedRec, { language: 'zh-CN' });
   assert.match(l2Comment, /治理动作：实施阶段升级 · 必须人工终审/);
   assert.match(l2Comment, /自动合并已关闭.*Auto-Merge DENIED/);
   assert.match(l2Comment, /最终治理等级.*L2/);

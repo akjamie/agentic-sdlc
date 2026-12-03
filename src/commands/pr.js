@@ -12,6 +12,7 @@ import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { assess, renderLabels, renderPRComment } from '../assess/index.js';
 import { readEffectiveLevel, resolveTopology } from '../lib/level.js';
+import { resolveLanguage } from '../lib/i18n.js';
 
 const SAFE_ENV_TEMPLATE_RE = /(^|\/)\.env\.(example|sample|template|defaults|schema)$/i;
 const SENSITIVE_OR_DUMP_PATTERNS = [
@@ -332,7 +333,8 @@ ${proposalText}
     persist: false
   });
   const assessLabels = renderLabels(assessment);
-  const assessComment = renderPRComment(assessment);
+  const resolvedLang = resolveLanguage({ cliLang: opts.lang, repoRoot, baseRef: targetBranch });
+  const assessComment = renderPRComment(assessment, { language: resolvedLang });
   const labelsToApply = Array.from(new Set([labelPrefix, secondaryLabel, ...assessLabels]));
 
   body = `${body}\n\n---\n\n${assessComment}\n`;
@@ -597,6 +599,7 @@ export function register(program) {
     .command('pr <changeId> [targetBranch]')
     .description('automatically open a Spec or Implementation PR: auto-detects stage, pre-flight checks, pushes branch, and attaches labels for CI AI review')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--lang <lang>', 'PR summary language: en (default) | zh-CN')
     .option('--draft', 'open a Draft Spec PR (asdlc:needs-grill) when clarifications.md still has [OPEN] items')
     .option('--repo-root <path>')
     .action(async (changeId, targetBranch, opts) => {
