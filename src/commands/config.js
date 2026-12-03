@@ -1,4 +1,5 @@
 import { loadGlobalConfig, saveGlobalConfig, validateWorkflowMode } from '../lib/config.js';
+import { validateLanguage } from '../lib/i18n.js';
 import { log } from '../lib/log.js';
 
 function setNested(obj, keyPath, value) {
@@ -77,6 +78,9 @@ export function register(program) {
       const cfg = loadGlobalConfig();
       if (key === 'workflow_mode') {
         const validated = validateWorkflowMode(value);
+        setNested(cfg, key, validated);
+      } else if (key === 'language' || key === 'ui.language') {
+        const validated = validateLanguage(value);
         setNested(cfg, key, validated);
       } else {
         setNested(cfg, key, value);

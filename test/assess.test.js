@@ -183,9 +183,12 @@ test('render: formats check summary, PR comment, and labels correctly', () => {
   assert.match(summary, /human-review-required/);
 
   const comment = renderPRComment(mockRecord);
-  assert.match(comment, /需要人工评审 · 风险等级 L1 → L2（升级）/);
+  assert.match(comment, /Human Review Required · Risk Level L1 → L2 \(Escalated\)/);
   assert.match(comment, /API routes modified/);
   assert.match(comment, /spec-first/);
+
+  const zhComment = renderPRComment(mockRecord, { language: 'zh-CN' });
+  assert.match(zhComment, /需要人工评审 · 风险等级 L1 → L2（升级）/);
 
   const labels = renderLabels(mockRecord);
   assert.deepEqual(labels, ['asdlc:L2', 'asdlc:human-review-required', 'asdlc:escalated']);

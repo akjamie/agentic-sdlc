@@ -162,9 +162,9 @@ test('Render: PR comment banner renders Supervised Single-PR banner for L0/L1 an
     vectors: { v1_intent: { evidence: [] }, v2_security: { evidence: [] }, v3_topology: { evidence: [] } }
   };
   const commentL1 = renderPRComment(recL1Supervised);
-  assert.match(commentL1, /受控单 PR 模式 \(Supervised\)/);
-  assert.doesNotMatch(commentL1, /高风险改动 · 必须人工终审/);
-  assert.match(commentL1, /自动合并已关闭 \(Auto-Merge DENIED\)/);
+  assert.match(commentL1, /Supervised Single-PR Mode/);
+  assert.doesNotMatch(commentL1, /High-Risk Change · Human Sign-Off Required/);
+  assert.match(commentL1, /Auto-Merge DENIED/);
 
   // L2 High-Risk
   const recL2 = {
@@ -181,7 +181,7 @@ test('Render: PR comment banner renders Supervised Single-PR banner for L0/L1 an
     vectors: { v1_intent: { evidence: [] }, v2_security: { evidence: [] }, v3_topology: { evidence: [] } }
   };
   const commentL2 = renderPRComment(recL2);
-  assert.match(commentL2, /高风险改动 · 必须人工终审/);
+  assert.match(commentL2, /High-Risk Change · Human Sign-Off Required/);
 
   // L1 Auto (Autonomous)
   const recL1Auto = {
@@ -198,7 +198,7 @@ test('Render: PR comment banner renders Supervised Single-PR banner for L0/L1 an
     vectors: { v1_intent: { evidence: [] }, v2_security: { evidence: [] }, v3_topology: { evidence: [] } }
   };
   const commentAuto = renderPRComment(recL1Auto);
-  assert.match(commentAuto, /低风险改动 · AI 自动合入 \(Auto-Merge Eligible\)/);
+  assert.match(commentAuto, /Low-Risk Change · Auto-Merge Eligible/);
 
   // L1 Auto with safety override (mandatory_human_review = true)
   const recL1AutoSafetyOverride = {
@@ -216,8 +216,8 @@ test('Render: PR comment banner renders Supervised Single-PR banner for L0/L1 an
     vectors: { v1_intent: { evidence: [] }, v2_security: { evidence: [] }, v3_topology: { evidence: [] } }
   };
   const commentAutoOverride = renderPRComment(recL1AutoSafetyOverride);
-  assert.match(commentAutoOverride, /高风险改动 · 必须人工终审/);
-  assert.doesNotMatch(commentAutoOverride, /受控单 PR 模式 \(Supervised\)/);
+  assert.match(commentAutoOverride, /High-Risk Change · Human Sign-Off Required/);
+  assert.doesNotMatch(commentAutoOverride, /Supervised Single-PR Mode/);
 
   // Labels check
   const labelsSupervised = renderLabels(recL1Supervised);

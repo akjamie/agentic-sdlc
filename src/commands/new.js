@@ -11,6 +11,7 @@ import { log } from '../lib/log.js';
 import { Option } from 'commander';
 import { inferInitialLevel } from '../lib/level.js';
 import { resolveWorkflowMode } from '../lib/config.js';
+import { resolveLanguage } from '../lib/i18n.js';
 import { ingestIntakeSources, extractIntakeContext } from '../lib/intake.js';
 import { recordEvent } from '../lib/telemetry.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
@@ -321,6 +322,8 @@ ${intakeSectionMd}
     level: level || null,
   }, { repoRoot });
 
+  const resolvedLang = resolveLanguage({ cliLang: opts.lang, repoRoot });
+  log.info(`  ▶ [LANGUAGE: ${resolvedLang}] Author proposal.md, specs/**, clarifications.md, and PR prose in ${resolvedLang}.`);
   if (workflowMode !== 'single-pr') {
     log.info(`  ▶ [SPEC-ONLY PHASE (${level})] Do NOT write implementation code or call \`gh pr create\` / \`glab mr create\` directly. After \`asdlc lint ${slug}\`, open the Spec PR via \`asdlc pr ${slug} main\` and wait for merge before \`asdlc apply ${slug}\`.`);
   }
@@ -462,6 +465,7 @@ export function register(program) {
     .option('--batch-grill', 'use batch-grill-me (present entire decision frontier in structured batches)')
     .option('--no-grill', 'skip interactive grilling interview (self-settle decisions in clarifications.md)')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--lang <lang>', 'spec/PR authoring language: en (default) | zh-CN')
     .option('--json', 'output machine-readable JSON (for --from-pr)')
     .option('--scaffold-only', 'only scaffold change directory and explore.md in terminal without an AI agent')
     .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())
