@@ -117,10 +117,7 @@ shape, scenario-to-AC coverage (`R5-scenario-coverage`), and AC→test mapping. 
 For **Track A (L2 / L3 or `--mode spec-first`)**:
 
 ```bash
-git checkout -b asdlc/tech-1234
-git add openspec/changes/tech-1234 && git commit -m "spec(TECH-1234): ..."
-git push -u origin asdlc/tech-1234
-gh pr create --fill
+asdlc pr TECH-1234 main
 ```
 
 The pre-push hook triggers Jenkins (`asdlc lint`), which posts a commit status.
@@ -182,6 +179,22 @@ Executed post-merge: syncs delta specs to `openspec/specs/` without mutating roo
 asdlc status TECH-1234   # where am I in the seven stages?
 asdlc doctor             # is my environment set up correctly?
 ```
+
+## Language Control (`en` / `zh-CN`)
+
+PR governance summaries (`renderPRComment`) and agent spec-authoring guidance default to **English (`en`)** so PR descriptions never mix English headers with Chinese banners.
+
+Resolution follows a 5-tier precedence chain:
+1. **CLI flag**: `asdlc new "..." --lang zh-CN` or `asdlc pr <ID> --lang zh-CN`
+2. **Environment variable**: `ASDLC_LANG=zh-CN`
+3. **Repository policy (`.sdlc/policy.yaml`)** *(recommended for team-wide PR consistency; read from `baseRef`)*:
+   ```yaml
+   language: zh-CN   # or: en (default)
+   ```
+4. **Global user config**: `asdlc config set language zh-CN` (or `ui.language`)
+5. **Default**: `en`
+
+Machine-parsed anchors (`Auto-Merge DENIED`, `L0–L3`, `workflow_mode`, `implementation_review`, `<!-- asdlc:review-round:N -->`) remain invariant across locales.
 
 ## Spec gap handling
 
