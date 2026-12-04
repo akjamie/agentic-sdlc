@@ -75,7 +75,7 @@ export function checkTaskEvidence(tasksText) {
       if (/^\s{2,}[-*]/.test(lines[j])) block += `\n${lines[j]}`;
     }
 
-    if (/(?:verify:|test:|\(test:|\(AC\d+\)|evidence:|\[TEST\])/i.test(block)) {
+    if (/(?:verify:|verified:|evidence:|->\s*PASS\b|\[TEST\])/i.test(block)) {
       return false;
     }
     if (/\[IMPL\]/i.test(line) && hasCheckedTestTask) {

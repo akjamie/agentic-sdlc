@@ -1,6 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { isTestFile, isSourceFile, checkTestPresence, checkTaskEvidence } from '../src/lib/tdd.js';
+import { runVerify } from '../src/commands/verify.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 
 test('isTestFile: recognizes standard test directories and file patterns', () => {
   assert.equal(isTestFile('test/foo.test.js'), true);
@@ -62,4 +67,66 @@ test('checkTaskEvidence: validates completion and verification annotations', () 
 - [x] 1.1 just did something bare without AC or verify
 `;
   assert.equal(checkTaskEvidence(missingVerify).ok, false);
+
+  // Static (test: path) or (AC1) alone without [TEST] pairing or verify:/Verified:/evidence: must fail
+  const staticPathOnly = `
+# Tasks
+- [x] 1.1 Implement feature X (AC1) (test: tests/test_x.py)
+- [x] 1.2 Wire feature X (test: tests/test_x.py)
+`;
+  assert.equal(checkTaskEvidence(staticPathOnly).ok, false);
+});
+
+test('verify: auto-runs full repo regression-tests when source files change and fails if legacy tests break', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-reg-test-'));
+  try {
+    execFileSync('git', ['init'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['branch', '-M', 'main'], { cwd: tmp, stdio: 'ignore' });
+
+    // Seed repo with a package.json test script that fails on legacy regression
+    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({
+      name: 'demo-repo',
+      scripts: { test: 'node -e "process.exit(1)"' },
+    }));
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'src', 'app.js'), 'export const x = 1;\n');
+    fs.writeFileSync(path.join(tmp, 'test', 'app.test.js'), 'console.log("ok");\n');
+    execFileSync('git', ['add', '.'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: tmp, stdio: 'ignore' });
+
+    const cid = 'add-feature';
+    const cdir = path.join(tmp, 'openspec', 'changes', cid);
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'level: "L1"\nworkflowMode: "single-pr"\n');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '## Why\nAdd feature\n');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '- [x] 1.1 [TEST] Add test\n  - verify: `node test/app.test.js` -> PASS\n- [x] 1.2 [IMPL] Update app\n');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## ADDED Requirements\n### Requirement: R1\nSystem SHALL work.\n\n#### Scenario: S1\n- **GIVEN** ready\n- **WHEN** run\n- **THEN** works\n- [ ] AC1: works (test: test/app.test.js)\n');
+    execFileSync('git', ['checkout', '-b', `feat/${cid}`], { cwd: tmp, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmp, 'src', 'app.js'), 'export const x = 2;\n');
+    fs.writeFileSync(path.join(tmp, 'test', 'app.test.js'), 'console.log("new test passes");\n');
+    execFileSync('git', ['add', '.'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'feat'], { cwd: tmp, stdio: 'ignore' });
+
+    let captured = '';
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (chunk, ...args) => {
+      captured += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      return true;
+    };
+    try {
+      runVerify(cid, { repoRoot: tmp, skipOpenspec: true, json: true, ci: false });
+      process.exitCode = 0;
+    } finally {
+      process.stdout.write = origWrite;
+    }
+    const parsed = JSON.parse(captured);
+    const reg = parsed.results.find((r) => r.name === 'regression-tests');
+    assert.ok(reg, 'expected regression-tests gate to run');
+    assert.equal(reg.status, 'fail');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
