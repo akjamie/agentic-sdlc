@@ -2,7 +2,7 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
-## [1.14.1] - 2026-12-04
+## [1.15.0] - 2026-12-04
 
 ### Enhanced
 - **Auto-Detected Full Repo `regression-tests` Gate (`src/commands/verify.js`)**: When source files are modified and no custom `gates.external` override is set, `asdlc verify` now auto-detects and runs the full repository regression test suite (`npm test`, `venv`/`.venv` `python -m pytest`, `go test ./...`, `cargo test`, or `openspec/config.yaml` `test.fullCommand`) so broken legacy tests cannot slip past incremental AC checks.
