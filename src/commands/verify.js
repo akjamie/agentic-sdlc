@@ -76,6 +76,44 @@ function readExternalChecks(repoRoot, { baseRef } = {}) {
   return ext.filter((e) => e && typeof e.command === 'string').map((e) => ({ name: e.name ?? e.command, command: e.command }));
 }
 
+function detectFullRegressionRunner(repoRoot) {
+  const cfg = readYamlConfig(repoRoot);
+  const custom = cfg?.test?.fullCommand || cfg?.testing?.fullCommand;
+  if (custom && typeof custom === 'string') return custom;
+
+  const pkgPath = path.join(repoRoot, 'package.json');
+  if (exists(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readText(pkgPath));
+      if (pkg?.scripts?.test && !/no test specified/i.test(pkg.scripts.test)) {
+        return 'npm test';
+      }
+    } catch { /* ignore invalid package.json */ }
+  }
+
+  const hasPytest = exists(path.join(repoRoot, 'pytest.ini')) || exists(path.join(repoRoot, 'pyproject.toml')) || exists(path.join(repoRoot, 'tests'));
+  if (hasPytest) {
+    const venvCandidates = [
+      path.join('venv', 'Scripts', 'python.exe'),
+      path.join('.venv', 'Scripts', 'python.exe'),
+      path.join('venv', 'bin', 'python'),
+      path.join('.venv', 'bin', 'python'),
+    ];
+    for (const rel of venvCandidates) {
+      if (exists(path.join(repoRoot, rel))) {
+        return `"${path.join(repoRoot, rel)}" -m pytest`;
+      }
+    }
+    if (exists(path.join(repoRoot, 'pytest.ini')) || exists(path.join(repoRoot, 'pyproject.toml'))) {
+      return 'pytest';
+    }
+  }
+
+  if (exists(path.join(repoRoot, 'go.mod'))) return 'go test ./...';
+  if (exists(path.join(repoRoot, 'Cargo.toml'))) return 'cargo test';
+  return null;
+}
+
 function finish(results, policy, opts = {}) {
   let failed = 0;
   const processed = results.map((r) => {
@@ -576,6 +614,20 @@ export function runVerify(changeId, opts = {}) {
             testExit === 0 ? 'all spec-mapped acceptance tests passed' : detail);
         } catch (err) {
           add('acceptance-tests', 'fail', err.message);
+        }
+      }
+    }
+
+    // Full repo regression suite when source files changed and no custom external gates override it
+    if (extChecks.length === 0 && testDiff.sources.length > 0 && !opts.skipRegression) {
+      const regCmd = detectFullRegressionRunner(repoRoot);
+      if (regCmd) {
+        const regRes = runShell(regCmd, repoRoot, { env: { ...env, NODE_TEST_CONTEXT: undefined } });
+        if (regRes.status === 0) {
+          add('regression-tests', 'pass', `full suite passed (${regCmd})`);
+        } else {
+          const tail = `${regRes.stdout}${regRes.stderr}`.trim().split(/\r?\n/).filter(Boolean).slice(-3).join(' | ').slice(0, 400);
+          add('regression-tests', 'fail', tail || `exit ${regRes.status} (${regCmd})`);
         }
       }
     }
