@@ -2,6 +2,12 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [1.16.0] - 2026-12-05
+
+### Added & Fixed
+- **Structured `tasks` in `asdlc status <ID> --json` (`src/lib/tdd.js`, `src/commands/status.js`)**: Added `parseTaskItems()` and emitted additive `tasks: [{ id, text, done, verified, section }]` in `status --json` (guarded by `test/status.test.js` and `test/tdd.test.js`).
+- **Host Todo UI & Converge Re-Sync (`asdlc-apply/SKILL.md`)**: Instructed agents to send the full `.tasks` list to the host's native Todo tool (`todowrite`, `TodoWrite`, `update_steps`) with explicit status mapping (`completed` / `in_progress` / `pending`), silent fallback when `.tasks` is absent, and immediate re-sync when Converge (Type A/B) appends new tasks.
+
 ## [1.15.0] - 2026-12-04
 
 ### Enhanced
