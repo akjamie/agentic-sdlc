@@ -44,6 +44,7 @@ asdlc apply <CHANGE_ID> [--auto-pr] [--target-branch <ref>] --agent
 1. Open and read `openspec/changes/<CHANGE_ID>/tasks.md`.
 2. Inspect the spec requirements in `openspec/changes/<CHANGE_ID>/specs/**/*.md` to understand the acceptance criteria (`AC<n>`) and required test mappings (`(test: <path>)`).
 3. Identify the next unchecked task (`- [ ]`).
+4. **Sync to Host Todo UI**: Run `asdlc status <CHANGE_ID> --json` (reading `.tasks`) and immediately populate your host's native task/todo panel (`todowrite` in OpenCode, `TodoWrite` in Claude Code, `update_steps` in Antigravity) so task progress is visible in the sidebar.
 
 ### Step 3: The Task-Level TDD Loop (Per Task)
 
@@ -68,6 +69,7 @@ For every task in `tasks.md`, execute this exact 5-phase loop:
    - **Type A (Implementation error):** Write reproducing test, append fix task, remain in PR.
    - **Type B (Missing test):** Add missing test, remain in PR.
    - **Type C (Spec gap/conflict):** **STOP**. Never silently edit locked spec files (`proposal.md`, `specs/**`). Report `SPEC_GAP` to the user and approver.
+   - **Converge Todo Re-Sync:** Whenever Type A or Type B appends a new task to `tasks.md`, immediately re-sync the updated list (`asdlc status <CHANGE_ID> --json` `.tasks`) into your host's native Todo panel so newly converged tasks appear immediately.
 
 #### Phase D: Record Evidence & Check Box
 1. Under the completed task in `tasks.md`, record the test run command and output:
@@ -78,6 +80,7 @@ For every task in `tasks.md`, execute this exact 5-phase loop:
      - evidence: `npm test` -> PASS (all 35 passed)
    ```
 2. Mark the checkbox `- [x]`.
+3. Update your host Todo panel (`completed` for this task, `in_progress` for the next).
 
 ---
 
