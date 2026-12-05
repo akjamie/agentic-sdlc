@@ -5,6 +5,7 @@ import { requireRepo, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { lastCommitTouching, resolveDefaultBranch } from '../lib/git.js';
 import { verdictOf } from './lint.js';
 import { countUncheckedTasks } from './verify.js';
+import { parseTaskItems } from '../lib/tdd.js';
 import { log } from '../lib/log.js';
 import { resolveTopology } from '../lib/level.js';
 import { computeTeamMetrics, renderMetricsDashboard, renderMetricsReportMarkdown } from '../lib/telemetry.js';
@@ -39,7 +40,8 @@ export function statusChange(changeId, opts = {}) {
   const verdict = review ? verdictOf(review) : null;
   const locked = [`openspec/changes/${slug}/proposal.md`, `openspec/changes/${slug}/specs`];
   const approvedSha = lastCommitTouching(repoRoot, branch, locked);
-  const unchecked = has('tasks.md') ? countUncheckedTasks(readText(path.join(cdir, 'tasks.md'))) : null;
+  const tasksText = has('tasks.md') ? readText(path.join(cdir, 'tasks.md')) : null;
+  const unchecked = tasksText !== null ? countUncheckedTasks(tasksText) : null;
 
   const metaPath = path.join(cdir, '.openspec.yaml');
   let metaText = exists(metaPath) ? readText(metaPath) : '';
@@ -88,7 +90,8 @@ export function statusChange(changeId, opts = {}) {
         specs: specFiles.length,
         approvedSha,
         tasksComplete: unchecked === 0,
-      }
+      },
+      tasks: parseTaskItems(tasksText),
     };
     if (isSinglePr) {
       payload.mode = 'single-pr';
@@ -153,7 +156,8 @@ export function statusPortfolio(opts = {}) {
 
     const locked = [`openspec/changes/${slug}/proposal.md`, `openspec/changes/${slug}/specs`];
     const approvedSha = lastCommitTouching(repoRoot, branch, locked);
-    const unchecked = has('tasks.md') ? countUncheckedTasks(readText(path.join(cdir, 'tasks.md'))) : null;
+    const tasksText = has('tasks.md') ? readText(path.join(cdir, 'tasks.md')) : null;
+  const unchecked = tasksText !== null ? countUncheckedTasks(tasksText) : null;
     const recordedStatus = topology.declaredStatus;
 
     let stage = '';
