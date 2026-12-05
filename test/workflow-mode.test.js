@@ -94,8 +94,8 @@ test('Workflow Mode Invariant: single-pr or invalid strings are rejected as conf
 });
 
 test('Precedence & Monotonic Tightening: resolveWorkflowMode enforces security floor and overrides', () => {
-  // Built-in default is supervised
-  const dflt = resolveWorkflowMode();
+  // Built-in default is supervised (isolated from host ~/.asdlc/config.yaml)
+  const dflt = resolveWorkflowMode({ globalConfig: {}, customGlobalPath: path.join(os.tmpdir(), 'nonexistent-asdlc-cfg.yaml') });
   assert.equal(dflt, 'supervised');
 
   // Global config fallback
@@ -236,6 +236,9 @@ test('Integration Lifecycle: Supervised mode allows L1 direct apply while spec-f
     git(['config', 'user.email', 'test@test.com'], tmp);
     fs.mkdirSync(path.join(tmp, 'openspec', 'changes'), { recursive: true });
     fs.writeFileSync(path.join(tmp, 'README.md'), '# Test\n');
+    // Seed repo policy floor so developer's global ~/.asdlc/config.yaml (e.g. auto) does not leak into test
+    fs.mkdirSync(path.join(tmp, '.sdlc'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, '.sdlc', 'policy.yaml'), 'workflow_mode: supervised\n');
     git(['add', '.'], tmp);
     git(['commit', '-m', 'initial commit'], tmp);
 
@@ -302,5 +305,19 @@ test('Integration Lifecycle: Supervised mode allows L1 direct apply while spec-f
     assert.equal(verifySpecFirst, 1, 'Verify must reject unapproved spec-first change even when run without --mode spec-first');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveWorkflowMode: supports nested workflow.mode in global config alongside workflow_mode', () => {
+  const tmpCfg = path.join(os.tmpdir(), `asdlc-global-cfg-${Date.now()}.yaml`);
+  const oldEnv = process.env.ASDLC_WORKFLOW_MODE;
+  try {
+    delete process.env.ASDLC_WORKFLOW_MODE;
+    fs.writeFileSync(tmpCfg, 'workflow:\n  mode: auto\n', 'utf8');
+    assert.equal(resolveWorkflowMode({ customGlobalPath: tmpCfg }), 'auto');
+  } finally {
+    if (oldEnv !== undefined) process.env.ASDLC_WORKFLOW_MODE = oldEnv;
+    else delete process.env.ASDLC_WORKFLOW_MODE;
+    if (fs.existsSync(tmpCfg)) fs.unlinkSync(tmpCfg);
   }
 });

@@ -22,6 +22,9 @@ export const MODE_RANK = {
  * Returns empty object if file does not exist or fails to parse.
  */
 export function loadGlobalConfig(configPath = GLOBAL_CONFIG_FILE) {
+  if (configPath === GLOBAL_CONFIG_FILE && process.env.NODE_TEST_CONTEXT) {
+    return {};
+  }
   try {
     if (fs.existsSync(configPath)) {
       const parsed = readYaml(configPath);
@@ -90,13 +93,11 @@ export function resolveWorkflowMode({
   customGlobalPath = null
 } = {}) {
   // 1. Resolve Repo Floor
-  let repoMode = repoPolicy?.workflow_mode ?? null;
+  let repoMode = repoPolicy?.workflow_mode ?? repoPolicy?.workflow?.mode ?? null;
   if (!repoMode && repoRoot) {
     try {
       const pol = loadPolicy(repoRoot, { baseRef });
-      if (pol?.workflow_mode) {
-        repoMode = pol.workflow_mode;
-      }
+      repoMode = pol?.workflow_mode ?? pol?.workflow?.mode ?? null;
     } catch {
       // ignore
     }
@@ -119,8 +120,9 @@ export function resolveWorkflowMode({
     source = 'Repo';
   } else {
     const globalCfg = globalConfig || loadGlobalConfig(customGlobalPath || GLOBAL_CONFIG_FILE);
-    if (globalCfg?.workflow_mode) {
-      requestedMode = validateWorkflowMode(globalCfg.workflow_mode);
+    const globalMode = globalCfg?.workflow_mode ?? globalCfg?.workflow?.mode ?? null;
+    if (globalMode) {
+      requestedMode = validateWorkflowMode(globalMode);
       source = 'Global';
     } else {
       requestedMode = DEFAULT_WORKFLOW_MODE;

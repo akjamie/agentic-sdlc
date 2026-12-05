@@ -76,7 +76,7 @@ export function register(program) {
     .description('set a global configuration key (e.g. workflow_mode supervised)')
     .action((key, value) => {
       const cfg = loadGlobalConfig();
-      if (key === 'workflow_mode') {
+      if (key === 'workflow_mode' || key === 'workflow.mode') {
         const validated = validateWorkflowMode(value);
         setNested(cfg, key, validated);
       } else if (key === 'language' || key === 'ui.language') {
