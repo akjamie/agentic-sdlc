@@ -93,3 +93,37 @@ export function checkTaskEvidence(tasksText) {
 
   return { ok: true, detail: `${checkedIndices.length} completed task(s) verified` };
 }
+
+/**
+ * Parses tasks.md into structured task items for IDE/agent panels (e.g. `asdlc status <ID> --json`).
+ */
+export function parseTaskItems(tasksText) {
+  if (!tasksText || !String(tasksText).trim()) return [];
+  const lines = String(tasksText).split(/\r?\n/);
+  const items = [];
+  let section = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const secMatch = line.match(/^##+\s+(.+)$/);
+    if (secMatch) {
+      section = secMatch[1].trim();
+      continue;
+    }
+    const taskMatch = line.match(/^\s*-\s*\[([ xX])\]\s+(.+)$/);
+    if (!taskMatch) continue;
+    const done = taskMatch[1].toLowerCase() === 'x';
+    const rawText = taskMatch[2].trim();
+    const idMatch = rawText.match(/^(\d+(?:\.\d+)*)\b\s*(.*)$/);
+    const id = idMatch ? idMatch[1] : String(items.length + 1);
+    const text = idMatch && idMatch[2] ? idMatch[2].trim() : rawText;
+
+    let block = line;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (/^\s*-\s*\[[ xX]\]/.test(lines[j]) || /^#+\s/.test(lines[j])) break;
+      if (/^\s{2,}[-*]/.test(lines[j])) block += `\n${lines[j]}`;
+    }
+    const verified = done && /(?:verify:|verified:|evidence:|->\s*PASS\b)/i.test(block);
+    items.push({ id, text, done, verified, section });
+  }
+  return items;
+}

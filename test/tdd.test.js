@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isTestFile, isSourceFile, checkTestPresence, checkTaskEvidence } from '../src/lib/tdd.js';
+import { isTestFile, isSourceFile, checkTestPresence, checkTaskEvidence, parseTaskItems } from '../src/lib/tdd.js';
 import { runVerify } from '../src/commands/verify.js';
+import { statusChange } from '../src/commands/status.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -126,6 +127,57 @@ test('verify: auto-runs full repo regression-tests when source files change and 
     const reg = parsed.results.find((r) => r.name === 'regression-tests');
     assert.ok(reg, 'expected regression-tests gate to run');
     assert.equal(reg.status, 'fail');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('parseTaskItems & statusChange --json: returns structured tasks array for IDE/agent panels', () => {
+  const sample = `# Tasks
+## 1. Backend
+- [x] 1.1 [TEST] Add unit test
+  - verify: \`npm test\` -> PASS
+- [ ] 1.2 [IMPL] Wire handler
+`;
+  const parsedItems = parseTaskItems(sample);
+  assert.deepEqual(parsedItems, [
+    { id: '1.1', text: '[TEST] Add unit test', done: true, verified: true, section: '1. Backend' },
+    { id: '1.2', text: '[IMPL] Wire handler', done: false, verified: false, section: '1. Backend' },
+  ]);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-status-tasks-'));
+  try {
+    execFileSync('git', ['init'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['branch', '-M', 'main'], { cwd: tmp, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmp, 'README.md'), '# Repo\n');
+    execFileSync('git', ['add', '.'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: tmp, stdio: 'ignore' });
+
+    const cdir = path.join(tmp, 'openspec', 'changes', 'demo-tasks');
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'level: "L1"\nworkflowMode: "single-pr"\n');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '## Why\nDemo\n');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), sample);
+
+    let captured = '';
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (chunk) => {
+      captured += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      return true;
+    };
+    try {
+      statusChange('demo-tasks', { repoRoot: tmp, json: true });
+    } finally {
+      process.stdout.write = origWrite;
+    }
+    const statusJson = JSON.parse(captured);
+    assert.equal(statusJson.tasks.length, 2);
+    assert.equal(statusJson.tasks[0].id, '1.1');
+    assert.equal(statusJson.tasks[0].done, true);
+    assert.equal(statusJson.tasks[0].verified, true);
+    assert.equal(statusJson.tasks[1].done, false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
