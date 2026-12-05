@@ -112,6 +112,15 @@ test('asdlc status <changeId>: shows single change lifecycle and supports --json
     assert.equal(json.exists, true);
     assert.equal(json.level, 'L3');
     assert.ok(Array.isArray(json.stage));
+    assert.deepEqual(json.tasks, []);
+
+    fs.writeFileSync(path.join(c1, 'tasks.md'), '## 1. Core\n- [x] 1.1 [TEST] Add test\n  - verify: `npm test` -> PASS\n- [ ] 1.2 [IMPL] Implement auth\n');
+    const jsonOut2 = execFileSync(process.execPath, [bin, 'status', 'auth-jwt', '--repo-root', repo, '--json'], { encoding: 'utf8' });
+    const json2 = JSON.parse(jsonOut2);
+    assert.deepEqual(json2.tasks, [
+      { id: '1.1', text: '[TEST] Add test', done: true, verified: true, section: '1. Core' },
+      { id: '1.2', text: '[IMPL] Implement auth', done: false, verified: false, section: '1. Core' },
+    ]);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
