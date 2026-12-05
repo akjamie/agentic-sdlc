@@ -2,6 +2,11 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [1.16.1] - 2026-12-05
+
+### Fixed
+- **Nested `workflow.mode` Global & Policy Config Support (`src/lib/config.js`, `src/commands/config.js`)**: `resolveWorkflowMode()` and `asdlc config set` now recognize dot-notation `workflow.mode` (`{ workflow: { mode: ... } }`) in `~/.asdlc/config.yaml` and `.sdlc/policy.yaml` alongside `workflow_mode`, fixing cases where `asdlc config set workflow.mode auto` was silently ignored and fell back to `supervised`.
+
 ## [1.16.0] - 2026-12-05
 
 ### Added & Fixed

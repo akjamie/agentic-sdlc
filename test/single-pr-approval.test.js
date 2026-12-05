@@ -212,7 +212,7 @@ test('TC-SP-06: L1 Single-PR approve <ID> never bypasses human-gate (CI and loca
     };
     let localExit;
     try {
-      localExit = runVerify('l1-human-gate', { repoRoot: repo, skipOpenspec: true, skipExternal: true, ci: false });
+      localExit = runVerify('l1-human-gate', { repoRoot: repo, skipOpenspec: true, skipExternal: true, ci: false, mode: 'supervised' });
     } finally {
       process.stdout.write = origWrite;
     }
@@ -220,7 +220,7 @@ test('TC-SP-06: L1 Single-PR approve <ID> never bypasses human-gate (CI and loca
     assert.match(localOutputs.join(''), /auto-merge DENIED/i);
 
     // In CI mode, verify MUST fail without platform approval
-    const ciExit = runVerify('l1-human-gate', { repoRoot: repo, skipOpenspec: true, skipExternal: true, ci: true });
+    const ciExit = runVerify('l1-human-gate', { repoRoot: repo, skipOpenspec: true, skipExternal: true, ci: true, mode: 'supervised' });
     assert.equal(ciExit, 1, 'CI verify must fail because human lead has not approved the single PR');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
