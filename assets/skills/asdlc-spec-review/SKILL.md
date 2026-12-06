@@ -52,16 +52,18 @@ This skill can be invoked:
 Run the following commands to collect everything needed for review:
 
 ```bash
-# List changed files
-gh pr view $PR_NUMBER --repo $REPO --json title,body,baseRefName,headRefName,files
+# List changed files and fetch prior review history (comments + formal reviews)
+gh pr view $PR_NUMBER --repo $REPO --json title,body,baseRefName,headRefName,headRefOid,comments,reviews,files
 
 # Read the full spec diff
 gh pr diff $PR_NUMBER --repo $REPO
 ```
 
-Extract from the PR body:
+Extract from the PR body, comments, and reviews:
 - `CHANGE_ID` from the `**Change ID**:` field
 - The proposal summary from the PR body itself
+- `<round>`: Inspect **both** `comments` and `reviews` for `<!-- asdlc:review-round:(\d+) -->` anchors (falling back to counting `## 🤖 AI Spec Review` entries if missing); set `<round> = maxRound + 1` (1 if none).
+- `lastReviewedSha`: From `> **Commit SHA**:` in the most recent AI Spec Review across `comments` and `reviews`. If `lastReviewedSha == headRefOid`, do NOT post a duplicate review on the same commit.
 
 > [!NOTE]
 > Read **all** changed files in the diff before forming any finding. Partial context produces false positives.
@@ -148,6 +150,7 @@ Format the comment body strictly as (keeping the hidden `<!-- asdlc:review-round
 ## 🤖 AI Spec Review — `<CHANGE_ID>`
 
 > **Reviewer**: AI Independent Spec Reviewer (`asdlc-spec-review`)
+> **Commit SHA**: <headRefOid>
 > **Verdict**: ✅ APPROVE | 🔴 NEEDS_REVISION
 
 ### Dimension Scores
