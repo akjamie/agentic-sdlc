@@ -2,6 +2,11 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [1.16.2] - 2026-12-06
+
+### Fixed
+- **Multi-Host Todo/Plan UI Schema Mapping (`asdlc-apply/SKILL.md`, `asdlc-apply.md`)**: Added explicit schema mappings for Antigravity (`update_steps` with `done` status, 2–6 word imperative titles, 3–12 step bounds), Claude Code (`TodoWrite`), OpenCode (`todowrite`), and Codex (`update_plan`), and wired Host Todo UI sync into the `/asdlc-apply` slash command entrypoint.
+
 ## [1.16.1] - 2026-12-05
 
 ### Fixed
