@@ -2,6 +2,11 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [1.16.3] - 2026-12-06
+
+### Fixed
+- **Direct `[TODO SYNC REQUIRED]` Prompt in `asdlc apply` (`src/commands/apply.js`)**: `asdlc apply` now emits a direct `[TODO SYNC REQUIRED]` instruction in stdout whenever `tasks.md` has tasks, ensuring OpenCode (`todowrite`), Claude Code (`TodoWrite`), Codex (`update_plan`), and Antigravity (`update_steps`) immediately sync `.tasks` even if the repo has no `.opencode/` directory or hasn't re-read `SKILL.md`.
+
 ## [1.16.2] - 2026-12-06
 
 ### Fixed
