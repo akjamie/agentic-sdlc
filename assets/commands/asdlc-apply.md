@@ -16,7 +16,8 @@ asdlc apply <CHANGE_ID> --agent [--from-pr <pr>] [--auto-pr] [--target-branch <b
 ## Behavior
 
 1. **Approval Guard**: Enforces that the spec has been approved and `approvedSha` is locked (or L0/L1 single-PR mode).
-2. **Task-Level TDD Loop**:
+2. **Host Todo UI Sync**: Reads `asdlc status <CHANGE_ID> --json` (`.tasks`) and mirrors progress to the host's native Todo/Plan tool (`TodoWrite` / `todowrite` / `update_plan` / `update_steps`), re-syncing whenever Converge appends tasks.
+3. **Task-Level TDD Loop**:
    - RED: Author failing unit/integration tests mapped to requirement ACs.
    - GREEN: Implement minimal production code to pass the tests.
    - REFACTOR: Clean code structure without altering behavior.
