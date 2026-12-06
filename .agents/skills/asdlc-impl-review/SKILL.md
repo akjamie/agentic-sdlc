@@ -65,8 +65,8 @@ This skill can be invoked:
 Run the following commands to collect PR metadata, history, and repo review contracts:
 
 ```bash
-# 1. Fetch PR metadata and previous review comments
-gh pr view $PR_NUMBER --repo $REPO --json title,body,baseRefName,headRefName,headRefOid,comments,files
+# 1. Fetch PR metadata, previous review comments, and formal PR reviews
+gh pr view $PR_NUMBER --repo $REPO --json title,body,baseRefName,headRefName,headRefOid,comments,reviews,files
 
 # 2. Check for repository-level REVIEW.md contract from trusted base branch
 # Checked in order: .asdlc/REVIEW.md -> openspec/REVIEW.md -> REVIEW.md
@@ -81,12 +81,13 @@ Extract from the PR body, comments, and repo contract:
 - `CHANGE_ID` from the `**Change ID**:` field or branch name (`asdlc/impl/<CHANGE_ID>`)
 - `specSha` from `.openspec.yaml` (read from base branch or PR files)
 - `headRefOid`: Current commit SHA under review
-- `reviewRound`: Count previous `## 🤖 AI Implementation Review` comments on this PR:
-  - If 0 previous comments → **Round 1 (Initial Review)**
-  - If 1 previous comment → **Round 2 (Re-review)**
-  - If 2 previous comments → **Round 3 (Final Automated Round)**
-  - If 3+ previous comments → **ESCALATED TO HUMAN** (Anti-thrashing limit reached: do NOT post another review comment; set CI status to failure pointing to previous escalation).
-- `lastReviewedSha`: Extracted from the `> **Commit SHA**:` line of the most recent AI review comment.
+- `reviewRound`: Inspect **both** `comments` and `reviews` on the PR for `<!-- asdlc:review-round:(\d+) -->` anchors (falling back to counting `## 🤖 AI Implementation Review` entries if an anchor is missing). Let `maxRound` be the highest round found (0 if none):
+  - If `maxRound == 0` → **Round 1 (Initial Review)** (`reviewRound = 1`)
+  - If `maxRound == 1` → **Round 2 (Re-review)** (`reviewRound = 2`)
+  - If `maxRound == 2` → **Round 3 (Final Automated Round)** (`reviewRound = 3`)
+  - If `maxRound >= 3` → **ESCALATED TO HUMAN** (Anti-thrashing limit reached: do NOT post another review comment; set CI status to failure pointing to previous escalation).
+- `lastReviewedSha`: Extracted from the `> **Commit SHA**:` line of the most recent AI review across **both** `comments` and `reviews` (ordered by `createdAt` / `submittedAt`). **Idempotency guard**: if `lastReviewedSha == headRefOid`, do NOT re-review or post a duplicate review for the same commit.
+- `previousTier`: Extracted from `> **Risk Tier**:` of the most recent AI review. On Round 2+, inherit `previousTier` unless the incremental diff (`lastReviewedSha...headRefOid`) modifies higher-risk/governance files (`REVIEW.md`, `.openspec.yaml`, auth/billing, etc.).
 
 #### Repository Review Contract (`REVIEW.md`)
 If a `REVIEW.md` exists on the base branch, parse and enforce its declared specifications:
