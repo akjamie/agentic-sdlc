@@ -16,6 +16,7 @@ import {
 } from '../lib/triage.js';
 import { recordEvent } from '../lib/telemetry.js';
 import { generateTasksFromSpecs } from '../lib/tasks-gen.js';
+import { parseTaskItems } from '../lib/tdd.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
 
 function loadPrCommitMessages(repoRoot, branch, emitWarn) {
@@ -332,6 +333,12 @@ export function applyGuard(changeId, opts = {}) {
     log.info(`Auto-PR delegation: DISABLED (local-only mode; run \`asdlc pr\` when ready to submit).`);
   }
   log.info(`Ready for implementation. Follow task-level TDD loop in tasks.md.`);
+  if (!opts.json) {
+    const taskCount = parseTaskItems(readText(tasksPath)).length;
+    if (taskCount > 0) {
+      log.info(`[TODO SYNC REQUIRED] Run \`asdlc status ${slug} --json\` and mirror its ${taskCount} \`.tasks\` to your host Todo tool (todowrite / TodoWrite / update_plan / update_steps); re-sync if Converge adds tasks.`);
+    }
+  }
   return 0;
 }
 
