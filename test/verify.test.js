@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { runVerify } from '../src/commands/verify.js';
+import { runVerify, checkSpecSymbols, checkScopeCreep, checkTestFidelity } from '../src/commands/verify.js';
 import { installSchema } from '../src/lib/schema.js';
 
 installSchema();
@@ -137,4 +137,70 @@ test('runVerify: fails with spec-tamper when implementation PR modifies locked s
   });
 
   assert.equal(exitCode, 1, 'verify must reject implementation PR that modifies locked spec paths');
+});
+
+test('checkSpecSymbols: flags missing cited files and zero-prod-change specs', () => {
+  const repo = tmpRepo();
+  const dir = scaffold(repo, 'SYM-1');
+  fs.writeFileSync(path.join(dir, 'specs', 'demo-cap', 'spec.md'),
+    '# Spec\n\n## ADDED Requirements\n### Requirement: R1\nModify `api/chat_routes.py`.\n');
+
+  const missingRes = checkSpecSymbols(repo, dir, ['demo-cap/spec.md'], ['tests/test_a.py']);
+  assert.equal(missingRes.ok, false);
+  assert.match(missingRes.detail, /missing file: api\/chat_routes\.py/);
+
+  fs.mkdirSync(path.join(repo, 'api'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'api', 'chat_routes.py'), 'def route(): pass\n');
+
+  const zeroProdRes = checkSpecSymbols(repo, dir, ['demo-cap/spec.md'], ['tests/test_a.py']);
+  assert.equal(zeroProdRes.ok, false);
+  assert.match(zeroProdRes.detail, /0 non-test source files were modified/);
+
+  const okRes = checkSpecSymbols(repo, dir, ['demo-cap/spec.md'], ['api/chat_routes.py', 'tests/test_a.py']);
+  assert.equal(okRes.ok, true);
+});
+
+test('checkScopeCreep: flags undeclared shared config/governance edits and passes when declared', () => {
+  const repo = tmpRepo();
+  const dir = scaffold(repo, 'SCOPE-1');
+
+  const failRes = checkScopeCreep(dir, 'scope-1', ['src/app.js', 'config/app.yaml']);
+  assert.equal(failRes.ok, false);
+  assert.match(failRes.detail, /config\/app\.yaml/);
+
+  fs.writeFileSync(path.join(dir, 'proposal.md'), '# Proposal\nUpdate `config/app.yaml` defaults.\n');
+  const okRes = checkScopeCreep(dir, 'scope-1', ['src/app.js', 'config/app.yaml']);
+  assert.equal(okRes.ok, true);
+});
+
+test('checkTestFidelity: flags mock-only added test files importing no production module', () => {
+  const vacuousPy = [
+    'from unittest.mock import Mock',
+    'def test_embeddings():',
+    '    m = Mock()',
+    '    m.embed.return_value = [1]',
+    '    assert m.embed() == [1]',
+  ].join('\n');
+
+  const failRes = checkTestFidelity(process.cwd(), 'main', 'HEAD', ['tests/test_vacuous.py'], {
+    nameStatusText: 'A\ttests/test_vacuous.py\n',
+    addedTestContents: { 'tests/test_vacuous.py': vacuousPy },
+  });
+  assert.equal(failRes.ok, false);
+  assert.match(failRes.detail, /vacuous mock-only test file/);
+
+  const realPy = [
+    'from unittest.mock import MagicMock',
+    'from handler.tools.suggested_questions_generator import SuggestedQuestionsGenerator',
+    'def test_disabled():',
+    '    cfg = MagicMock()',
+    '    cfg.get_query_config.return_value = False',
+    '    assert SuggestedQuestionsGenerator(llm=MagicMock(), config=cfg).run(None) == []',
+  ].join('\n');
+
+  const okRes = checkTestFidelity(process.cwd(), 'main', 'HEAD', ['tests/test_real.py'], {
+    nameStatusText: 'A\ttests/test_real.py\n',
+    addedTestContents: { 'tests/test_real.py': realPy },
+  });
+  assert.equal(okRes.ok, true);
 });

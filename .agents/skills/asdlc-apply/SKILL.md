@@ -68,7 +68,11 @@ For every task in `tasks.md`, execute this exact 5-phase loop:
 
 #### Phase C: REFACTOR & CONVERGE
 1. Clean up implementation, adhere to repo standards, remove dead code.
-2. Re-run all existing tests to ensure no regressions.
+2. **Left-Shift Quality Rules (Mandatory before marking a task complete)**:
+   - **Negative / Boundary Coverage**: Every AC test must exercise the **changed production code** (never a stub or mock of the SUT) and assert at least one failure, disabled, or boundary path (not merely "no `AttributeError`" or `isinstance(..., list)`).
+   - **10-Second Mutation Sanity Check**: Verify mentally (or by quick toggle) that reverting your production change causes the new test to **FAIL**.
+   - **Production Call-Site Wiring**: Whenever changing a tool/helper signature or behavior, grep its production callers and verify argument names, return types, and call semantics match end-to-end.
+3. Re-run all existing tests to ensure no regressions.
 3. **Converge Protocol:** If reality disagrees with the spec during implementation:
    - **Type A (Implementation error):** Write reproducing test, append fix task, remain in PR.
    - **Type B (Missing test):** Add missing test, remain in PR.
@@ -120,11 +124,18 @@ Verify that all checks pass:
 - `flow-state`
 - `tasks-complete`
 - `test-presence` (diff contains tests alongside source code)
+- `anti-test-weakening` (no deleted or newly skipped tests)
+- `test-fidelity` (no mock-only tests importing zero production modules)
+- `spec-symbol-grounding` (cited production paths exist and source code is touched)
+- `scope-creep-guard` (no undeclared shared config/workflow/governance modifications)
 - `tdd-evidence` (tasks have valid verification statements/evidence)
 - `BDD + acceptance criteria`
 - `openspec-validate`
 
 If any check fails, resolve the issue locally within the TDD loop and re-run `asdlc verify <CHANGE_ID>`.
+
+#### Fresh-Eyes Pre-Flight Review (Before Opening PR)
+Before pushing commits or running `asdlc pr`, perform one quick **fresh-eyes read-only check** on `git diff` against the `asdlc-impl-review` rubric (D1–D4: spec-code symbol parity, negative-branch test fidelity, production caller wiring, and shared config blast radius). Fix any blocking gap locally before creating the PR.
 
 ---
 

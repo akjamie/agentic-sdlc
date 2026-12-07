@@ -44,7 +44,7 @@ asdlc pr <CHANGE_ID> [targetBranch]
 
 2. **Pre-flight Quality Gate**:
    - **Spec PR**: runs `asdlc lint <ID>`. Fails fast if any blocking BDD or acceptance criteria findings exist.
-   - **Impl PR**: runs `asdlc verify <ID>`. Fails fast if any verification checks fail.
+   - **Impl PR**: runs `asdlc verify <ID>` (including `test-fidelity`, `spec-symbol-grounding`, and `scope-creep-guard`). Fails fast if any verification checks fail — resolve locally before pushing.
 
 3. **Title & Body Extraction**:
    - **Spec PR**: derives clean title (`spec(<slug>): <title>`) and embeds proposal intent.
