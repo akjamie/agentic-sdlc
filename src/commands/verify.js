@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { exists, readText, writeText, walkFiles } from '../lib/fs.js';
@@ -14,7 +15,7 @@ import { classifyPR } from '../lib/prtype.js';
 import { isSinglePrLevel, requiresHumanReview, readChangeLevel, readEffectiveLevel } from '../lib/level.js';
 import { resolveWorkflowMode } from '../lib/config.js';
 import { assess, renderCheckSummary, loadRiskHistory } from '../assess/index.js';
-import { checkTestPresence, checkTaskEvidence } from '../lib/tdd.js';
+import { checkTestPresence, checkTaskEvidence, isTestFile } from '../lib/tdd.js';
 import { runTests, parseSpecAcceptanceCriteria } from './test.js';
 import { verdictOf, reviewedShaOf, hasBlockingFindings } from './lint.js';
 import { log, dim } from '../lib/log.js';
@@ -303,7 +304,6 @@ export function extractJson(text) {
   }
 }
 
-const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__)\/|\.(?:test|spec)\.[a-z0-9]+$/i;
 const TEST_SKIP_PATTERNS = [
   { label: '.skip(', re: /\b(?:it|test|describe)\.skip\s*\(/ },
   { label: 'xit/xtest/xdescribe', re: /\bx(?:it|test|describe)\s*\(/ },
@@ -324,12 +324,12 @@ export function checkTestWeakening(repoRoot, base, head, changedFiles = [], opts
 
   for (const line of nameStatusRaw.split(/\r?\n/)) {
     const m = line.match(/^D\s+(.+)$/);
-    if (m && TEST_FILE_RE.test(m[1].trim())) {
+    if (m && isTestFile(m[1].trim())) {
       issues.push(`deleted test file: ${m[1].trim()}`);
     }
   }
 
-  const testFiles = (changedFiles || []).filter((f) => TEST_FILE_RE.test(f));
+  const testFiles = (changedFiles || []).filter((f) => isTestFile(f));
   if (testFiles.length > 0 || typeof opts.diffText === 'string') {
     const diffText = typeof opts.diffText === 'string'
       ? opts.diffText
@@ -349,6 +349,183 @@ export function checkTestWeakening(repoRoot, base, head, changedFiles = [], opts
     ok: issues.length === 0,
     issues,
     detail: issues.length === 0 ? 'no deleted or newly skipped tests' : issues.join('; '),
+  };
+}
+
+const PROD_CODE_EXT_RE = /\.(?:py|js|mjs|cjs|ts|tsx|jsx|go|java|rs|rb|cs|cpp|c)$/i;
+const BACKTICK_PATH_RE = /`([A-Za-z0-9_.\-/@]+\.[a-z0-9]+)`/g;
+
+/**
+ * Spec-Symbol Grounding Check:
+ * Verifies production file paths cited in active spec.md sections exist in the repo
+ * (excluding REMOVED, Out of Scope, and RENAMED sections),
+ * and when production code paths are cited, at least one non-test source file is modified.
+ */
+export function checkSpecSymbols(repoRoot, cdir, specFiles = [], changedFiles = []) {
+  const issues = [];
+  const referencedProdPaths = new Set();
+
+  for (const file of specFiles) {
+    const specPath = path.join(cdir, 'specs', file);
+    if (!exists(specPath)) continue;
+    const text = readText(specPath);
+    // Strip REMOVED, Out of Scope, and RENAMED sections so deferred/deleted paths don't false-trigger
+    const activeText = text.replace(
+      /##\s+(?:REMOVED\s+Requirements|Out\s+of\s+Scope|RENAMED\s+Requirements)\b[\s\S]*?(?=\n##\s+|$)/gi,
+      '',
+    );
+    for (const m of activeText.matchAll(BACKTICK_PATH_RE)) {
+      const ref = m[1].replace(/^\.\//, '');
+      if (!ref.includes('/') || ref.startsWith('/') || ref.startsWith('http') || ref.startsWith('openspec/')) continue;
+      if (isTestFile(ref) || !PROD_CODE_EXT_RE.test(ref)) continue;
+      referencedProdPaths.add(ref);
+      if (!exists(path.join(repoRoot, ref))) {
+        issues.push(`spec cites missing file: ${ref}`);
+      }
+    }
+  }
+
+  if (referencedProdPaths.size > 0) {
+    const prodChanged = (changedFiles || []).filter(
+      (f) => PROD_CODE_EXT_RE.test(f) && !isTestFile(f) && !f.startsWith('openspec/'),
+    );
+    if (prodChanged.length === 0) {
+      issues.push(`spec cites ${referencedProdPaths.size} production file(s) but 0 non-test source files were modified`);
+    }
+  }
+
+  return {
+    ok: issues.length === 0,
+    issues,
+    detail: issues.length === 0
+      ? (referencedProdPaths.size > 0 ? `${referencedProdPaths.size} cited production path(s) grounded` : 'no ungrounded spec paths')
+      : issues.join('; '),
+  };
+}
+
+const HIGH_BLAST_CONFIG_RE = /(?:^|\/)(?:config\/[^/]+\.(?:ya?ml|json|toml)|\.env(?:\.[a-z0-9]+)?|AGENTS\.md|REVIEW\.md|\.agents\/|\.github\/workflows\/|\.sdlc\/policy\.yaml|openspec\/config\.yaml)/i;
+const UNIQUE_ROOT_GOVERNANCE_NAMES = new Set(['AGENTS.md', 'REVIEW.md']);
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function corpusReferencesPath(corpus, target) {
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_./-])${escapeRegExp(target)}(?=$|[^A-Za-z0-9_./-])`);
+  return re.test(corpus);
+}
+
+/**
+ * Scope-Creep & Config Blast-Radius Guard:
+ * Fails if shared config defaults, workflows, or agent/governance files are modified
+ * without being declared in proposal.md, design.md, or active specs (plus tasks.md in Track B).
+ */
+export function checkScopeCreep(cdir, slug, changedFiles = [], { isSinglePr = false, specFiles = [] } = {}) {
+  const declaredSources = ['proposal.md', 'design.md'];
+  if (isSinglePr) declaredSources.push('tasks.md');
+
+  const corpusParts = declaredSources.map((f) => {
+    const p = path.join(cdir, f);
+    return exists(p) ? readText(p) : '';
+  });
+
+  for (const sf of specFiles) {
+    const sp = path.join(cdir, 'specs', sf);
+    if (!exists(sp)) continue;
+    const raw = readText(sp).replace(/##\s+Out\s+of\s+Scope\b[\s\S]*?(?=\n##\s+|$)/gi, '');
+    corpusParts.push(raw);
+  }
+
+  const declaredCorpus = corpusParts.join('\n');
+  const undeclared = [];
+
+  for (const rawFile of changedFiles || []) {
+    const file = String(rawFile).replace(/\\/g, '/');
+    if (file.startsWith(`openspec/changes/${slug}/`)) continue;
+    if (!HIGH_BLAST_CONFIG_RE.test(file)) continue;
+
+    const matchedFull = corpusReferencesPath(declaredCorpus, file);
+    const base = path.basename(file);
+    const allowBasename = UNIQUE_ROOT_GOVERNANCE_NAMES.has(base) && !file.includes('/');
+    const matchedBase = allowBasename && corpusReferencesPath(declaredCorpus, base);
+
+    if (!matchedFull && !matchedBase) {
+      undeclared.push(file);
+    }
+  }
+
+  const hintDocs = isSinglePr
+    ? 'proposal.md/design.md/spec.md/tasks.md'
+    : 'proposal.md/design.md/spec.md';
+
+  return {
+    ok: undeclared.length === 0,
+    undeclared,
+    detail: undeclared.length === 0
+      ? 'no undeclared config/governance changes'
+      : `undeclared high-blast-radius file(s): ${undeclared.join(', ')} (declare in ${hintDocs} or revert)`,
+  };
+}
+
+const MOCK_USAGE_RE = /\b(?:MagicMock|Mock|AsyncMock|jest\.fn|vi\.fn|mock\.fn)\s*\(/;
+const STDLIB_OR_TEST_IMPORT_RE = /^(?:pytest|unittest(?:\.mock)?|asyncio|json|os|sys|re|pathlib|typing|dataclasses|time|datetime|math|collections|functools|itertools|node:[a-z0-9_/-]+|vitest|jest|mocha|chai|sinon|assert)$/;
+
+/**
+ * Test-Fidelity Lint:
+ * Catches vacuous newly added test files (committed or working-tree) that rely on mocks
+ * without importing any repo module.
+ */
+export function checkTestFidelity(repoRoot, base, head, changedFiles = [], opts = {}) {
+  const issues = [];
+  const nameStatusRaw = typeof opts.nameStatusText === 'string'
+    ? opts.nameStatusText
+    : (git(['diff', '--name-status', '--no-renames', `${base}...${head}`], repoRoot, { allowFail: true }) ?? '');
+
+  const addedTestFiles = new Set();
+  for (const line of nameStatusRaw.split(/\r?\n/)) {
+    const m = line.match(/^A\s+(.+)$/);
+    if (m && isTestFile(m[1].trim())) {
+      addedTestFiles.add(m[1].trim());
+    }
+  }
+
+  // Include uncommitted working-tree added/untracked test files during local `asdlc verify`
+  if (typeof opts.nameStatusText !== 'string') {
+    const statusRaw = git(['status', '--porcelain', '-uall'], repoRoot, { allowFail: true }) ?? '';
+    for (const line of statusRaw.split(/\r?\n/)) {
+      const m = line.match(/^(?:\?\?|A.)\s+(.+)$/);
+      if (m) {
+        const fp = m[1].trim().replace(/^"(.*)"$/, '$1');
+        if (isTestFile(fp)) addedTestFiles.add(fp);
+      }
+    }
+  }
+
+  for (const tf of addedTestFiles) {
+    const absTf = path.join(repoRoot, tf);
+    const content = typeof opts.addedTestContents?.[tf] === 'string'
+      ? opts.addedTestContents[tf]
+      : (exists(absTf) && fs.statSync(absTf).isFile() ? readText(absTf) : '');
+    if (!content || !MOCK_USAGE_RE.test(content)) continue;
+
+    const imports = [];
+    for (const m of content.matchAll(/^\s*(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.]+))/gm)) {
+      imports.push(m[1] || m[2]);
+    }
+    for (const m of content.matchAll(/(?:from\s+['"]([^'"]+)['"]|(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\))/g)) {
+      imports.push(m[1] || m[2]);
+    }
+
+    const hasRepoImport = imports.some((imp) => imp && !STDLIB_OR_TEST_IMPORT_RE.test(imp));
+    if (!hasRepoImport) {
+      issues.push(`vacuous mock-only test file (imports no production module): ${tf}`);
+    }
+  }
+
+  return {
+    ok: issues.length === 0,
+    issues,
+    detail: issues.length === 0 ? 'test files import production targets' : issues.join('; '),
   };
 }
 
@@ -556,6 +733,15 @@ export function runVerify(changeId, opts = {}) {
 
   const weakening = checkTestWeakening(repoRoot, base, head, changedFiles, opts);
   add('anti-test-weakening', weakening.ok ? 'pass' : 'fail', weakening.detail);
+
+  const fidelity = checkTestFidelity(repoRoot, base, head, changedFiles, opts);
+  add('test-fidelity', fidelity.ok ? 'pass' : 'fail', fidelity.detail);
+
+  const specSymbols = checkSpecSymbols(repoRoot, cdir, specFiles, changedFiles);
+  add('spec-symbol-grounding', specSymbols.ok ? 'pass' : 'fail', specSymbols.detail);
+
+  const scopeCreep = checkScopeCreep(cdir, slug, changedFiles, { isSinglePr, specFiles });
+  add('scope-creep-guard', scopeCreep.ok ? 'pass' : 'fail', scopeCreep.detail);
 
   if (exists(tasksPath)) {
     const evidence = checkTaskEvidence(readText(tasksPath));
