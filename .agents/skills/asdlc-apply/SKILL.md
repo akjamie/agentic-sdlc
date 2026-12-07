@@ -73,7 +73,7 @@ For every task in `tasks.md`, execute this exact 5-phase loop:
    - **10-Second Mutation Sanity Check**: Verify mentally (or by quick toggle) that reverting your production change causes the new test to **FAIL**.
    - **Production Call-Site Wiring**: Whenever changing a tool/helper signature or behavior, grep its production callers and verify argument names, return types, and call semantics match end-to-end.
 3. Re-run all existing tests to ensure no regressions.
-3. **Converge Protocol:** If reality disagrees with the spec during implementation:
+4. **Converge Protocol:** If reality disagrees with the spec during implementation:
    - **Type A (Implementation error):** Write reproducing test, append fix task, remain in PR.
    - **Type B (Missing test):** Add missing test, remain in PR.
    - **Type C (Spec gap/conflict):** **STOP**. Never silently edit locked spec files (`proposal.md`, `specs/**`). Report `SPEC_GAP` to the user and approver.

@@ -139,68 +139,102 @@ test('runVerify: fails with spec-tamper when implementation PR modifies locked s
   assert.equal(exitCode, 1, 'verify must reject implementation PR that modifies locked spec paths');
 });
 
-test('checkSpecSymbols: flags missing cited files and zero-prod-change specs', () => {
+test('checkSpecSymbols: flags missing cited files and zero-prod-change specs, ignores Out of Scope and *_test.go', () => {
   const repo = tmpRepo();
   const dir = scaffold(repo, 'SYM-1');
   fs.writeFileSync(path.join(dir, 'specs', 'demo-cap', 'spec.md'),
-    '# Spec\n\n## ADDED Requirements\n### Requirement: R1\nModify `api/chat_routes.py`.\n');
+    '# Spec\n\n## ADDED Requirements\n### Requirement: R1\nModify `api/chat_routes.py` and test `pkg/foo_test.go`.\n\n## Out of Scope\n- Future `services/v2_adapter.py`\n');
 
   const missingRes = checkSpecSymbols(repo, dir, ['demo-cap/spec.md'], ['tests/test_a.py']);
   assert.equal(missingRes.ok, false);
   assert.match(missingRes.detail, /missing file: api\/chat_routes\.py/);
+  assert.doesNotMatch(missingRes.detail, /v2_adapter\.py/);
+  assert.doesNotMatch(missingRes.detail, /foo_test\.go/);
 
   fs.mkdirSync(path.join(repo, 'api'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'api', 'chat_routes.py'), 'def route(): pass\n');
 
-  const zeroProdRes = checkSpecSymbols(repo, dir, ['demo-cap/spec.md'], ['tests/test_a.py']);
+  const zeroProdRes = checkSpecSymbols(repo, dir, ['demo-cap/spec.md'], ['pkg/foo_test.go']);
   assert.equal(zeroProdRes.ok, false);
   assert.match(zeroProdRes.detail, /0 non-test source files were modified/);
 
-  const okRes = checkSpecSymbols(repo, dir, ['demo-cap/spec.md'], ['api/chat_routes.py', 'tests/test_a.py']);
+  const okRes = checkSpecSymbols(repo, dir, ['demo-cap/spec.md'], ['api/chat_routes.py', 'pkg/foo_test.go']);
   assert.equal(okRes.ok, true);
 });
 
-test('checkScopeCreep: flags undeclared shared config/governance edits and passes when declared', () => {
+test('checkScopeCreep: enforces path specificity, Track A tasks.md isolation, and spec.md declarations', () => {
   const repo = tmpRepo();
   const dir = scaffold(repo, 'SCOPE-1');
 
-  const failRes = checkScopeCreep(dir, 'scope-1', ['src/app.js', 'config/app.yaml']);
+  const failRes = checkScopeCreep(dir, 'scope-1', ['src/app.js', 'config/app.yaml', '.sdlc/policy.yaml']);
   assert.equal(failRes.ok, false);
   assert.match(failRes.detail, /config\/app\.yaml/);
+  assert.match(failRes.detail, /\.sdlc\/policy\.yaml/);
 
-  fs.writeFileSync(path.join(dir, 'proposal.md'), '# Proposal\nUpdate `config/app.yaml` defaults.\n');
-  const okRes = checkScopeCreep(dir, 'scope-1', ['src/app.js', 'config/app.yaml']);
-  assert.equal(okRes.ok, true);
+  // .env.example declared in proposal must NOT authorize .env
+  fs.writeFileSync(path.join(dir, 'proposal.md'), '# Proposal\nUpdate `.env.example` and `.agents/skills/asdlc-new/SKILL.md`.\n');
+  const envFail = checkScopeCreep(dir, 'scope-1', ['.env']);
+  assert.equal(envFail.ok, false);
+
+  // One SKILL.md must NOT authorize a different skill's SKILL.md
+  const skillFail = checkScopeCreep(dir, 'scope-1', ['.agents/skills/asdlc-apply/SKILL.md']);
+  assert.equal(skillFail.ok, false);
+
+  // Track A (!isSinglePr): declaring config/app.yaml in mutable tasks.md must NOT authorize it
+  fs.writeFileSync(path.join(dir, 'tasks.md'), '# Tasks\n- [x] edit `config/app.yaml`\n');
+  const trackAFail = checkScopeCreep(dir, 'scope-1', ['config/app.yaml'], { isSinglePr: false, specFiles: ['demo-cap/spec.md'] });
+  assert.equal(trackAFail.ok, false);
+
+  // Track B (isSinglePr): tasks.md declaration is accepted
+  const trackBOk = checkScopeCreep(dir, 'scope-1', ['config/app.yaml'], { isSinglePr: true, specFiles: ['demo-cap/spec.md'] });
+  assert.equal(trackBOk.ok, true);
+
+  // Track A: declaring config/app.yaml in active spec.md authorizes it
+  fs.writeFileSync(path.join(dir, 'specs', 'demo-cap', 'spec.md'), '# Spec\n\n## ADDED Requirements\nUpdate `config/app.yaml`.\n');
+  const specOk = checkScopeCreep(dir, 'scope-1', ['config/app.yaml'], { isSinglePr: false, specFiles: ['demo-cap/spec.md'] });
+  assert.equal(specOk.ok, true);
 });
 
-test('checkTestFidelity: flags mock-only added test files importing no production module', () => {
-  const vacuousPy = [
-    'from unittest.mock import Mock',
-    'def test_embeddings():',
-    '    m = Mock()',
-    '    m.embed.return_value = [1]',
-    '    assert m.embed() == [1]',
+test('checkTestFidelity: catches uncommitted vacuous tests, node:assert/strict, 0-import mocks, and allows ESM dynamic import', () => {
+  const vacuousNode = [
+    "import assert from 'node:assert/strict';",
+    "import { mock } from 'vitest';",
+    'const fn = mock.fn(() => 42);',
+    'assert.equal(fn(), 42);',
   ].join('\n');
 
-  const failRes = checkTestFidelity(process.cwd(), 'main', 'HEAD', ['tests/test_vacuous.py'], {
-    nameStatusText: 'A\ttests/test_vacuous.py\n',
-    addedTestContents: { 'tests/test_vacuous.py': vacuousPy },
+  const nodeFail = checkTestFidelity(process.cwd(), 'main', 'HEAD', ['test/vac.test.js'], {
+    nameStatusText: 'A\ttest/vac.test.js\n',
+    addedTestContents: { 'test/vac.test.js': vacuousNode },
   });
-  assert.equal(failRes.ok, false);
-  assert.match(failRes.detail, /vacuous mock-only test file/);
+  assert.equal(nodeFail.ok, false);
 
-  const realPy = [
-    'from unittest.mock import MagicMock',
-    'from handler.tools.suggested_questions_generator import SuggestedQuestionsGenerator',
-    'def test_disabled():',
-    '    cfg = MagicMock()',
-    '    cfg.get_query_config.return_value = False',
-    '    assert SuggestedQuestionsGenerator(llm=MagicMock(), config=cfg).run(None) == []',
+  const zeroImportGlobal = 'const fn = jest.fn(() => 1);\nexpect(fn()).toBe(1);\n';
+  const zeroFail = checkTestFidelity(process.cwd(), 'main', 'HEAD', ['test/global.test.js'], {
+    nameStatusText: 'A\ttest/global.test.js\n',
+    addedTestContents: { 'test/global.test.js': zeroImportGlobal },
+  });
+  assert.equal(zeroFail.ok, false);
+
+  const esmDynamic = [
+    "import { vi, test, expect } from 'vitest';",
+    'vi.fn();',
+    "test('dynamic', async () => {",
+    "  const mod = await import('../src/real.js');",
+    '  expect(mod).toBeDefined();',
+    '});',
   ].join('\n');
-
-  const okRes = checkTestFidelity(process.cwd(), 'main', 'HEAD', ['tests/test_real.py'], {
-    nameStatusText: 'A\ttests/test_real.py\n',
-    addedTestContents: { 'tests/test_real.py': realPy },
+  const esmOk = checkTestFidelity(process.cwd(), 'main', 'HEAD', ['test/esm.test.js'], {
+    nameStatusText: 'A\ttest/esm.test.js\n',
+    addedTestContents: { 'test/esm.test.js': esmDynamic },
   });
-  assert.equal(okRes.ok, true);
+  assert.equal(esmOk.ok, true);
+
+  // Real untracked working-tree vacuous test in tmpRepo() must be caught by local checkTestFidelity
+  const repo = tmpRepo();
+  fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'tests', 'test_untracked.py'), 'from unittest.mock import Mock\ndef test_x():\n    m = Mock()\n    assert m\n');
+  const untrackedFail = checkTestFidelity(repo, 'main', 'HEAD', ['tests/test_untracked.py']);
+  assert.equal(untrackedFail.ok, false);
+  assert.match(untrackedFail.detail, /tests\/test_untracked\.py/);
 });
