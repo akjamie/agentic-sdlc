@@ -10,6 +10,7 @@ import {
   readLocalEvents,
   getChangeIteration,
   writeGitHubStepSummary,
+  computeGitHubPrMetrics,
   computeTeamMetrics,
   renderMetricsDashboard,
   renderMetricsReportMarkdown,
@@ -380,6 +381,105 @@ test('telemetry: missing lead time renders N/A instead of 0m and archive syncs P
     const md = renderMetricsReportMarkdown(metrics);
     assert.match(md, /Spec Phase \(new -> approve\): N\/A/);
     assert.match(md, /TDD Phase \(apply -> verify\): N\/A/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('telemetry recordEvent: respects ASDLC_NO_TELEMETRY=1', () => {
+  const repo = setupTestRepo();
+  const prev = process.env.ASDLC_NO_TELEMETRY;
+  process.env.ASDLC_NO_TELEMETRY = '1';
+  try {
+    recordEvent('gate.evaluated', { stage: 'verify', gate: 'test', status: 'fail' }, { repoRoot: repo });
+    assert.equal(fs.existsSync(path.join(repo, '.sdlc', 'events.jsonl')), false);
+  } finally {
+    if (prev === undefined) delete process.env.ASDLC_NO_TELEMETRY;
+    else process.env.ASDLC_NO_TELEMETRY = prev;
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('computeTeamMetrics: de-localizes convergence and lead time from GitHub PR comments + reviews when archive is empty', () => {
+  const repo = setupTestRepo();
+  try {
+    const now = Date.now();
+    const iso = (minsAgo) => new Date(now - minsAgo * 60000).toISOString();
+    const githubPrs = [
+      {
+        number: 1,
+        title: 'impl(a): change a',
+        state: 'MERGED',
+        createdAt: iso(120),
+        mergedAt: iso(60),
+        labels: [{ name: 'asdlc:impl-review' }],
+        comments: [],
+        reviews: [{ submittedAt: iso(90), body: '<!-- asdlc:review-round:1 -->\n## 🤖 AI Implementation Review\n**Verdict**: ✅ APPROVE' }],
+      },
+      {
+        number: 2,
+        title: 'impl(b): change b',
+        state: 'MERGED',
+        createdAt: iso(200),
+        mergedAt: iso(80),
+        labels: [{ name: 'impl' }],
+        comments: [{ createdAt: iso(100), body: '<!-- asdlc:review-round:2 -->\n## 🤖 AI Implementation Review\n**Verdict**: ✅ APPROVE' }],
+        reviews: [{ submittedAt: iso(150), body: '<!-- asdlc:review-round:1 -->\n## 🤖 AI Implementation Review\n**Verdict**: 🔴 REQUEST_CHANGES' }],
+      },
+      {
+        number: 3,
+        title: 'impl(c): change c',
+        state: 'OPEN',
+        createdAt: iso(300),
+        mergedAt: null,
+        labels: [{ name: 'asdlc:impl-review' }],
+        comments: [{ createdAt: iso(50), body: '<!-- asdlc:review-round:3 -->\n## 🤖 AI Implementation Review\n**Verdict**: ⚠️ ESCALATED_TO_HUMAN' }],
+        reviews: [],
+      },
+      {
+        number: 4,
+        title: 'spec(d): change d',
+        state: 'MERGED',
+        createdAt: iso(60),
+        mergedAt: iso(30),
+        labels: [{ name: 'spec' }],
+        comments: [],
+        reviews: [],
+      },
+      {
+        number: 5,
+        title: 'chore: unrelated bump',
+        state: 'MERGED',
+        createdAt: iso(60),
+        mergedAt: iso(30),
+        labels: [],
+        comments: [],
+        reviews: [],
+      },
+    ];
+
+    const metrics = computeTeamMetrics(repo, { days: 30, githubPrs });
+    assert.equal(metrics.totalTrackedChanges, 0);
+    assert.ok(metrics.prMetrics);
+    assert.equal(metrics.prMetrics.totalPrs, 4);
+    assert.equal(metrics.prMetrics.mergedPrs, 3);
+    assert.equal(metrics.prMetrics.reviewedPrs, 3);
+    assert.equal(metrics.prMetrics.aiReviewCoveragePct, 75);
+    assert.equal(metrics.convergence.counts.r1, 1);
+    assert.equal(metrics.convergence.counts.r2, 1);
+    assert.equal(metrics.convergence.counts.escalated, 1);
+    assert.equal(metrics.convergence.r1Pct, 33);
+    assert.equal(metrics.prMetrics.leadTimeP50Min, 60);
+    assert.equal(metrics.prMetrics.leadTimeP90Min, 120);
+
+    const dashboard = renderMetricsDashboard(metrics);
+    assert.match(dashboard, /GitHub PRs \(4 PRs\)/);
+    assert.match(dashboard, /AI Review Coverage\s*:\s*75% \(3\/4 PRs\)/);
+    assert.match(dashboard, /PR Lead Time \(Create -> Merge\):\s*60m \/ 120m/);
+
+    const md = renderMetricsReportMarkdown(metrics);
+    assert.match(md, /## GitHub PR Telemetry/);
+    assert.match(md, /AI Review Coverage: 75% \(3\/4 PRs\)/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
