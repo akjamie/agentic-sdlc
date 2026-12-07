@@ -164,12 +164,14 @@ function formatLeadTimePair(p50, p90) {
   return `${p50}m / ${p90}m`;
 }
 
+const AI_REVIEW_ENTRY_RE = /<!--\s*asdlc:review-round:\d+\s*-->|^##\s+.*AI (?:Implementation|Spec) Review\b/im;
+
 function isAsdlcPr(pr) {
   if (!pr || typeof pr !== 'object') return false;
   if (/^(?:spec|impl)\(/i.test(String(pr.title || ''))) return true;
   if (Array.isArray(pr.labels) && pr.labels.some((l) => /^asdlc:|^spec$|^impl$/i.test(String(l?.name || l || '')))) return true;
   const allBodies = [...(pr.comments || []), ...(pr.reviews || [])].map((x) => String(x?.body || ''));
-  return allBodies.some((b) => /AI (?:Implementation|Spec) Review|asdlc:review-round:/i.test(b));
+  return allBodies.some((b) => AI_REVIEW_ENTRY_RE.test(b));
 }
 
 /**
@@ -184,10 +186,17 @@ export function computeGitHubPrMetrics(repoRoot, { days = 30, githubPrs = null, 
     try {
       const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true }) || '';
       if (!/github\.com/i.test(remoteUrl)) return null;
+      const cutoffDate = new Date(Date.now() - (Number(days) * 86400000)).toISOString().slice(0, 10);
       const raw = execFileSync(
         'gh',
-        ['pr', 'list', '--state', 'all', '--limit', '100', '--json', 'number,title,state,createdAt,mergedAt,labels,comments,reviews'],
-        { cwd: repoRoot, encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'ignore'] },
+        [
+          'pr', 'list',
+          '--state', 'all',
+          '--limit', '100',
+          '--search', `updated:>=${cutoffDate}`,
+          '--json', 'number,title,state,createdAt,mergedAt,labels,comments,reviews',
+        ],
+        { cwd: repoRoot, encoding: 'utf8', timeout: 20000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] },
       );
       prs = JSON.parse(raw);
     } catch {
@@ -210,7 +219,8 @@ export function computeGitHubPrMetrics(repoRoot, { days = 30, githubPrs = null, 
   const leadTimesMin = [];
 
   for (const pr of asdlcPrs) {
-    if (String(pr.state || '').toUpperCase() === 'MERGED' || pr.mergedAt) mergedPrs += 1;
+    const isMerged = String(pr.state || '').toUpperCase() === 'MERGED' || Boolean(pr.mergedAt);
+    if (isMerged) mergedPrs += 1;
     if (pr.createdAt && pr.mergedAt) {
       const mins = Math.round((new Date(pr.mergedAt).getTime() - new Date(pr.createdAt).getTime()) / 60000);
       if (Number.isFinite(mins) && mins >= 0) leadTimesMin.push(mins);
@@ -220,7 +230,7 @@ export function computeGitHubPrMetrics(repoRoot, { days = 30, githubPrs = null, 
       ...(pr.comments || []).map((c) => ({ t: c?.createdAt, b: String(c?.body || '') })),
       ...(pr.reviews || []).map((r) => ({ t: r?.submittedAt, b: String(r?.body || '') })),
     ]
-      .filter((x) => /AI (?:Implementation|Spec) Review|asdlc:review-round:/i.test(x.b))
+      .filter((x) => AI_REVIEW_ENTRY_RE.test(x.b))
       .sort((a, b) => new Date(a.t || 0).getTime() - new Date(b.t || 0).getTime());
 
     if (aiEntries.length === 0) continue;
@@ -233,30 +243,44 @@ export function computeGitHubPrMetrics(repoRoot, { days = 30, githubPrs = null, 
       })
       .filter((n) => Number.isFinite(n) && n > 0);
 
-    const maxRound = roundAnchors.length > 0 ? Math.max(...roundAnchors) : aiEntries.length;
+    const resolvedRound = roundAnchors.length > 0 ? Math.max(...roundAnchors) : aiEntries.length;
     const lastBody = aiEntries[aiEntries.length - 1].b;
-    const isEscalated = /ESCALATED_TO_HUMAN/i.test(lastBody) || maxRound > 3;
+    const hasEscalationLabel = Array.isArray(pr.labels)
+      && pr.labels.some((l) => /asdlc:needs-human-arbitration/i.test(String(l?.name || l || '')));
+    const isEscalated = hasEscalationLabel
+      || /ESCALATED_TO_HUMAN|asdlc:needs-human-arbitration/i.test(lastBody)
+      || resolvedRound > 3;
 
-    if (isEscalated) counts.escalated += 1;
-    else if (maxRound === 3 || aiEntries.length >= 3) counts.r3 += 1;
-    else if (maxRound === 2 || aiEntries.length === 2) counts.r2 += 1;
-    else counts.r1 += 1;
+    const verdictMatch = lastBody.match(/\*\*Verdict\*\*:\s*([^\n\r]+)/i);
+    const lastVerdict = verdictMatch ? verdictMatch[1] : '';
+    const isApproved = /\bAPPROVE\b/i.test(lastVerdict) && !/REQUEST_CHANGES|NEEDS_REVISION/i.test(lastVerdict);
+    const isConverged = isMerged || isApproved;
+
+    if (isEscalated) {
+      counts.escalated += 1;
+    } else if (isConverged) {
+      if (resolvedRound === 3) counts.r3 += 1;
+      else if (resolvedRound === 2) counts.r2 += 1;
+      else counts.r1 += 1;
+    }
   }
 
   const totalPrs = asdlcPrs.length;
-  const revDenom = reviewedPrs || 1;
+  const evaluatedCount = counts.r1 + counts.r2 + counts.r3 + counts.escalated;
+  const denom = evaluatedCount || 1;
   return {
     totalPrs,
     mergedPrs,
     reviewedPrs,
+    evaluatedCount,
     aiReviewCoveragePct: Math.round((reviewedPrs / totalPrs) * 100),
     leadTimeP50Min: calculatePercentile(leadTimesMin, 50),
     leadTimeP90Min: calculatePercentile(leadTimesMin, 90),
     convergence: {
-      r1Pct: reviewedPrs > 0 ? Math.round((counts.r1 / revDenom) * 100) : 0,
-      r2Pct: reviewedPrs > 0 ? Math.round((counts.r2 / revDenom) * 100) : 0,
-      r3Pct: reviewedPrs > 0 ? Math.round((counts.r3 / revDenom) * 100) : 0,
-      escPct: reviewedPrs > 0 ? Math.round((counts.escalated / revDenom) * 100) : 0,
+      r1Pct: evaluatedCount > 0 ? Math.round((counts.r1 / denom) * 100) : 0,
+      r2Pct: evaluatedCount > 0 ? Math.round((counts.r2 / denom) * 100) : 0,
+      r3Pct: evaluatedCount > 0 ? Math.round((counts.r3 / denom) * 100) : 0,
+      escPct: evaluatedCount > 0 ? Math.round((counts.escalated / denom) * 100) : 0,
       counts,
     },
   };
@@ -449,7 +473,7 @@ export function computeTeamMetrics(repoRoot, { days = 30, githubPrs = null, skip
   }
 
   const prMetrics = computeGitHubPrMetrics(repoRoot, { days, githubPrs, skipRemote });
-  const effectiveConvergence = (total === 0 && prMetrics && prMetrics.reviewedPrs > 0)
+  const effectiveConvergence = (prMetrics && prMetrics.evaluatedCount > total)
     ? prMetrics.convergence
     : { r1Pct, r2Pct, r3Pct, escPct, counts: convergenceRounds };
 
