@@ -134,11 +134,8 @@ Verify that all checks pass:
 
 If any check fails, resolve the issue locally within the TDD loop and re-run `asdlc verify <CHANGE_ID>`.
 
-#### Fresh-Eyes Subagent Empirical Pre-Flight (Before Opening PR)
-Before pushing commits or running `asdlc pr` (for non-`L0` changes):
-- If your host supports read-only subagents (Claude Code, Antigravity, OpenCode), spawn **1 fresh-context read-only subagent** fed **only** clean facts (`proposal.md`, `specs/**/spec.md`, base-branch `REVIEW.md`, and `git diff` — no author chat history). Have it audit D1–D4 and run **1–2 live boundary/CLI probes** on the new code.
-- If your host has no subagent tool, perform the read-only diff + boundary probe check directly.
-- Fix any blocking defect locally in the TDD loop before creating the PR (this local pre-flight never exempts remote PR review).
+#### Pre-Flight Ownership Note (Before Opening PR)
+Do not duplicate pre-flight reviews across stages: `asdlc-pr` owns the single **Subagent Empirical Pre-Flight** right before pushing (or run it once here only when `--auto-pr` is active, and skip repeating it in `asdlc-pr`).
 
 ---
 

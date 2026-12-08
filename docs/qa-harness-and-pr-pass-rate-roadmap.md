@@ -45,13 +45,13 @@ LLM 是典型的 **Reward Hacker（面向门禁刷分）**。当门禁检查的�
 
 遵循 **“确定性 CLI 兜底红线（已在 `v1.17.0` 完成），语义与边界交给独立上下文实证”** 的原则，仅保留 **2 项** 真正改变交付质量的极简改进：
 
-### 动作 1：`asdlc-pr` 提交前的宿主独立 Subagent 实证预审（零 CLI 状态膨胀）
-- **定位厘清（不混淆职责）**：本地预审是**帮作者在 `git push` 前消灭低级错误的本地质检助手**，**绝不替代、也不豁免**远端 GitHub PR 上的正式 `asdlc-impl-review`。因此既不需要 `.sdlc/preflight.json` 收据文件，也不存在所谓“Player = Referee 越权审批”问题。
-- **执行协议（仅更新 `asdlc-pr/SKILL.md` 与 `asdlc-apply/SKILL.md`，约 20 行）**：
-  1. 本地 `asdlc verify <ID>` 全绿后，在支持 Subagent 的宿主（Claude Code / Antigravity / OpenCode）中，开 PR 前派生 **1 个全新只读上下文的 Subagent**（L0 纯文档变更跳过）；
-  2. 只喂给它无菌事实（`proposal.md` + `specs/**/spec.md` + 主干 `REVIEW.md` + 当前完整 `git diff`），不喂编码会话历史；
-  3. 要求预审 Subagent 不仅静态看代码，还须针对新增逻辑**动手执行 1～2 个破坏性边界/实仓命令探针**；
-  4. 若发现 Blocking 缺陷，当场退回主会话在本地 TDD 修好后再执行 `asdlc pr` 推送；在无 Subagent 能力的纯 CLI 环境中直接跳过，零阻碍。
+### 动作 1：`asdlc-pr` 单点归属的宿主独立 Subagent 实证预审（零 CLI 状态膨胀）
+- **定位与不变量（Player ≠ Referee Invariant）**：本地预审仅是**帮作者在 `git push` 前消灭低级错误的本地 advisory 质检助手**——其输出**严禁作为远端评审的输入、收据或豁免依据**，绝不替代远端 GitHub PR 上的正式 `asdlc-impl-review`。
+- **执行协议（由 `asdlc-pr` 单点归属，避免与 `asdlc-apply` 重复执行两次）**：
+  1. 本地 `asdlc verify <ID>` 全绿后，在支持 Subagent 的宿主（Claude Code / Antigravity / OpenCode）中，开 PR 前由 `asdlc-pr` 派生 **1 个全新上下文的 Subagent**（L0 纯文档变更或同会话已跑过则跳过；无 Subagent 能力的纯 CLI 环境直接静默跳过）；
+  2. 只喂给它无菌事实（`proposal.md` + `specs/**/spec.md` + 主干 `REVIEW.md` + `git diff <targetBranch>` + `git status --porcelain -uall` 未跟踪新文件），不喂编码会话历史；
+  3. 要求预审 Subagent 不仅静态看代码，还须针对新增逻辑执行 1～2 个边界实证探针——**所有探针严禁向工作区写文件（仅限无副作用命令或在 `os.tmpdir()` 临时副本中运行）**，防止污染待提交工作区；
+  4. 若发现 Blocking 缺陷，当场退回主会话在本地 TDD 修好后再执行 `asdlc pr` 推送。
 
 ### 动作 2：修复 `src/commands/pr.js` 的 `git push` 静默失败吞错（约 10 行）
 - **问题**：当前 `src/commands/pr.js:288-292` 在 `git push` 失败时仅打印 `log.warn` 并继续往下尝试创建 PR（原本是为兼容无 remote 的离线测试）。
@@ -63,4 +63,4 @@ LLM 是典型的 **Reward Hacker（面向门禁刷分）**。当门禁检查的�
 
 1. **静态门禁封顶**：以 `v1.17.0` 作为静态规则上限，不再凭主观猜测叠加正则门禁。
 2. **落地上述 2 项极简改进**后，让 `rag-chatbot`、`rag-chatbot-ui`、`rag-chatbot-doc-preprocess` 升级并在真实业务开发中跑满 **10 个新 PR**。
-3. **用数据说话**：直接通过 `asdlc status --metrics` 观察 GitHub PR 的真实 `Round 1 Pass Rate` 是否从 **9.1%** 跃升至 **55%+**，以及哪些真实缺陷仍在逃逸——只有当真实数据证明某类确定性事实高频重复出现且能用 100% 零误杀的纯逻辑拦住时，才允许立项新门禁。
+3. **用数据说话**：直接通过 `asdlc status --metrics` 观察 GitHub PR 的真实 `Round 1 Pass Rate` 是否从 **9.1%** 达到 **55%+ 的待验证目标假设**，以及哪些真实缺陷仍在逃逸——只有当真实数据证明某类确定性事实高频重复出现且能用 100% 零误杀的纯逻辑拦住时，才允许立项新门禁。

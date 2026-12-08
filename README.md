@@ -65,7 +65,7 @@ flowchart TD
     subgraph FAST_TRACK ["⚡ Fast-Track: Single PR Flow"]
         T_L0 --> SP1["Direct Implementation<br/>(Spec Delta & Code Co-Located)"]
         T_L1 --> SP1
-        SP1 --> V_AUTO["Local asdlc verify<br/>13 Core Gates / 19 Checks"]
+        SP1 --> V_AUTO["Local asdlc verify<br/>16 Core Gates / 22 Checks"]
         V_AUTO --> PR_AUTO["Single PR to main<br/>(Supervised Human Sign-Off / Auto-Merge in auto mode)"]
     end
 
@@ -216,7 +216,7 @@ asdlc new "add memory cache helper with TTL eviction"
 # 2. Directly implement using the task-level TDD loop (no Spec PR or `asdlc approve` needed!)
 asdlc apply memory-cache-helper
 
-# 3. Verify locally against 13 core gates (19 atomic checks)
+# 3. Verify locally against 16 core gates (22 atomic checks)
 asdlc verify memory-cache-helper
 
 # 4. Open Single PR (co-locates spec delta and code)
@@ -290,7 +290,7 @@ CLI (--mode) > Env (ASDLC_WORKFLOW_MODE) > Repo (.sdlc/policy.yaml) > Global (~/
 | [`asdlc-pr`](assets/skills/asdlc-pr/SKILL.md) | Smart PR dispatcher: automatically handles Spec PR vs. Implementation PR. |
 | [`asdlc-approve`](assets/skills/asdlc-approve/SKILL.md) | Stamps Git `specSha` lock and truthful merge provenance upon Spec PR merge (Track A Dual-PR; waived for Track B Single-PR). |
 | [`asdlc-apply`](assets/skills/asdlc-apply/SKILL.md) | Strict task-level TDD engine (`Red -> Green -> Refactor -> Evidence -> Converge`) with PR review triage (`--from-pr`). |
-| [`asdlc-verify`](assets/skills/asdlc-verify/SKILL.md) | Pre-flight audit across 13 core gates / 19 atomic checks (test presence, anti-test-weakening, evidence, tamper guard, schema). |
+| [`asdlc-verify`](assets/skills/asdlc-verify/SKILL.md) | Pre-flight audit across 16 core gates / 22 atomic checks (test presence, anti-test-weakening, test fidelity, symbol grounding, scope-creep guard, evidence, tamper guard, schema). |
 | [`asdlc-spec-review`](assets/skills/asdlc-spec-review/SKILL.md) | Independent review agent: 6-dimensional spec review before human lead approval. |
 | [`asdlc-impl-review`](assets/skills/asdlc-impl-review/SKILL.md) | Independent review agent: Player ≠ Referee verification with test execution and Anthropic convergence rules. |
 | [`asdlc-archive`](assets/skills/asdlc-archive/SKILL.md) | Syncs specs to living catalog, refreshes AST graph, and updates system status. |
@@ -301,9 +301,9 @@ CLI (--mode) > Env (ASDLC_WORKFLOW_MODE) > Repo (.sdlc/policy.yaml) > Global (~/
 
 ---
 
-## 🔍 What `asdlc verify` Checks (3-Layer, 13 Core Gates / 19 Atomic Checks)
+## 🔍 What `asdlc verify` Checks (3-Layer, 16 Core Gates / 22 Atomic Checks)
 
-Every implementation diff must pass the 13 core deterministic gates (19 atomic checks across 3 layers) in `asdlc verify`:
+Every implementation diff must pass the 16 core deterministic gates (22 atomic checks across 3 layers) in `asdlc verify`:
 
 ```mermaid
 flowchart TD
@@ -314,11 +314,13 @@ flowchart TD
         G_TAMPER["<b>spec-tamper</b><br/>Zero spec modifications in Impl PR"]
         G_LEVEL["<b>level-integrity</b><br/>Hash-chain tamper check"]
         G_ARTIFACTS["<b>artifacts</b><br/>proposal, tasks, spec delta present"]
+        G_SYMBOLS["<b>spec-symbol-grounding</b><br/>Cited prod paths exist &amp; code touched"]
     end
 
     subgraph TIER2 ["Tier 2 · Code & Test Fidelity (TDD Invariants)"]
         G_PRESENCE["<b>test-presence</b><br/>Code changes mandate test changes"]
         G_WEAKEN["<b>anti-test-weakening</b><br/>Blocks deleted or newly skipped tests"]
+        G_FIDELITY["<b>test-fidelity</b><br/>Blocks vacuous mock-only test files"]
         G_TDD["<b>tdd-evidence</b><br/>Recorded test execution logs"]
         G_BDD["<b>BDD + AC Traceability</b><br/>GIVEN/WHEN/THEN + (test: path)"]
         G_TASKS["<b>tasks-complete</b><br/>All tasks checked off in tasks.md"]
@@ -326,6 +328,7 @@ flowchart TD
 
     subgraph TIER3 ["Tier 3 · Scope & Governance Invariants"]
         G_ESCAPE["<b>risk-escape</b><br/>Detects unannounced API/DDL escalations"]
+        G_SCOPE["<b>scope-creep-guard</b><br/>Blocks undeclared config/governance edits"]
         G_HUMAN["<b>human-gate</b><br/>Enforces Tech Lead sign-off for L2/L3"]
         G_PR["<b>pr-type</b><br/>Path classification & single-PR validation"]
         G_SCHEMA["<b>schema-managed</b><br/>Central install + pinned version"]
@@ -341,7 +344,7 @@ flowchart TD
 
     class V rootStyle;
     class TIER1,TIER2,TIER3 tierStyle;
-    class G_APPROVED,G_TAMPER,G_LEVEL,G_ARTIFACTS,G_PRESENCE,G_WEAKEN,G_TDD,G_BDD,G_TASKS,G_ESCAPE,G_HUMAN,G_PR,G_SCHEMA gateStyle;
+    class G_APPROVED,G_TAMPER,G_LEVEL,G_ARTIFACTS,G_SYMBOLS,G_PRESENCE,G_WEAKEN,G_FIDELITY,G_TDD,G_BDD,G_TASKS,G_ESCAPE,G_SCOPE,G_HUMAN,G_PR,G_SCHEMA gateStyle;
 ```
 
 ---
@@ -352,14 +355,14 @@ flowchart TD
 asdlc init                         # Scaffold repository with OpenSpec, Graphify, skills & automatic stack discovery
 asdlc new "<intent>" [--from-file] # Scaffold change with AST explore, PRD/ticket intake (--from-issue) & grill-me
 asdlc lint <ID>                    # Validate BDD scenarios, AC rules, [OPEN] clarifications & coverage
-asdlc pr <ID> [target-branch]      # Smart PR creator (auto-handles Spec PR vs Impl PR + smart staging)
+asdlc pr <ID> [target-branch]      # Smart PR creator (auto-handles Spec PR vs Impl PR + smart staging + fail-fast push)
 asdlc approve <ID>                 # Record approvedSha & truthful merge provenance (Track A; no-op in Single-PR)
 asdlc apply <ID> [--from-pr #<N>]  # Guarded implementation launcher (checks approvedSha & triages PR review threads)
 asdlc test <ID> [--json]           # Execute real test runners mapped to AC annotations
-asdlc verify <ID>                  # Audit diff against all 13 core gates (19 atomic checks)
+asdlc verify <ID>                  # Audit diff against all 16 core gates (22 atomic checks)
 asdlc archive [<ID> | --merged]    # Post-merge compaction: sync living specs & refresh code graph
 asdlc doctor [--fix]               # 12-point toolchain & governance health check
-asdlc status [<ID> | --metrics]    # Change progress, portfolio dashboard, or 30-day team observability metrics
+asdlc status [<ID> | --metrics]    # Change progress, portfolio dashboard, or de-localized GitHub PR + archive metrics
 asdlc upgrade [--global]           # Seamless upgrade of CLI, engine, and schemas
 ```
 

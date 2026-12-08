@@ -265,9 +265,9 @@ export async function createPR(changeId, targetBranch, opts = {}) {
       ...opts,
     });
     if (verifyExit !== 0) {
-      fail(`implementation verification failed; all 12 gates must pass before opening the Implementation PR (run \`asdlc verify ${slug}\`)`);
+      fail(`implementation verification failed; all verification gates must pass before opening the Implementation PR (run \`asdlc verify ${slug}\`)`);
     }
-    log.ok('implementation verify passed (all 12 gates passed)');
+    log.ok('implementation verify passed (all verification gates passed)');
   }
 
   // 3. Extract Title and Description from proposal.md
@@ -352,7 +352,6 @@ ${proposalText}
   let prCreated = false;
   let prUrl = null;
 
-  // Detect remote repository information
   // Pre-provision governance labels on remote before PR creation (so gh/glab doesn't reject unknown labels)
   if (remoteInfo?.isGitHub) {
     ensureRemoteLabels(repoRoot, labelsToApply);
