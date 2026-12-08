@@ -282,13 +282,19 @@ export async function createPR(changeId, targetBranch, opts = {}) {
     if (raw) title = `${isSpec ? 'spec' : 'impl'}(${slug}): ${raw}`;
   }
 
-  // 4. Push to remote
-  log.step(`pushing branch '${currentBranch}' to origin...`);
-  try {
-    execFileSync('git', ['push', '-u', 'origin', currentBranch], { cwd: repoRoot, stdio: 'inherit' });
-    log.ok(`pushed branch '${currentBranch}' to origin`);
-  } catch (err) {
-    log.warn(`git push skipped or failed: ${err.message}`);
+  // 4. Push to remote (fail fast if origin is configured and push fails)
+  const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+  const remoteInfo = parseRemoteUrl(remoteUrl);
+  if (remoteUrl) {
+    log.step(`pushing branch '${currentBranch}' to origin...`);
+    try {
+      execFileSync('git', ['push', '-u', 'origin', currentBranch], { cwd: repoRoot, stdio: 'inherit' });
+      log.ok(`pushed branch '${currentBranch}' to origin`);
+    } catch (err) {
+      fail(`git push to origin failed: ${err.message}`);
+    }
+  } else {
+    log.warn('git push skipped: no origin remote configured');
   }
 
   // 5. Build PR body
@@ -347,9 +353,6 @@ ${proposalText}
   let prUrl = null;
 
   // Detect remote repository information
-  const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
-  const remoteInfo = parseRemoteUrl(remoteUrl);
-
   // Pre-provision governance labels on remote before PR creation (so gh/glab doesn't reject unknown labels)
   if (remoteInfo?.isGitHub) {
     ensureRemoteLabels(repoRoot, labelsToApply);
