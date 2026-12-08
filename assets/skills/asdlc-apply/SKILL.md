@@ -134,8 +134,8 @@ Verify that all checks pass:
 
 If any check fails, resolve the issue locally within the TDD loop and re-run `asdlc verify <CHANGE_ID>`.
 
-#### Fresh-Eyes Pre-Flight Review (Before Opening PR)
-Before pushing commits or running `asdlc pr`, perform one quick **fresh-eyes read-only check** on `git diff` against the `asdlc-impl-review` rubric (D1–D4: spec-code symbol parity, negative-branch test fidelity, production caller wiring, and shared config blast radius). Fix any blocking gap locally before creating the PR.
+#### Pre-Flight Ownership Note (Before Opening PR)
+Do not duplicate pre-flight reviews across stages: `asdlc-pr` owns the single **Subagent Empirical Pre-Flight** right before pushing (or run it once here only when `--auto-pr` is active, and skip repeating it in `asdlc-pr`).
 
 ---
 

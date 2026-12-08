@@ -42,9 +42,11 @@ asdlc pr <CHANGE_ID> [targetBranch]
    - **Detected as Spec PR (`spec`) otherwise**:
      - Spec artifacts (`proposal.md`, `specs/**`) are in drafting/review stage before approval.
 
-2. **Pre-flight Quality Gate**:
+2. **Pre-flight Quality Gate & Subagent Empirical Pre-Flight (Single Owner)**:
    - **Spec PR**: runs `asdlc lint <ID>`. Fails fast if any blocking BDD or acceptance criteria findings exist.
-   - **Impl PR**: runs `asdlc verify <ID>` (including `test-fidelity`, `spec-symbol-grounding`, and `scope-creep-guard`). Fails fast if any verification checks fail — resolve locally before pushing.
+   - **Impl PR**:
+     - **Subagent Pre-Flight** (skip for `L0` docs-only changes, if already run on this exact tree in the current session, or silently if the host has no subagents): spawn **1 fresh-context subagent** fed **only** `proposal.md`, `specs/**/spec.md`, base `REVIEW.md`, `git diff <targetBranch>`, and untracked new files from `git status --porcelain -uall` (no author chat history). Any empirical boundary probes MUST run in a scratch/temp directory (`os.tmpdir()`) with **zero writes to the repository worktree**. Fix any blocking defect locally before pushing (strictly advisory; never feeds or exempts remote PR review).
+     - Runs `asdlc verify <ID>` (including `test-fidelity`, `spec-symbol-grounding`, and `scope-creep-guard`). Fails fast if any verification checks fail — resolve locally before pushing.
 
 3. **Title & Body Extraction**:
    - **Spec PR**: derives clean title (`spec(<slug>): <title>`) and embeds proposal intent.

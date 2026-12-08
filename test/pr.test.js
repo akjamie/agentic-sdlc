@@ -215,5 +215,18 @@ test('createPR resolves default targetBranch when omitted (does not fail with MI
   assert.equal(res.type, 'spec');
 });
 
+test('createPR fails fast when origin remote is configured and git push fails', async () => {
+  const { createPR } = await import('../src/commands/pr.js');
+  const repo = tmpRepo();
+  scaffold(repo, 'PUSH-FAIL-1');
+  execFileSync('git', ['remote', 'add', 'origin', path.join(repo, 'non-existent-remote.git')], { cwd: repo });
+  execFileSync('git', ['checkout', '-b', 'spec/push-fail-1'], { cwd: repo });
+
+  await assert.rejects(
+    async () => createPR('PUSH-FAIL-1', 'main', { repoRoot: repo }),
+    /git push to origin failed/,
+  );
+});
+
 
 
