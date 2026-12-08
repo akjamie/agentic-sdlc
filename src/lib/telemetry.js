@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { git } from './git.js';
 import { readYaml } from './yaml.js';
 import { readText, exists, listDir } from './fs.js';
@@ -36,6 +37,8 @@ function trimEventsFileIfNeeded(targetFile) {
 export function recordEvent(type, payload = {}, { repoRoot = process.cwd() } = {}) {
   try {
     if (!repoRoot || typeof repoRoot !== 'string') return;
+    if (process.env.ASDLC_NO_TELEMETRY === '1') return;
+    if (process.env.NODE_TEST_CONTEXT && path.resolve(repoRoot) === path.resolve(process.cwd())) return;
     const sdlcDir = path.join(repoRoot, '.sdlc');
     if (!fs.existsSync(sdlcDir)) {
       fs.mkdirSync(sdlcDir, { recursive: true });
@@ -161,11 +164,133 @@ function formatLeadTimePair(p50, p90) {
   return `${p50}m / ${p90}m`;
 }
 
+const AI_REVIEW_ENTRY_RE = /<!--\s*asdlc:review-round:\d+\s*-->|^##\s+.*AI (?:Implementation|Spec) Review\b/im;
+
+function isAsdlcPr(pr) {
+  if (!pr || typeof pr !== 'object') return false;
+  if (/^(?:spec|impl)\(/i.test(String(pr.title || ''))) return true;
+  if (Array.isArray(pr.labels) && pr.labels.some((l) => /^asdlc:|^spec$|^impl$/i.test(String(l?.name || l || '')))) return true;
+  const allBodies = [...(pr.comments || []), ...(pr.reviews || [])].map((x) => String(x?.body || ''));
+  return allBodies.some((b) => AI_REVIEW_ENTRY_RE.test(b));
+}
+
 /**
- * Aggregates 30-day team metrics from permanent Git archives and local friction logs.
+ * Fetches and aggregates ASDLC PR metrics from GitHub (`gh pr list`) so metrics work
+ * even when local `.sdlc/events.jsonl` or `openspec/changes/archive` are incomplete.
+ * Fail-silent: returns null if `gh` is unavailable, offline, or non-GitHub repo.
+ */
+export function computeGitHubPrMetrics(repoRoot, { days = 30, githubPrs = null, skipRemote = false } = {}) {
+  let prs = Array.isArray(githubPrs) ? githubPrs : null;
+  if (!prs) {
+    if (skipRemote || process.env.ASDLC_NO_REMOTE_METRICS === '1' || process.env.NODE_TEST_CONTEXT) return null;
+    try {
+      const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true }) || '';
+      if (!/github\.com/i.test(remoteUrl)) return null;
+      const cutoffDate = new Date(Date.now() - (Number(days) * 86400000)).toISOString().slice(0, 10);
+      const raw = execFileSync(
+        'gh',
+        [
+          'pr', 'list',
+          '--state', 'all',
+          '--limit', '100',
+          '--search', `updated:>=${cutoffDate}`,
+          '--json', 'number,title,state,createdAt,mergedAt,labels,comments,reviews',
+        ],
+        { cwd: repoRoot, encoding: 'utf8', timeout: 20000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      prs = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  const cutoffMs = Date.now() - (Number(days) * 24 * 60 * 60 * 1000);
+  const asdlcPrs = prs.filter((p) => {
+    if (!isAsdlcPr(p)) return false;
+    const t = new Date(p.createdAt || p.mergedAt || 0).getTime();
+    return !Number.isFinite(t) || t === 0 || t >= cutoffMs;
+  });
+
+  if (asdlcPrs.length === 0) return null;
+
+  let mergedPrs = 0;
+  let reviewedPrs = 0;
+  const counts = { r1: 0, r2: 0, r3: 0, escalated: 0 };
+  const leadTimesMin = [];
+
+  for (const pr of asdlcPrs) {
+    const isMerged = String(pr.state || '').toUpperCase() === 'MERGED' || Boolean(pr.mergedAt);
+    if (isMerged) mergedPrs += 1;
+    if (pr.createdAt && pr.mergedAt) {
+      const mins = Math.round((new Date(pr.mergedAt).getTime() - new Date(pr.createdAt).getTime()) / 60000);
+      if (Number.isFinite(mins) && mins >= 0) leadTimesMin.push(mins);
+    }
+
+    const aiEntries = [
+      ...(pr.comments || []).map((c) => ({ t: c?.createdAt, b: String(c?.body || '') })),
+      ...(pr.reviews || []).map((r) => ({ t: r?.submittedAt, b: String(r?.body || '') })),
+    ]
+      .filter((x) => AI_REVIEW_ENTRY_RE.test(x.b))
+      .sort((a, b) => new Date(a.t || 0).getTime() - new Date(b.t || 0).getTime());
+
+    if (aiEntries.length === 0) continue;
+    reviewedPrs += 1;
+
+    const roundAnchors = aiEntries
+      .map((x) => {
+        const m = x.b.match(/<!--\s*asdlc:review-round:(\d+)\s*-->/i);
+        return m ? Number(m[1]) : null;
+      })
+      .filter((n) => Number.isFinite(n) && n > 0);
+
+    const resolvedRound = roundAnchors.length > 0 ? Math.max(...roundAnchors) : aiEntries.length;
+    const lastBody = aiEntries[aiEntries.length - 1].b;
+    const hasEscalationLabel = Array.isArray(pr.labels)
+      && pr.labels.some((l) => /asdlc:needs-human-arbitration/i.test(String(l?.name || l || '')));
+    const isEscalated = hasEscalationLabel
+      || /ESCALATED_TO_HUMAN|asdlc:needs-human-arbitration/i.test(lastBody)
+      || resolvedRound > 3;
+
+    const verdictMatch = lastBody.match(/\*\*Verdict\*\*:\s*([^\n\r]+)/i);
+    const lastVerdict = verdictMatch ? verdictMatch[1] : '';
+    const isApproved = /\bAPPROVE\b/i.test(lastVerdict) && !/REQUEST_CHANGES|NEEDS_REVISION/i.test(lastVerdict);
+    const isConverged = isMerged || isApproved;
+
+    if (isEscalated) {
+      counts.escalated += 1;
+    } else if (isConverged) {
+      if (resolvedRound === 3) counts.r3 += 1;
+      else if (resolvedRound === 2) counts.r2 += 1;
+      else counts.r1 += 1;
+    }
+  }
+
+  const totalPrs = asdlcPrs.length;
+  const evaluatedCount = counts.r1 + counts.r2 + counts.r3 + counts.escalated;
+  const denom = evaluatedCount || 1;
+  return {
+    totalPrs,
+    mergedPrs,
+    reviewedPrs,
+    evaluatedCount,
+    aiReviewCoveragePct: Math.round((reviewedPrs / totalPrs) * 100),
+    leadTimeP50Min: calculatePercentile(leadTimesMin, 50),
+    leadTimeP90Min: calculatePercentile(leadTimesMin, 90),
+    convergence: {
+      r1Pct: evaluatedCount > 0 ? Math.round((counts.r1 / denom) * 100) : 0,
+      r2Pct: evaluatedCount > 0 ? Math.round((counts.r2 / denom) * 100) : 0,
+      r3Pct: evaluatedCount > 0 ? Math.round((counts.r3 / denom) * 100) : 0,
+      escPct: evaluatedCount > 0 ? Math.round((counts.escalated / denom) * 100) : 0,
+      counts,
+    },
+  };
+}
+
+/**
+ * Aggregates 30-day team metrics from permanent Git archives, GitHub PRs, and local friction logs.
  * Zero-extra-server: Works immediately on any clone or CI runner.
  */
-export function computeTeamMetrics(repoRoot, { days = 30 } = {}) {
+export function computeTeamMetrics(repoRoot, { days = 30, githubPrs = null, skipRemote = false } = {}) {
   const cutoffMs = Date.now() - (Number(days) * 24 * 60 * 60 * 1000);
   const archiveBase = path.join(openspecDir(repoRoot), 'changes', 'archive');
 
@@ -347,6 +472,11 @@ export function computeTeamMetrics(repoRoot, { days = 30 } = {}) {
     };
   }
 
+  const prMetrics = computeGitHubPrMetrics(repoRoot, { days, githubPrs, skipRemote });
+  const effectiveConvergence = (prMetrics && prMetrics.evaluatedCount > total)
+    ? prMetrics.convergence
+    : { r1Pct, r2Pct, r3Pct, escPct, counts: convergenceRounds };
+
   return {
     days,
     totalTrackedChanges: total,
@@ -357,15 +487,10 @@ export function computeTeamMetrics(repoRoot, { days = 30 } = {}) {
       implP50Min: calculatePercentile(implLeadTimesMin, 50),
       implP90Min: calculatePercentile(implLeadTimesMin, 90),
     },
-    convergence: {
-      r1Pct,
-      r2Pct,
-      r3Pct,
-      escPct,
-      counts: convergenceRounds,
-    },
+    convergence: effectiveConvergence,
     frictionLeaderboard,
     repoBaseline,
+    prMetrics,
   };
 }
 
@@ -374,8 +499,11 @@ export function computeTeamMetrics(repoRoot, { days = 30 } = {}) {
  */
 export function renderMetricsDashboard(metrics) {
   const lines = [];
+  const sourceLabel = metrics.prMetrics
+    ? `Git Archive (${metrics.totalTrackedChanges} archived) + GitHub PRs (${metrics.prMetrics.totalPrs} PRs)`
+    : `Git Archive History (Last ${metrics.days} Days, ${metrics.totalTrackedChanges} changes tracked)`;
   lines.push('======================= 🏛️ ASDLC HARNESS OBSERVABILITY =======================');
-  lines.push(`📅 Data Source: Git Archive History (Last ${metrics.days} Days, ${metrics.totalTrackedChanges} changes tracked)`);
+  lines.push(`📅 Data Source: ${sourceLabel}`);
   lines.push('');
 
   lines.push('1. 🚦 Gate Friction Leaderboard (Local .sdlc/ Retries)');
@@ -424,6 +552,14 @@ export function renderMetricsDashboard(metrics) {
     lines.push(`   • Repo Test-File Touch Ratio    : ${b.testFileTouchRatioPct}% (${b.recentCommitCount} commits in last ${metrics.days}d)`);
     lines.push(`   • Note: ${b.disclaimer}`);
   }
+  if (metrics.prMetrics) {
+    const pm = metrics.prMetrics;
+    lines.push('');
+    lines.push('6. 🌐 GitHub PR Telemetry (De-localized)');
+    lines.push(`   • ASDLC PRs (${metrics.days}d)               : ${pm.totalPrs} total (${pm.mergedPrs} merged)`);
+    lines.push(`   • AI Review Coverage            : ${pm.aiReviewCoveragePct}% (${pm.reviewedPrs}/${pm.totalPrs} PRs)`);
+    lines.push(`   • PR Lead Time (Create -> Merge): ${formatLeadTimePair(pm.leadTimeP50Min, pm.leadTimeP90Min)}`);
+  }
   lines.push('=============================================================================');
 
   return lines.join('\n');
@@ -459,6 +595,14 @@ export function renderMetricsReportMarkdown(metrics) {
     lines.push(`- Local Gate Pass Rate: ${passText}`);
     lines.push(`- Repo Test-File Touch Ratio: ${b.testFileTouchRatioPct}% (${b.recentCommitCount} commits)`);
     lines.push(`- > ${b.disclaimer}`);
+  }
+  if (metrics.prMetrics) {
+    const pm = metrics.prMetrics;
+    lines.push('');
+    lines.push('## GitHub PR Telemetry');
+    lines.push(`- ASDLC PRs (${metrics.days}d): ${pm.totalPrs} total (${pm.mergedPrs} merged)`);
+    lines.push(`- AI Review Coverage: ${pm.aiReviewCoveragePct}% (${pm.reviewedPrs}/${pm.totalPrs} PRs)`);
+    lines.push(`- PR Lead Time (Create -> Merge): ${formatLeadTimePair(pm.leadTimeP50Min, pm.leadTimeP90Min)}`);
   }
   return `${lines.join('\n')}\n`;
 }

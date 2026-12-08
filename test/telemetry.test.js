@@ -10,6 +10,7 @@ import {
   readLocalEvents,
   getChangeIteration,
   writeGitHubStepSummary,
+  computeGitHubPrMetrics,
   computeTeamMetrics,
   renderMetricsDashboard,
   renderMetricsReportMarkdown,
@@ -380,6 +381,150 @@ test('telemetry: missing lead time renders N/A instead of 0m and archive syncs P
     const md = renderMetricsReportMarkdown(metrics);
     assert.match(md, /Spec Phase \(new -> approve\): N\/A/);
     assert.match(md, /TDD Phase \(apply -> verify\): N\/A/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('telemetry recordEvent: respects ASDLC_NO_TELEMETRY=1 and NODE_TEST_CONTEXT cwd isolation', () => {
+  const repo = setupTestRepo();
+  const prev = process.env.ASDLC_NO_TELEMETRY;
+  process.env.ASDLC_NO_TELEMETRY = '1';
+  try {
+    recordEvent('gate.evaluated', { stage: 'verify', gate: 'test', status: 'fail' }, { repoRoot: repo });
+    assert.equal(fs.existsSync(path.join(repo, '.sdlc', 'events.jsonl')), false);
+  } finally {
+    if (prev === undefined) delete process.env.ASDLC_NO_TELEMETRY;
+    else process.env.ASDLC_NO_TELEMETRY = prev;
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+
+  // NODE_TEST_CONTEXT is set by `node --test`: writing to process.cwd() must be skipped
+  const cwdEvents = path.join(process.cwd(), '.sdlc', 'events.jsonl');
+  const hadBefore = fs.existsSync(cwdEvents);
+  const sizeBefore = hadBefore ? fs.statSync(cwdEvents).size : 0;
+  recordEvent('gate.evaluated', { stage: 'verify', gate: 'cwd-guard', status: 'fail' }, { repoRoot: process.cwd() });
+  if (hadBefore) {
+    assert.equal(fs.statSync(cwdEvents).size, sizeBefore);
+  } else {
+    assert.equal(fs.existsSync(cwdEvents), false);
+  }
+});
+
+test('computeTeamMetrics: de-localizes convergence and lead time from GitHub PR comments + reviews when archive is empty', () => {
+  const repo = setupTestRepo();
+  try {
+    const now = Date.now();
+    const iso = (minsAgo) => new Date(now - minsAgo * 60000).toISOString();
+    const githubPrs = [
+      {
+        number: 1,
+        title: 'impl(a): change a',
+        state: 'MERGED',
+        createdAt: iso(120),
+        mergedAt: iso(60),
+        labels: [{ name: 'asdlc:impl-review' }],
+        comments: [
+          { createdAt: iso(80), body: 'Thanks! The AI Implementation Review looks helpful.' },
+        ],
+        reviews: [{ submittedAt: iso(90), body: '<!-- asdlc:review-round:1 -->\n## 🤖 AI Implementation Review\n**Verdict**: ✅ APPROVE' }],
+      },
+      {
+        number: 2,
+        title: 'impl(b): change b',
+        state: 'MERGED',
+        createdAt: iso(200),
+        mergedAt: iso(80),
+        labels: [{ name: 'impl' }],
+        comments: [{ createdAt: iso(100), body: '<!-- asdlc:review-round:2 -->\n## 🤖 AI Implementation Review\n**Verdict**: ✅ APPROVE' }],
+        reviews: [{ submittedAt: iso(150), body: '<!-- asdlc:review-round:1 -->\n## 🤖 AI Implementation Review\n**Verdict**: 🔴 REQUEST_CHANGES' }],
+      },
+      {
+        number: 3,
+        title: 'impl(c): change c',
+        state: 'OPEN',
+        createdAt: iso(300),
+        mergedAt: null,
+        labels: [{ name: 'asdlc:impl-review' }, { name: 'asdlc:needs-human-arbitration' }],
+        comments: [{ createdAt: iso(50), body: '<!-- asdlc:review-round:2 -->\n## 🤖 AI Implementation Review\n**Verdict**: 🔴 REQUEST_CHANGES' }],
+        reviews: [],
+      },
+      {
+        number: 4,
+        title: 'impl(d): failing open PR',
+        state: 'OPEN',
+        createdAt: iso(90),
+        mergedAt: null,
+        labels: [{ name: 'asdlc:impl-review' }],
+        comments: [],
+        reviews: [{ submittedAt: iso(40), body: '<!-- asdlc:review-round:1 -->\n## 🤖 AI Implementation Review\n**Verdict**: 🔴 REQUEST_CHANGES' }],
+      },
+      {
+        number: 5,
+        title: 'spec(e): abandoned rejected PR',
+        state: 'CLOSED',
+        createdAt: iso(90),
+        mergedAt: null,
+        labels: [{ name: 'spec' }],
+        comments: [{ createdAt: iso(40), body: '<!-- asdlc:review-round:1 -->\n## 🤖 AI Spec Review\n**Verdict**: 🔴 NEEDS_REVISION' }],
+        reviews: [],
+      },
+      {
+        number: 6,
+        title: 'spec(f): unreviewed merged',
+        state: 'MERGED',
+        createdAt: iso(60),
+        mergedAt: iso(30),
+        labels: [{ name: 'spec' }],
+        comments: [],
+        reviews: [],
+      },
+      {
+        number: 7,
+        title: 'chore: unrelated bump',
+        state: 'MERGED',
+        createdAt: iso(60),
+        mergedAt: iso(30),
+        labels: [],
+        comments: [],
+        reviews: [],
+      },
+    ];
+
+    const metrics = computeTeamMetrics(repo, { days: 30, githubPrs });
+    assert.equal(metrics.totalTrackedChanges, 0);
+    assert.ok(metrics.prMetrics);
+    assert.equal(metrics.prMetrics.totalPrs, 6);
+    assert.equal(metrics.prMetrics.mergedPrs, 3);
+    assert.equal(metrics.prMetrics.reviewedPrs, 5);
+    assert.equal(metrics.prMetrics.evaluatedCount, 3);
+    assert.equal(metrics.prMetrics.aiReviewCoveragePct, 83);
+    // PR #1 (with human prose comment) stays r1, PR #2 is r2, PR #3 (needs-human-arbitration label) is escalated;
+    // PR #4 (OPEN failing) and PR #5 (CLOSED unmerged) do NOT inflate r1!
+    assert.equal(metrics.convergence.counts.r1, 1);
+    assert.equal(metrics.convergence.counts.r2, 1);
+    assert.equal(metrics.convergence.counts.escalated, 1);
+    assert.equal(metrics.convergence.r1Pct, 33);
+    assert.equal(metrics.prMetrics.leadTimeP50Min, 60);
+    assert.equal(metrics.prMetrics.leadTimeP90Min, 120);
+
+    const dashboard = renderMetricsDashboard(metrics);
+    assert.match(dashboard, /GitHub PRs \(6 PRs\)/);
+    assert.match(dashboard, /AI Review Coverage\s*:\s*83% \(5\/6 PRs\)/);
+    assert.match(dashboard, /PR Lead Time \(Create -> Merge\):\s*60m \/ 120m/);
+
+    const md = renderMetricsReportMarkdown(metrics);
+    assert.match(md, /## GitHub PR Telemetry/);
+    assert.match(md, /AI Review Coverage: 83% \(5\/6 PRs\)/);
+
+    // Partial archive (total = 1) should still prefer prMetrics when evaluatedCount (3) > total (1)
+    const archDir = path.join(repo, 'openspec', 'changes', 'archive', '2026-12-01-old-change');
+    fs.mkdirSync(archDir, { recursive: true });
+    fs.writeFileSync(path.join(archDir, '.openspec.yaml'), 'level: L1\nreviewRounds: 1\n');
+    const hybridMetrics = computeTeamMetrics(repo, { days: 30, githubPrs });
+    assert.equal(hybridMetrics.totalTrackedChanges, 1);
+    assert.equal(hybridMetrics.convergence.counts.r2, 1);
+    assert.equal(hybridMetrics.convergence.counts.escalated, 1);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
