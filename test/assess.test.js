@@ -586,3 +586,100 @@ test('verify: local runVerify includes uncommitted working-tree docker-compose.y
   }
 });
 
+test('assess(stage=spec): escalates L1 -> L2 upfront from planned files in proposal/spec (God Node & API routes) and blocks direct apply coding', async () => {
+  const { extractPlannedFiles } = await import('../src/assess/index.js');
+  const { applyGuard } = await import('../src/commands/apply.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-spec-planned-files-'));
+  try {
+    execFileSync('git', ['init'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['branch', '-M', 'main'], { cwd: tmp, stdio: 'ignore' });
+
+    // Create a Graphify God Node (25 inbound refs) + an untouched file with a dummy secret-like string
+    fs.mkdirSync(path.join(tmp, 'config'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'config', 'common_settings.py'),
+      'secret_key = "not_a_diff_addition_should_not_trigger_L3"\ndef get_model(): pass\n',
+    );
+    fs.mkdirSync(path.join(tmp, 'graphify-out'), { recursive: true });
+    const nodes = [{ id: 'hub', source_file: 'config/common_settings.py' }];
+    const links = [];
+    for (let i = 0; i < 25; i += 1) {
+      nodes.push({ id: `caller_${i}`, source_file: `handler/tool_${i}.py` });
+      links.push({ source: `caller_${i}`, target: 'hub' });
+    }
+    fs.writeFileSync(path.join(tmp, 'graphify-out', 'graph.json'), JSON.stringify({ nodes, links }));
+
+    execFileSync('git', ['add', '.'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: tmp, stdio: 'ignore' });
+
+    const cid = 'upgrade-bge-m3';
+    const cdir = path.join(tmp, 'openspec', 'changes', cid);
+    fs.mkdirSync(path.join(cdir, 'specs', 'retrieval'), { recursive: true });
+
+    // 1. Stage 'new': intent has no file paths yet -> starts at L1
+    const rNew = assess({
+      stage: 'new',
+      changeId: cid,
+      requirement: 'Upgrade offline embedding to BAAI/bge-m3',
+      repoRoot: tmp,
+      persist: true,
+    });
+    assert.equal(rNew.risk.level, 'L1');
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: "L1"\nworkflowMode: "single-pr"\nlevelReason: "bounded local module change"\n');
+
+    // 2. Mentioning high-risk files ONLY in ## Why or ## Out of Scope must NOT escalate L1
+    fs.writeFileSync(
+      path.join(cdir, 'proposal.md'),
+      [
+        '# Proposal: Upgrade BGE-M3',
+        '## Why',
+        'Background mentions `config/common_settings.py`.',
+        '## What Changes',
+        '- Update helper docstring',
+        '## Out of Scope',
+        '- Modifying `api/chat_routes.py` or `.agents/skills/asdlc-new/SKILL.md`',
+      ].join('\n'),
+    );
+    assert.deepEqual(extractPlannedFiles(tmp, cdir), []);
+
+    // 3. Declaring `config/common_settings.py` under ## Impact / spec.md MUST escalate stage='spec' to L2 (NOT L3 from untouched file content)
+    fs.writeFileSync(
+      path.join(cdir, 'proposal.md'),
+      [
+        '# Proposal: Upgrade BGE-M3',
+        '## Why',
+        'Upgrade retrieval models.',
+        '## What Changes',
+        '- Fix reranker wiring in `config/common_settings.py`',
+        '## Impact',
+        '- config/common_settings.py',
+        '## Out of Scope',
+        '- `.agents/skills/asdlc-new/SKILL.md`',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(cdir, 'specs', 'retrieval', 'spec.md'),
+      '## ADDED Requirements\n### Requirement: R1\n`config/common_settings.py` SHALL normalize scores.\n',
+    );
+
+    const planned = extractPlannedFiles(tmp, cdir);
+    assert.deepEqual(planned, ['config/common_settings.py']);
+
+    // 4. Running applyGuard BEFORE coding must now upgrade L1 -> L2 (`spec-first`) and BLOCK direct coding!
+    execFileSync('git', ['checkout', '-b', `feat/${cid}`], { cwd: tmp, stdio: 'ignore' });
+    assert.throws(
+      () => applyGuard(cid, { repoRoot: tmp, targetBranch: 'main' }),
+      /not approved yet \(no Spec PR for this change merged into main\)/,
+    );
+
+    const updatedMeta = fs.readFileSync(path.join(cdir, '.openspec.yaml'), 'utf8');
+    assert.match(updatedMeta, /level:\s*"L2"/);
+    assert.match(updatedMeta, /workflowMode:\s*"spec-first"/);
+    assert.match(updatedMeta, /config\/common_settings\.py \(25 inbound refs\)/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
