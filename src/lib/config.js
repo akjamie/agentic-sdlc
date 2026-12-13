@@ -11,6 +11,82 @@ export const GLOBAL_CONFIG_FILE = path.join(GLOBAL_CONFIG_DIR, 'config.yaml');
 export const VALID_WORKFLOW_MODES = ['supervised', 'spec-first', 'auto'];
 export const DEFAULT_WORKFLOW_MODE = 'supervised';
 
+export const VALID_RUNNER_MODES = ['goal', 'guided'];
+export const DEFAULT_RUNNER_MODE = 'guided';
+
+export function validateRunnerMode(mode) {
+  if (!mode) return DEFAULT_RUNNER_MODE;
+  const norm = String(mode).toLowerCase().trim();
+  if (!VALID_RUNNER_MODES.includes(norm)) {
+    fail(`Invalid runner mode '${mode}'. Allowed modes: goal, guided`, {
+      code: 'INVALID_RUNNER_MODE',
+      hint: "Choose 'goal' or 'guided'.",
+    });
+  }
+  return norm;
+}
+
+/**
+ * Resolves `runner.mode` across CLI > Env > Repo > Global > Default ('guided'),
+ * and enforces the risk legality matrix:
+ * - L0 / L1 (with non-low confidence & no mandatoryHumanReview): 'goal' or 'guided'
+ * - L2 / L3 / low confidence / mandatoryHumanReview: 'guided' only.
+ */
+export function resolveRunnerMode({
+  cliMode = null,
+  envMode = null,
+  repoPolicy = null,
+  repoRoot = null,
+  globalConfig = null,
+  baseRef = null,
+  customGlobalPath = null,
+  riskLevel = null,
+  confidence = null,
+  mandatoryHumanReview = false,
+} = {}) {
+  let repoMode = repoPolicy?.runner?.mode ?? null;
+  if (!repoMode && repoRoot) {
+    try {
+      const pol = loadPolicy(repoRoot, { baseRef });
+      repoMode = pol?.runner?.mode ?? null;
+    } catch { /* ignore */ }
+  }
+
+  let requested;
+  if (cliMode) {
+    requested = validateRunnerMode(cliMode);
+  } else if (envMode || process.env.ASDLC_RUNNER_MODE) {
+    requested = validateRunnerMode(envMode || process.env.ASDLC_RUNNER_MODE);
+  } else if (repoMode) {
+    requested = validateRunnerMode(repoMode);
+  } else {
+    const globalCfg = globalConfig || loadGlobalConfig(customGlobalPath || GLOBAL_CONFIG_FILE);
+    const gMode = globalCfg?.runner?.mode ?? null;
+    requested = gMode ? validateRunnerMode(gMode) : DEFAULT_RUNNER_MODE;
+  }
+
+  const lvl = riskLevel ? String(riskLevel).toUpperCase() : null;
+  const conf = confidence ? String(confidence).toLowerCase() : null;
+  const goalForbidden =
+    lvl === 'L2' ||
+    lvl === 'L3' ||
+    conf === 'low' ||
+    Boolean(mandatoryHumanReview);
+
+  if (requested === 'goal' && goalForbidden) {
+    const reasons = [];
+    if (lvl === 'L2' || lvl === 'L3') reasons.push(`risk=${lvl}`);
+    if (conf === 'low') reasons.push('confidence=low');
+    if (mandatoryHumanReview) reasons.push('mandatory_human_review=true');
+    fail(`runner.mode 'goal' is forbidden for this change (${reasons.join(', ')}); must use 'guided'`, {
+      code: 'ILLEGAL_RUNNER_MODE',
+      hint: "Use `--runner-mode guided` or `asdlc config set runner.mode guided`.",
+    });
+  }
+
+  return requested;
+}
+
 export const MODE_RANK = {
   auto: 1,
   supervised: 2,

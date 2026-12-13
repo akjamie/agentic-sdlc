@@ -1,0 +1,346 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseYaml } from '../lib/yaml.js';
+import { matchesAny } from '../lib/policy.js';
+
+const BROAD_GLOBS = new Set(['**', '*', '**/*', './**', './*', 'src/**', 'test/**', 'tests/**', 'lib/**']);
+const AC_ID_RE = /^AC\d+$/;
+
+export function normalizeRepoRelPath(p) {
+  return String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+/**
+ * Extract `paths` YAML block from `## Impact` section in proposal.md.
+ */
+export function parseImpactPaths(proposalText) {
+  const text = String(proposalText ?? '');
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((l) => /^##\s+Impact\s*$/i.test(l));
+  if (start < 0) {
+    return { found: false, paths: [], error: 'proposal.md is missing `## Impact` section' };
+  }
+
+  const sectionLines = [];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^##\s+/.test(lines[i])) break;
+    sectionLines.push(lines[i]);
+  }
+  const sectionText = sectionLines.join('\n');
+  const yamlMatch = sectionText.match(/```ya?ml\s*\r?\n([\s\S]*?)```/i);
+  if (!yamlMatch) {
+    return { found: false, paths: [], error: '`## Impact` must contain a ```yaml paths block' };
+  }
+
+  let parsed;
+  try {
+    parsed = parseYaml(yamlMatch[1]);
+  } catch (err) {
+    return { found: true, paths: [], error: `invalid YAML in \`## Impact\`: ${err.message}` };
+  }
+
+  if (!parsed || !Array.isArray(parsed.paths) || parsed.paths.length === 0) {
+    return { found: true, paths: [], error: '`## Impact` YAML block must define a non-empty `paths:` list' };
+  }
+
+  const paths = parsed.paths.map(normalizeRepoRelPath);
+  return { found: true, paths, error: null };
+}
+
+function globStaticPrefix(glob) {
+  const norm = normalizeRepoRelPath(glob);
+  const idx = norm.search(/[*?[{]/);
+  if (idx < 0) return norm;
+  const prefix = norm.slice(0, idx).replace(/\/+$/, '');
+  return prefix;
+}
+
+/**
+ * Validate Impact envelope paths against syntax, broad-glob policy, parent dir existence,
+ * and spec (test: <path>) coverage.
+ */
+export function validateImpactEnvelope(paths, { repoRoot = null, policy = null, specTestPaths = [] } = {}) {
+  const errors = [];
+  if (!Array.isArray(paths) || paths.length === 0) {
+    return { ok: false, errors: ['Impact envelope `paths` must be a non-empty array'] };
+  }
+
+  const allowedBroad = new Set((policy?.impact?.allow_broad_globs || []).map(normalizeRepoRelPath));
+
+  for (const raw of paths) {
+    const p = normalizeRepoRelPath(raw);
+    if (!p) {
+      errors.push('Impact envelope contains an empty path');
+      continue;
+    }
+    if (p.startsWith('/') || /^[a-zA-Z]:/.test(p) || p.split('/').includes('..')) {
+      errors.push(`Impact path '${p}' must be repo-relative without '..' or drive prefix`);
+      continue;
+    }
+    if (BROAD_GLOBS.has(p) && !allowedBroad.has(p)) {
+      errors.push(`Impact path '${p}' is too broad and forbidden by default (specify a narrower subdirectory or allow in policy)`);
+      continue;
+    }
+
+    if (repoRoot) {
+      const staticPrefix = globStaticPrefix(p);
+      if (staticPrefix) {
+        const fullPrefix = path.resolve(repoRoot, staticPrefix);
+        const parentDir = path.dirname(fullPrefix);
+        if (!fs.existsSync(fullPrefix) && !fs.existsSync(parentDir)) {
+          errors.push(`Impact path '${p}' does not reside under an existing parent directory`);
+        }
+      }
+    }
+  }
+
+  for (const rawTest of specTestPaths) {
+    const tp = normalizeRepoRelPath(rawTest);
+    if (!tp) continue;
+    if (!matchesAny(tp, paths)) {
+      errors.push(`Spec test mapping '${tp}' is outside the declared Impact envelope`);
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
+}
+
+/**
+ * Check if a child glob/path is contained within any parent glob in `envelope`.
+ */
+export function isScopeWithinEnvelope(scopeGlob, envelope = []) {
+  const norm = normalizeRepoRelPath(scopeGlob);
+  if (!norm) return false;
+  if (matchesAny(norm, envelope)) return true;
+
+  // Handle glob-in-glob containment, e.g. `src/payments/sub/**` within `src/payments/**`
+  const sample = norm
+    .replace(/\*\*/g, '__SAMPLE_DIR__/__SAMPLE_FILE__')
+    .replace(/\*/g, '__SAMPLE__');
+  return matchesAny(sample, envelope);
+}
+
+/**
+ * Parse and structurally validate `tasks.yaml`.
+ */
+export function parseTasksYaml(yamlText) {
+  let doc;
+  try {
+    doc = parseYaml(String(yamlText ?? ''));
+  } catch (err) {
+    return { ok: false, doc: null, errors: [`Invalid tasks.yaml YAML: ${err.message}`] };
+  }
+
+  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.tasks) || doc.tasks.length === 0) {
+    return { ok: false, doc: null, errors: ['tasks.yaml must contain a non-empty `tasks` array'] };
+  }
+
+  const errors = [];
+  const tasks = doc.tasks.map((t, idx) => {
+    if (!t || typeof t !== 'object') {
+      errors.push(`tasks[${idx}] must be an object`);
+      return null;
+    }
+    if (t.tokenBudget !== undefined || t.token_budget !== undefined) {
+      errors.push(`task '${t.id || idx}' must not define tokenBudget (managed by harness)`);
+    }
+    const id = String(t.id ?? '').trim();
+    if (!id || /\s/.test(id)) {
+      errors.push(`tasks[${idx}] has invalid or missing id '${t.id}'`);
+    }
+    const dependsOn = Array.isArray(t.dependsOn)
+      ? t.dependsOn.map((d) => String(d).trim()).filter(Boolean)
+      : (t.dependsOn === undefined ? [] : null);
+    if (dependsOn === null) {
+      errors.push(`task '${id || idx}' dependsOn must be an array`);
+    }
+    const acList = Array.isArray(t.ac)
+      ? t.ac.map((a) => String(a).trim())
+      : (t.ac ? [String(t.ac).trim()] : []);
+    const scope = Array.isArray(t.scope)
+      ? t.scope.map(normalizeRepoRelPath).filter(Boolean)
+      : [];
+
+    return {
+      id,
+      title: String(t.title ?? id).trim(),
+      dependsOn: dependsOn || [],
+      ac: acList,
+      scope,
+      timeoutMs: t.timeoutMs !== undefined ? Number(t.timeoutMs) : null,
+      maxIterations: t.maxIterations !== undefined ? Number(t.maxIterations) : null,
+    };
+  }).filter(Boolean);
+
+  return {
+    ok: errors.length === 0,
+    doc: { version: doc.version ?? 1, tasks },
+    errors,
+  };
+}
+
+/**
+ * Deterministic topological sort with task.id tie-breaking.
+ * Also detects cycles and returns `{ ok, order, cycle }`.
+ */
+export function topologicalOrder(tasks = []) {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const inDegree = new Map();
+  const dependents = new Map();
+
+  for (const t of tasks) {
+    inDegree.set(t.id, 0);
+    dependents.set(t.id, []);
+  }
+
+  for (const t of tasks) {
+    for (const dep of t.dependsOn || []) {
+      if (!byId.has(dep)) continue;
+      inDegree.set(t.id, (inDegree.get(t.id) || 0) + 1);
+      dependents.get(dep).push(t.id);
+    }
+  }
+
+  const ready = [...inDegree.entries()]
+    .filter(([, deg]) => deg === 0)
+    .map(([id]) => id)
+    .sort();
+
+  const order = [];
+  while (ready.length > 0) {
+    const id = ready.shift();
+    order.push(id);
+    for (const child of dependents.get(id) || []) {
+      const next = inDegree.get(child) - 1;
+      inDegree.set(child, next);
+      if (next === 0) {
+        ready.push(child);
+        ready.sort();
+      }
+    }
+  }
+
+  if (order.length !== tasks.length) {
+    const remaining = tasks.filter((t) => !order.includes(t.id)).map((t) => t.id);
+    return { ok: false, order, cycle: remaining };
+  }
+
+  return { ok: true, order, cycle: null };
+}
+
+/**
+ * Validate a parsed tasksDoc against DAG rules, AC coverage, and Impact envelope.
+ */
+export function validateTasksDag(tasksDoc, { specAcs = [], impactPaths = [] } = {}) {
+  const errors = [];
+  const tasks = tasksDoc?.tasks || [];
+  const seenIds = new Set();
+
+  for (const t of tasks) {
+    if (seenIds.has(t.id)) {
+      errors.push(`Duplicate task id '${t.id}'`);
+    }
+    seenIds.add(t.id);
+
+    if (t.timeoutMs !== null && (!Number.isFinite(t.timeoutMs) || t.timeoutMs <= 0)) {
+      errors.push(`Task '${t.id}' has invalid timeoutMs`);
+    }
+    if (t.maxIterations !== null && (!Number.isInteger(t.maxIterations) || t.maxIterations <= 0)) {
+      errors.push(`Task '${t.id}' has invalid maxIterations`);
+    }
+    if (!Array.isArray(t.scope) || t.scope.length === 0) {
+      errors.push(`Task '${t.id}' must declare a non-empty \`scope\` list`);
+    }
+    if (!Array.isArray(t.ac) || t.ac.length === 0) {
+      errors.push(`Task '${t.id}' must reference at least one AC (e.g. AC1)`);
+    } else {
+      for (const acId of t.ac) {
+        if (!AC_ID_RE.test(acId)) {
+          errors.push(`Task '${t.id}' has invalid AC format '${acId}' (expected AC<n>, e.g. AC4)`);
+        }
+      }
+    }
+  }
+
+  for (const t of tasks) {
+    for (const dep of t.dependsOn || []) {
+      if (dep === t.id) {
+        errors.push(`Task '${t.id}' cannot depend on itself`);
+      } else if (!seenIds.has(dep)) {
+        errors.push(`Task '${t.id}' dependsOn unknown task '${dep}'`);
+      }
+    }
+  }
+
+  const topo = topologicalOrder(tasks);
+  if (!topo.ok) {
+    errors.push(`DAG contains a dependency cycle involving: ${topo.cycle.join(', ')}`);
+  }
+
+  if (Array.isArray(specAcs) && specAcs.length > 0) {
+    const specAcSet = new Set(specAcs.map((a) => (typeof a === 'string' ? a : a.id)));
+    const coveredAcs = new Set();
+    for (const t of tasks) {
+      for (const acId of t.ac || []) {
+        if (!specAcSet.has(acId)) {
+          errors.push(`Task '${t.id}' references fabricated/unknown AC '${acId}' not present in specs`);
+        } else {
+          coveredAcs.add(acId);
+        }
+      }
+    }
+    for (const specAc of specAcSet) {
+      if (!coveredAcs.has(specAc)) {
+        errors.push(`Spec acceptance criterion '${specAc}' is not covered by any task in tasks.yaml`);
+      }
+    }
+  }
+
+  if (Array.isArray(impactPaths) && impactPaths.length > 0) {
+    for (const t of tasks) {
+      for (const s of t.scope || []) {
+        if (!isScopeWithinEnvelope(s, impactPaths)) {
+          errors.push(`Task '${t.id}' scope '${s}' exceeds Impact envelope`);
+        }
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    order: topo.ok ? topo.order : [],
+  };
+}
+
+/**
+ * Render read-only tasks.md projection from tasks.yaml + derived ledger state.
+ */
+export function renderTasksMdProjection(slug, tasksDoc, derivedState = null) {
+  const lines = [
+    `# Tasks: ${slug}`,
+    '',
+    '> [READ-ONLY PROJECTION] Auto-generated from `tasks.yaml` and `runner-events.jsonl`. Do not edit manually.',
+    '',
+  ];
+
+  const taskStates = derivedState?.tasks || {};
+  for (const t of tasksDoc?.tasks || []) {
+    const st = taskStates[t.id] || { status: 'pending' };
+    const checked = st.status === 'done' ? 'x' : ' ';
+    const acLabel = t.ac?.length ? ` [${t.ac.join(', ')}]` : '';
+    const depLabel = t.dependsOn?.length ? ` (dependsOn: ${t.dependsOn.join(', ')})` : '';
+    lines.push(`- [${checked}] ${t.id} [IMPL] ${t.title}${acLabel}${depLabel}`);
+    if (st.status && st.status !== 'pending') {
+      lines.push(`  - status: ${st.status}`);
+    }
+    if (st.redCommit || st.greenCommit) {
+      lines.push(`  - evidence: red=${st.redCommit || 'none'} green=${st.greenCommit || 'none'} -> ${st.status === 'done' ? 'PASS' : st.status.toUpperCase()}`);
+    }
+    if (st.reason) {
+      lines.push(`  - reason: ${st.reason}`);
+    }
+  }
+
+  return `${lines.join('\n').trimEnd()}\n`;
+}

@@ -6,6 +6,14 @@ import { git } from './git.js';
 // Platform-owned strategy file (v6 7.3). Loaded from .sdlc/policy.yaml.
 export const POLICY_REL = '.sdlc/policy.yaml';
 
+export function changeLockedPaths(slug) {
+  return [`openspec/changes/${slug}/proposal.md`, `openspec/changes/${slug}/specs`];
+}
+
+export function changeLockedGlobs(slug) {
+  return [`openspec/changes/${slug}/proposal.md`, `openspec/changes/${slug}/specs/**`];
+}
+
 export const DEFAULT_POLICY = {
   locked_paths: ['openspec/changes/*/proposal.md', 'openspec/changes/*/specs/**'],
   controlled: ['openspec/changes/*/design.md'],

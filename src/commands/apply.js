@@ -7,7 +7,8 @@ import { lastCommitTouching, git, resolveDefaultBranch, headSha } from '../lib/g
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { isSinglePrLevel, readEffectiveLevel } from '../lib/level.js';
-import { resolveWorkflowMode } from '../lib/config.js';
+import { resolveWorkflowMode, resolveRunnerMode } from '../lib/config.js';
+import { changeLockedPaths } from '../lib/policy.js';
 import { assess } from '../assess/index.js';
 import {
   triagePullRequest,
@@ -80,7 +81,7 @@ export function applyGuard(changeId, opts = {}) {
     ?? resolveDefaultBranch(repoRoot);
 
   const resolvedMode = resolveWorkflowMode({ cliMode: opts.mode, repoRoot, baseRef: branch });
-  const locked = [`openspec/changes/${slug}/proposal.md`, `openspec/changes/${slug}/specs`];
+  const locked = changeLockedPaths(slug);
 
   const levelInfo = readEffectiveLevel(repoRoot, slug, { baseRef: branch });
   if (levelInfo?.tampered) {
@@ -224,6 +225,12 @@ export function applyGuard(changeId, opts = {}) {
   }
 
   const isAutoPr = opts.autoPr === true || (opts.autoPr === undefined && meta.autoPr === 'true');
+  const resolvedRunnerMode = resolveRunnerMode({
+    cliMode: opts.runnerMode,
+    repoRoot,
+    baseRef: branch,
+    riskLevel: effectiveLevel,
+  });
   const shaDisplay = approvedSha ? ` (specSha: ${approvedSha.slice(0, 8)}, state: ready_for_impl)` : ` (state: ready_for_impl)`;
   emit(log.ok, `${slug} is READY FOR IMPLEMENTATION on ${branch}${shaDisplay}`);
 
@@ -349,6 +356,8 @@ export function register(program) {
     .option('--protected-branch <ref>', 'branch the approved spec must be merged into', 'origin/main')
     .option('--target-branch <ref>', 'target branch to merge into')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--runner-mode <mode>', 'runner execution mode: guided (default) | goal')
+    .option('--concurrency <n>', 'max concurrent DAG worker tasks (default: 1)', (v) => parseInt(v, 10), 1)
     .option('--from-pr <pr>', 'triage review comments from a GitHub PR number or #N')
     .option('--resolve-thread <threadId>', 'reply and resolve a PR review thread (or escalate via --dispute)')
     .option('--commit <sha>', 'commit SHA to cite when resolving a review thread')
