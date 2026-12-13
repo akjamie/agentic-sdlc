@@ -6,7 +6,7 @@ import { sddRunDir, changeDir, resolveTasksYamlPath } from '../lib/paths.js';
 import { git, lastCommitTouching } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
 import { loadPolicy, changeLockedPaths } from '../lib/policy.js';
-import { spawnSupervised } from './process.js';
+import { spawnSupervised, formatShellCommand } from './process.js';
 import { appendEvent, loadLedger, deriveState } from './ledger.js';
 import { runTrustedTestInWorktree, isWorktreeClean } from './testing.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from './worktree.js';
@@ -191,7 +191,10 @@ export async function probeHarness(name, { timeoutMs = 5000, adapterOverride = n
 export function probeHarnessSync(name, { timeoutMs = 5000, adapterOverride = null } = {}) {
   const adapter = adapterOverride || getHarnessAdapter(name);
   const useShell = process.platform === 'win32' && !path.isAbsolute(adapter.command) && adapter.command !== 'agy';
-  const res = spawnSync(adapter.command, adapter.probeArgs || ['--version'], {
+  const probeArgs = adapter.probeArgs || ['--version'];
+  const cmd = useShell ? formatShellCommand(adapter.command, probeArgs) : adapter.command;
+  const args = useShell ? [] : probeArgs;
+  const res = spawnSync(cmd, args, {
     encoding: 'utf8',
     timeout: timeoutMs,
     shell: useShell,
@@ -324,6 +327,7 @@ export function createHarnessExecutor({
   runId = null,
   testCommandOverride = null,
   allowAutoApprove = null,
+  requireRedCommit = null,
   adapterOverride = null,
 }) {
   return async ({
@@ -370,33 +374,42 @@ export function createHarnessExecutor({
 
     const greenCommit = commits[commits.length - 1];
     const redCommit = commits.length >= 2 ? commits[0] : null;
+    const mustHaveRed = requireRedCommit ?? Boolean(pol?.runner?.require_red_commit);
+    if (mustHaveRed && !redCommit) {
+      return { blocked: true, reason: 'missing_red_commit (policy runner.require_red_commit=true requires separate Red and Green commits)' };
+    }
     let redReportDigest = null;
 
     if (redCommit) {
       const redWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${effectiveRunId}-red-${task.id}`);
+      if (fs.existsSync(redWtPath)) {
+        git(['worktree', 'remove', '--force', redWtPath], repoRoot, { allowFail: true });
+        fs.rmSync(redWtPath, { recursive: true, force: true });
+      }
       fs.mkdirSync(path.dirname(redWtPath), { recursive: true });
       try {
-        git(['worktree', 'add', '--detach', redWtPath, redCommit], repoRoot, { allowFail: true });
-        if (fs.existsSync(redWtPath)) {
-          const redRun = await runTrustedTestInWorktree({
-            repoRoot,
-            worktreePath: redWtPath,
-            baseRef,
-            taskId: `${task.id}-red`,
-            runId: effectiveRunId,
-            testSlotCapacity,
-            signal,
-            commandOverride: testCommandOverride,
-            requireClean: true,
-          });
-          if (!redRun.report.isValidRed) {
-            return {
-              blocked: true,
-              reason: `invalid_red_report:${redRun.report.errorKind || 'not_assertion_failure'}`,
-            };
-          }
-          redReportDigest = redRun.report.reportDigest;
+        const wtOut = git(['worktree', 'add', '--detach', redWtPath, redCommit], repoRoot, { allowFail: true });
+        if (wtOut === null || !fs.existsSync(redWtPath)) {
+          return { blocked: true, reason: `red_worktree_creation_failed:${redCommit}` };
         }
+        const redRun = await runTrustedTestInWorktree({
+          repoRoot,
+          worktreePath: redWtPath,
+          baseRef,
+          taskId: `${task.id}-red`,
+          runId: effectiveRunId,
+          testSlotCapacity,
+          signal,
+          commandOverride: testCommandOverride,
+          requireClean: true,
+        });
+        if (!redRun.report.isValidRed) {
+          return {
+            blocked: true,
+            reason: `invalid_red_report:${redRun.report.errorKind || 'not_assertion_failure'}`,
+          };
+        }
+        redReportDigest = redRun.report.reportDigest;
       } finally {
         if (fs.existsSync(redWtPath)) {
           git(['worktree', 'remove', '--force', redWtPath], repoRoot, { allowFail: true });

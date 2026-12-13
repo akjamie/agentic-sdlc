@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   resolveTrustedTestCommand,
   parseStructuredTestReport,
@@ -11,7 +11,7 @@ import {
   runTrustedTestInWorktree,
 } from '../src/run/testing.js';
 import { runChangeDag } from '../src/run/runner.js';
-import { runReviewFixLoop } from '../src/run/harness.js';
+import { runReviewFixLoop, createHarnessExecutor } from '../src/run/harness.js';
 import { syncNativeTasksMdCheckboxes } from '../src/run/tasks-schema.js';
 import { sddChangeDir } from '../src/lib/paths.js';
 
@@ -282,5 +282,99 @@ test('M2 Integration Recovery (R3): integration failure reverts merge, pauses, a
     assert.equal(res2.state.tasks.T1.status, 'done');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('Non-blocking Polish: real node:test syntax error rejected as Red, requireRedCommit enforced, and maxIterations caps integration retries', async () => {
+  // 1. Real node --test subprocess with SyntaxError (both spec and tap reporters)
+  const tmpSyntax = makeTmpDir('asdlc-syntax-red-');
+  try {
+    const brokenTest = path.join(tmpSyntax, 'broken.test.js');
+    fs.writeFileSync(brokenTest, 'const x = ;\n', 'utf8');
+
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.NODE_TEST_CONTEXT;
+
+    const specRes = spawnSync(process.execPath, ['--test', brokenTest], { encoding: 'utf8', env: cleanEnv });
+    const specParsed = parseStructuredTestReport(specRes.stdout, specRes.stderr, specRes.status ?? 1);
+    assert.equal(specParsed.isValidRed, false, 'spec reporter SyntaxError must NOT pass as valid Red');
+    assert.equal(specParsed.errorKind, 'compile_or_env');
+
+    const tapRes = spawnSync(process.execPath, ['--test', '--test-reporter=tap', brokenTest], { encoding: 'utf8', env: cleanEnv });
+    const tapParsed = parseStructuredTestReport(tapRes.stdout, tapRes.stderr, tapRes.status ?? 1);
+    assert.equal(tapParsed.isValidRed, false, 'TAP reporter SyntaxError must NOT pass as valid Red');
+    assert.equal(tapParsed.errorKind, 'compile_or_env');
+  } finally {
+    fs.rmSync(tmpSyntax, { recursive: true, force: true });
+  }
+
+  // 2. Policy requireRedCommit=true blocks single-commit task
+  const repoRed = makeRepo('asdlc-req-red-');
+  try {
+    const singleCommitAdapter = {
+      id: 'mock-single',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => [
+        '-e',
+        `const fs = require('fs'); const { execFileSync } = require('child_process');
+         fs.writeFileSync('src/m2/app.js', 'export const v = 2;\\n');
+         execFileSync('git', ['add', 'src/m2/app.js']);
+         execFileSync('git', ['commit', '-m', 'feat: single commit']);`,
+      ],
+    };
+    const resSingle = await runChangeDag('m2-demo', {
+      repoRoot: repoRed,
+      concurrency: 1,
+      executor: createHarnessExecutor({
+        harness: 'opencode',
+        repoRoot: repoRed,
+        slug: 'm2-demo',
+        requireRedCommit: true,
+        adapterOverride: singleCommitAdapter,
+      }),
+    });
+    assert.equal(resSingle.status, 'blocked');
+    assert.match(resSingle.state.tasks.T1.reason, /missing_red_commit/);
+  } finally {
+    fs.rmSync(repoRed, { recursive: true, force: true });
+  }
+
+  // 3. maxIterations=1 caps integration-test retries across runs
+  const repoCap = makeRepo('asdlc-int-cap-');
+  try {
+    const failingIntCmd = `${JSON.stringify(process.execPath)} -e "console.log('TAP version 13\\nnot ok 1 - fail'); process.exit(1)"`;
+    const r1 = await runChangeDag('m2-demo', {
+      repoRoot: repoCap,
+      concurrency: 1,
+      maxIterations: 1,
+      integrationTestEvery: 1,
+      testCommandOverride: failingIntCmd,
+      executor: async ({ worktreePath }) => {
+        fs.writeFileSync(path.join(worktreePath, 'src', 'm2', 'app.js'), 'export const v = 50;\n', 'utf8');
+        execFileSync('git', ['add', 'src/m2/app.js'], { cwd: worktreePath, stdio: 'ignore' });
+        execFileSync('git', ['commit', '-m', 'feat: T1'], { cwd: worktreePath, stdio: 'ignore' });
+        return { greenCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath, encoding: 'utf8' }).trim() };
+      },
+    });
+    assert.equal(r1.status, 'paused');
+
+    let reExecuted = false;
+    const r2 = await runChangeDag('m2-demo', {
+      repoRoot: repoCap,
+      concurrency: 1,
+      maxIterations: 1,
+      integrationTestEvery: 1,
+      testCommandOverride: failingIntCmd,
+      executor: async () => {
+        reExecuted = true;
+        return {};
+      },
+    });
+    assert.equal(reExecuted, false, 'T1 must not re-run once maxIterations=1 is exhausted');
+    assert.equal(r2.status, 'blocked');
+    assert.match(r2.state.tasks.T1.reason, /max_iterations_exhausted:1/);
+  } finally {
+    fs.rmSync(repoCap, { recursive: true, force: true });
   }
 });

@@ -200,12 +200,26 @@ export async function runChangeDag(changeId, opts = {}) {
       }
     }
     for (const tid of requeuedSet) {
-      emit(appendEvent(repoRoot, slug, {
-        runId,
-        type: 'task.requeued',
-        taskId: tid,
-        payload: { reason: state.tasks[tid]?.reason || 'recovered_from_previous_run' },
-      }));
+      const prevTask = state.tasks[tid];
+      const prevReason = prevTask?.reason || 'recovered_from_previous_run';
+      const taskDef = tasksDoc.tasks.find((x) => x.id === tid);
+      const iterLimit = taskDef?.maxIterations ?? maxIterations;
+      const countsAgainstBudget = /^(?:integration_test_failed|timeout_)/.test(prevReason);
+      if (countsAgainstBudget && (prevTask?.iterations || 0) >= iterLimit) {
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'blocked',
+          taskId: tid,
+          payload: { reason: `max_iterations_exhausted:${prevTask.iterations} (${prevReason})` },
+        }));
+      } else {
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'task.requeued',
+          taskId: tid,
+          payload: { reason: prevReason },
+        }));
+      }
     }
 
     // 4. Async DAG scheduling loop
@@ -439,15 +453,33 @@ export async function runChangeDag(changeId, opts = {}) {
                   commandOverride: testCommandOverride,
                 });
                 if (!intTest.report.passed) {
-                  // Revert the failing merge on the integration branch (no rebase) and mark interrupted for recovery
-                  git(['revert', '-m', '1', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
-                  emit(appendEvent(repoRoot, slug, {
-                    runId,
-                    type: 'task.interrupted',
-                    taskId: task.id,
-                    payload: { reason: `integration_test_failed:exit_${intTest.exitCode}`, revertedMerge: merged.mergeCommit },
-                  }));
-                  pauseReason = 'integration_test_failed';
+                  // Revert the failing merge on the integration branch (no rebase) and verify revert succeeded
+                  const revertOut = git(['revert', '-m', '1', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
+                  if (revertOut === null) {
+                    git(['revert', '--abort'], intWt.worktreePath, { allowFail: true });
+                    emit(appendEvent(repoRoot, slug, {
+                      runId,
+                      type: 'blocked',
+                      taskId: task.id,
+                      payload: {
+                        reason: `integration_test_failed_and_revert_failed:exit_${intTest.exitCode}`,
+                        mergeCommit: merged.mergeCommit,
+                      },
+                    }));
+                  } else {
+                    const revertCommit = (git(['rev-parse', 'HEAD'], intWt.worktreePath, { allowFail: true }) || '').trim();
+                    emit(appendEvent(repoRoot, slug, {
+                      runId,
+                      type: 'task.interrupted',
+                      taskId: task.id,
+                      payload: {
+                        reason: `integration_test_failed:exit_${intTest.exitCode}`,
+                        revertedMerge: merged.mergeCommit,
+                        revertCommit: revertCommit || null,
+                      },
+                    }));
+                    pauseReason = 'integration_test_failed';
+                  }
                 }
               }
               resolveMerge();
@@ -588,7 +620,8 @@ export async function runChangeDag(changeId, opts = {}) {
     const preAllDone = Object.values(preFinalState.tasks).every((t) => t.status === 'done' || t.status === 'skipped');
     let isPaused = Boolean(signal?.aborted || pauseReason);
     let integrationFailed = false;
-    const prevRunFailedFinalInt = preFinalEvents.some((e) => e.type === 'run.paused' && e.payload?.reason === 'final_integration_test_failed');
+    const lastRunTerminal = [...preFinalEvents].reverse().find((e) => e.type === 'run.paused' || e.type === 'run.finished');
+    const prevRunFailedFinalInt = lastRunTerminal?.type === 'run.paused' && lastRunTerminal?.payload?.reason === 'final_integration_test_failed';
 
     if (!isPaused && preAllDone && effectiveIntegrationEvery > 0 && ((mergedCount > 0 && mergedCount % effectiveIntegrationEvery !== 0) || prevRunFailedFinalInt)) {
       const finalIntTest = await runTrustedTestInWorktree({

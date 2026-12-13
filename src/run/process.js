@@ -39,6 +39,19 @@ export function killProcessTree(pid, { platform = process.platform } = {}) {
   }
 }
 
+export function formatShellCommand(command, args = []) {
+  if (!args || args.length === 0) return command;
+  const quoteArg = (a) => {
+    const s = String(a);
+    if (s.length > 0 && /^[A-Za-z0-9._:/=-]+$/.test(s)) return s;
+    if (process.platform === 'win32') {
+      return `"${s.replace(/"/g, '\\"')}"`;
+    }
+    return `'${s.replace(/'/g, `'\\''`)}'`;
+  };
+  return [quoteArg(command), ...args.map(quoteArg)].join(' ');
+}
+
 /**
  * Spawn an async child process with streaming stdout/stderr, wall-clock timeout,
  * AbortSignal cancellation, and full process-tree cleanup on timeout/abort.
@@ -91,7 +104,10 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
       return;
     }
 
-    const child = spawn(command, args, {
+    const spawnCmd = shell && args.length > 0 ? formatShellCommand(command, args) : command;
+    const spawnArgs = shell && args.length > 0 ? [] : args;
+
+    const child = spawn(spawnCmd, spawnArgs, {
       cwd,
       env: mergedEnv,
       shell,

@@ -137,12 +137,19 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
   const tapLines = out.split(/\r?\n/);
   const okCount = tapLines.filter((l) => /^ok \d+/.test(l)).length;
   const notOkCount = tapLines.filter((l) => /^not ok \d+/.test(l)).length;
-  const tapErrorDiag = tapLines.some((l) => /^\s+(?:error:\s*['"]?|)(?:SyntaxError|ReferenceError|ERR_MODULE_NOT_FOUND|Cannot find module)\b/i.test(l) && !/^not ok \d+/.test(l));
   if (/^TAP version \d+/m.test(out) || okCount + notOkCount > 0) {
     const total = okCount + notOkCount;
-    const errors = (exitCode !== 0 && tapErrorDiag) ? 1 : 0;
+    const passed = exitCode === 0 && notOkCount === 0;
+    let errors = 0;
+    if (!passed) {
+      const tapCompileLine = tapLines.some(
+        (l) => !/^(?:ok|not ok) \d+/.test(l) && COMPILE_OR_ENV_RE.test(l)
+      );
+      if (tapCompileLine || COMPILE_OR_ENV_RE.test(err)) {
+        errors = 1;
+      }
+    }
     const failures = errors > 0 ? 0 : notOkCount;
-    const passed = exitCode === 0 && notOkCount === 0 && errors === 0;
     const isValidRed = !passed && failures > 0 && errors === 0;
     return {
       format: 'tap',
@@ -151,7 +158,7 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
       failures,
       errors,
       isValidRed,
-      errorKind: errors > 0 ? 'compile_or_env' : (failures > 0 ? 'assertion' : null),
+      errorKind: passed ? null : (errors > 0 ? 'compile_or_env' : (failures > 0 ? 'assertion' : 'unstructured_failure')),
       reportDigest: sha256(JSON.stringify({ format: 'tap', total, failures, errors, passed })),
     };
   }
@@ -161,9 +168,19 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
   const specFail = out.match(/^ℹ fail (\d+)/m);
   if (specTests && specFail) {
     const total = Number(specTests[1]);
-    const failures = Number(specFail[1]);
-    const errors = (exitCode !== 0 && failures === 0) ? 1 : 0;
-    const passed = exitCode === 0 && failures === 0 && errors === 0;
+    const rawFailures = Number(specFail[1]);
+    const passed = exitCode === 0 && rawFailures === 0;
+    let errors = 0;
+    if (!passed) {
+      const nonTitleLines = out
+        .split(/\r?\n/)
+        .filter((l) => !/^\s*[✔✖ℹ]/.test(l))
+        .join('\n');
+      if (rawFailures === 0 || COMPILE_OR_ENV_RE.test(`${nonTitleLines}\n${err}`)) {
+        errors = 1;
+      }
+    }
+    const failures = errors > 0 ? 0 : rawFailures;
     const isValidRed = !passed && failures > 0 && errors === 0;
     return {
       format: 'node-spec',
@@ -172,7 +189,7 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
       failures,
       errors,
       isValidRed,
-      errorKind: errors > 0 ? 'compile_or_env' : (failures > 0 ? 'assertion' : null),
+      errorKind: passed ? null : (errors > 0 ? 'compile_or_env' : (failures > 0 ? 'assertion' : 'unstructured_failure')),
       reportDigest: sha256(JSON.stringify({ format: 'node-spec', total, failures, errors, passed })),
     };
   }

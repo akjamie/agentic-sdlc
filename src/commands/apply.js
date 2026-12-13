@@ -457,7 +457,14 @@ export function register(program) {
           const testSlots = pol?.runner?.test_slots ?? 1;
 
           const ac = new AbortController();
-          const onSig = () => { ac.abort(); };
+          let sigCount = 0;
+          const onSig = () => {
+            sigCount += 1;
+            if (sigCount >= 2) {
+              process.exit(130);
+            }
+            ac.abort();
+          };
           process.on('SIGINT', onSig);
           process.on('SIGTERM', onSig);
 
