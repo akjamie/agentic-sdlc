@@ -369,14 +369,14 @@ asdlc upgrade [--global]           # Seamless upgrade of CLI, engine, and schema
 
 ---
 
-## ⚙️ V2 Local DAG Runner (M0/M1 · `v2.0.0-alpha.1`)
+## ⚙️ V2 Local DAG Runner (M0–M3 · `v2.0.0-alpha.1`)
 
 The `v2` line introduces the **Local DAG Runner** (`src/run/`), evolving `asdlc apply` without breaking any V1 workflows:
 
-- **Impact Envelope & `tasks.yaml` DAG**: `proposal.md` declares a structured `## Impact` YAML `paths:` block (rejecting overly broad globs like `src/**` and brace expansions), and `tasks.yaml` defines tasks with `id`, `dependsOn`, `ac`, and `scope`. `tasks.md` is generated as a read-only projection.
-- **Isolated Worktrees & `merge --no-ff`**: Ready tasks execute concurrently (when `--concurrency > 1` and scopes do not overlap) in isolated per-task Git worktrees, merging back into a dedicated integration branch via `git merge --no-ff` without touching your active checkout.
+- **Impact Envelope & `.sdd/` DAG**: `proposal.md` declares a structured `## Impact` YAML `paths:` block (rejecting overly broad globs like `src/**` and brace expansions), and `.sdd/changes/<ID>/tasks.yaml` defines tasks with `id`, `dependsOn`, `ac`, and `scope`. Native `openspec/changes/<ID>/tasks.md` keeps its OpenSpec format and syncs checkboxes bidirectionally from the ledger.
+- **Isolated Worktrees, Trusted Tests & `merge --no-ff`**: Ready tasks execute concurrently (when `--concurrency > 1` and scopes do not overlap) in isolated per-task Git worktrees, run the base-ref trusted test command (with structured JSON/JUnit/TAP report verification and Green-no-test-edits guard), and merge via `git merge --no-ff`.
 - **Cross-Process Locks & Process-Tree Supervision**: Atomic `O_CREAT | O_EXCL` file locks enforce single-writer Change leases (`RUN_ALREADY_ACTIVE`), worker/test slot pools, PID-verified stale recovery, and Windows/POSIX process-tree termination.
-- **Hash-Chained Event Ledger & Resume**: `openspec/changes/<ID>/runner-events.jsonl` records SHA-256 hash-chained events (`run.started`, `task.started`, `task.interrupted`, `task.requeued`, `merged`, `blocked`, `run.paused`, `run.finished`), enabling `asdlc status <ID> --json` DAG inspection and clean resume after Ctrl-C or crashes.
+- **Hash-Chained Event Ledger & Independent Review**: `.sdd/changes/<ID>/runner-events.jsonl` records SHA-256 hash-chained events and bound review credentials (`specSha`, `planHash`, `headSha`, `diffDigest`), supporting up to 2 scoped review-fix rounds (`runner.review.harness`) and `asdlc verify <ID>` credential checks.
 - **Runner Execution Pace (`runner.mode`)**: Configure globally via `asdlc config set runner.mode <goal|guided>` or override per run with `--runner-mode`. Enforces L0–L3/confidence legality (`goal` is allowed only on L0/L1 with non-low confidence and no mandatory human review).
 
 See [**V2 Local DAG Runner Guide**](docs/v2-dag-runner.md) for the step-by-step walkthrough.

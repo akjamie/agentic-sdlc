@@ -12,9 +12,13 @@ import {
   invokeHarness,
   createHarnessExecutor,
   invokeReviewSession,
+  parseReviewVerdict,
+  parseJsonOutput,
+  validateModelName,
   probeHarnessSync,
   VALID_HARNESSES,
 } from '../src/run/harness.js';
+import { loadLedger, deriveState } from '../src/run/ledger.js';
 import { runChangeDag } from '../src/run/runner.js';
 
 function makeTmpDir(prefix) {
@@ -171,12 +175,16 @@ test('Harness Executor + DAG Runner: executes task via harness in worktree and w
         harness: 'opencode',
         repoRoot: repo,
         slug: 'h-demo',
+        testCommandOverride: `${JSON.stringify(process.execPath)} -e "console.log('TAP version 13\\nok 1 - pass')"`,
         adapterOverride: mockCommitAdapter,
       }),
     });
 
     assert.equal(res.status, 'completed');
     assert.equal(res.state.tasks.T1.status, 'done');
+    assert.ok(res.state.tasks.T1.reportDigest, 'green.recorded must bind reportDigest');
+    assert.ok(res.state.tasks.T1.testCmdHash, 'green.recorded must bind testCmdHash');
+    assert.ok(res.state.tasks.T1.testFileTreeHash, 'green.recorded must bind testFileTreeHash');
     assert.equal(fs.existsSync(ledgerPath(repo, 'h-demo')), true);
     assert.equal(fs.existsSync(dagStatePath(repo, 'h-demo')), true);
     // Verify openspec/changes/h-demo/tasks.md preserved native OpenSpec format & checked [x]
@@ -185,7 +193,7 @@ test('Harness Executor + DAG Runner: executes task via harness in worktree and w
     assert.match(updatedTasksMd, /- \[x\] 1\.1 \[IMPL\] Implement pay \(AC1\)/);
     assert.doesNotMatch(updatedTasksMd, /READ-ONLY PROJECTION/);
 
-    // Verify independent review session records credential and deduplicates same headSha
+    // Verify independent review session records credential (with planHash) and deduplicates same headSha
     const mockReviewAdapter = {
       id: 'mock-agy',
       command: process.execPath,
@@ -203,6 +211,10 @@ test('Harness Executor + DAG Runner: executes task via harness in worktree and w
     });
     assert.equal(rev1.skipped, false);
     assert.equal(rev1.verdict, 'APPROVE');
+    assert.ok(rev1.planHash, 'review credential must bind planHash');
+
+    const ledgerState = deriveState(loadLedger(repo, 'h-demo'));
+    assert.equal(ledgerState.review.planHash, rev1.planHash);
 
     const rev2 = await invokeReviewSession({
       harness: 'agy',
@@ -219,8 +231,37 @@ test('Harness Executor + DAG Runner: executes task via harness in worktree and w
   }
 });
 
-test('Harness Probe: probeHarnessSync handles installed/missing gracefully', () => {
-  const res = probeHarnessSync('agy');
-  assert.equal(res.harness, 'agy');
-  assert.equal(typeof res.ok, 'boolean');
+test('Review Verdict & Security (B2 & Major 2): rejects false APPROVE, prompt echo, model injection, and parses JSONL', () => {
+  // B2: negative mention before anchored Verdict line -> REQUEST_CHANGES (not APPROVE!)
+  assert.equal(
+    parseReviewVerdict({ text: 'This change is not ready. I cannot APPROVE it.\nVerdict: REQUEST_CHANGES' }),
+    'REQUEST_CHANGES'
+  );
+  // B2: prompt echo -> null (REVIEW_UNPARSEABLE)
+  assert.equal(parseReviewVerdict({ text: 'Respond with verdict: APPROVE or REQUEST_CHANGES' }), null);
+  // B2: conflicting standalone lines -> null
+  assert.equal(parseReviewVerdict({ text: 'APPROVE\nREQUEST_CHANGES' }), null);
+
+  // Major 2: model injection guard
+  assert.throws(() => validateModelName('glm-5.4 && calc.exe'), (err) => err.code === 'INVALID_MODEL');
+  assert.equal(validateModelName('agent-plan/glm-5.4'), 'agent-plan/glm-5.4');
+
+  // Minor: NDJSON / JSONL stream parsing
+  const streamed = parseJsonOutput('{"type":"start","sessionId":"s-99"}\n{"type":"done","result":"ok"}');
+  assert.equal(streamed.sessionId, 's-99');
+  assert.equal(streamed.text, 'ok');
+});
+
+test('Harness Probe: probeHarnessSync passes for real binary and fails for missing binary', () => {
+  const passRes = probeHarnessSync('agy', {
+    adapterOverride: { id: 'mock-bin', command: process.execPath, probeArgs: ['--version'] },
+  });
+  assert.equal(passRes.ok, true);
+  assert.match(passRes.version, /^v\d+/);
+
+  const failRes = probeHarnessSync('agy', {
+    adapterOverride: { id: 'missing-bin', command: 'no-such-harness-binary-xyz-999', probeArgs: ['--version'] },
+  });
+  assert.equal(failRes.ok, false);
+  assert.ok(failRes.error);
 });

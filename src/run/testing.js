@@ -80,12 +80,11 @@ export function computeTestFileTreeHash(worktreePath) {
 /**
  * Parse structured test output (JSON, JUnit XML, or TAP) to distinguish
  * assertion failures (valid Red) from compile/environment errors.
+ * Never overrides a structured pass using terminal text regexes.
  */
-export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0) {
+export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0, { allowUnstructured = false } = {}) {
   const out = String(stdout ?? '');
   const err = String(stderr ?? '');
-  const combined = `${out}\n${err}`;
-  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(combined);
 
   // 1. JSON report
   const trimmed = out.trim();
@@ -93,10 +92,10 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
     try {
       const data = JSON.parse(trimmed);
       const failures = Number(data.numFailedTests ?? data.failures ?? data.stats?.failures ?? 0);
-      const errors = Number(data.errors ?? data.numRuntimeErrorTestSuites ?? (hasCompileOrEnvErr ? 1 : 0));
+      const errors = Number(data.errors ?? data.numRuntimeErrorTestSuites ?? 0);
       const total = Number(data.numTotalTests ?? data.tests ?? data.stats?.tests ?? failures);
       const passed = exitCode === 0 && failures === 0 && errors === 0;
-      const isValidRed = !passed && failures > 0 && errors === 0 && !hasCompileOrEnvErr;
+      const isValidRed = !passed && failures > 0 && errors === 0;
       return {
         format: 'json',
         passed,
@@ -104,7 +103,7 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
         failures,
         errors,
         isValidRed,
-        errorKind: errors > 0 || hasCompileOrEnvErr ? 'compile_or_env' : (failures > 0 ? 'assertion' : null),
+        errorKind: errors > 0 ? 'compile_or_env' : (failures > 0 ? 'assertion' : null),
         reportDigest: sha256(JSON.stringify({ format: 'json', total, failures, errors, passed })),
       };
     } catch { /* fall through */ }
@@ -119,7 +118,7 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
     };
     const total = attr('tests');
     const failures = attr('failures');
-    const errors = attr('errors') + (hasCompileOrEnvErr ? 1 : 0);
+    const errors = attr('errors');
     const passed = exitCode === 0 && failures === 0 && errors === 0;
     const isValidRed = !passed && failures > 0 && errors === 0;
     return {
@@ -138,9 +137,10 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
   const tapLines = out.split(/\r?\n/);
   const okCount = tapLines.filter((l) => /^ok \d+/.test(l)).length;
   const notOkCount = tapLines.filter((l) => /^not ok \d+/.test(l)).length;
+  const tapErrorDiag = tapLines.some((l) => /^\s+(?:error:\s*['"]?|)(?:SyntaxError|ReferenceError|ERR_MODULE_NOT_FOUND|Cannot find module)\b/i.test(l) && !/^not ok \d+/.test(l));
   if (/^TAP version \d+/m.test(out) || okCount + notOkCount > 0) {
     const total = okCount + notOkCount;
-    const errors = hasCompileOrEnvErr ? 1 : 0;
+    const errors = (exitCode !== 0 && tapErrorDiag) ? 1 : 0;
     const failures = errors > 0 ? 0 : notOkCount;
     const passed = exitCode === 0 && notOkCount === 0 && errors === 0;
     const isValidRed = !passed && failures > 0 && errors === 0;
@@ -156,8 +156,9 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
     };
   }
 
-  // Unstructured output: cannot prove valid Red
-  const passed = exitCode === 0 && !hasCompileOrEnvErr;
+  // Unstructured output: reject missing structured report unless policy explicitly allows exit-code-only
+  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(`${out}\n${err}`);
+  const passed = Boolean(allowUnstructured && exitCode === 0 && !hasCompileOrEnvErr);
   return {
     format: 'unstructured',
     passed,
@@ -165,7 +166,7 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
     failures: passed ? 0 : 1,
     errors: passed ? 0 : 1,
     isValidRed: false,
-    errorKind: passed ? null : (hasCompileOrEnvErr ? 'compile_or_env' : 'unstructured_failure'),
+    errorKind: passed ? null : (hasCompileOrEnvErr ? 'compile_or_env' : 'missing_structured_report'),
     reportDigest: sha256(JSON.stringify({ format: 'unstructured', exitCode, passed })),
   };
 }
@@ -184,6 +185,7 @@ export async function runTrustedTestInWorktree({
   timeoutMs = 120000,
   signal = null,
   commandOverride = null,
+  allowUnstructured = false,
 }) {
   const { command, commandHash, source } = commandOverride
     ? { command: commandOverride, commandHash: sha256(commandOverride), source: 'trusted-override' }
@@ -203,7 +205,7 @@ export async function runTrustedTestInWorktree({
       timeoutMs,
       signal,
     });
-    const report = parseStructuredTestReport(res.stdout, res.stderr, res.exitCode);
+    const report = parseStructuredTestReport(res.stdout, res.stderr, res.exitCode, { allowUnstructured });
     const testFileTreeHash = computeTestFileTreeHash(worktreePath);
     return {
       command,

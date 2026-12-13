@@ -12,6 +12,7 @@ import {
 } from '../src/run/testing.js';
 import { runChangeDag } from '../src/run/runner.js';
 import { runReviewFixLoop } from '../src/run/harness.js';
+import { syncNativeTasksMdCheckboxes } from '../src/run/tasks-schema.js';
 import { sddChangeDir } from '../src/lib/paths.js';
 
 function makeTmpDir(prefix) {
@@ -29,7 +30,8 @@ function makeRepo(prefix) {
   fs.mkdirSync(path.join(repo, 'openspec', 'changes', 'm2-demo', 'specs', 'm2'), { recursive: true });
   fs.mkdirSync(sddChangeDir(repo, 'm2-demo'), { recursive: true });
 
-  fs.writeFileSync(path.join(repo, 'openspec', 'config.yaml'), 'schema: agentic-repo-change\ntest:\n  runner: node --version\n', 'utf8');
+  const tapCmd = `${JSON.stringify(process.execPath)} -e "console.log('TAP version 13\\nok 1 - pass')"`;
+  fs.writeFileSync(path.join(repo, 'openspec', 'config.yaml'), `schema: agentic-repo-change\ntest:\n  runner: ${JSON.stringify(tapCmd)}\n`, 'utf8');
   fs.writeFileSync(path.join(repo, 'src', 'm2', 'app.js'), 'export const v = 1;\n', 'utf8');
   fs.writeFileSync(path.join(repo, 'test', 'm2', 'app.test.js'), '// test\n', 'utf8');
   fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'm2-demo', 'proposal.md'), '# P\n## Impact\n```yaml\npaths:\n  - src/m2/**\n  - test/m2/**\n```\n', 'utf8');
@@ -47,7 +49,7 @@ test('M2 Trusted Test Command: reads from baseRef and ignores tampered workspace
     // Tamper workspace openspec/config.yaml without committing to main
     fs.writeFileSync(path.join(repo, 'openspec', 'config.yaml'), 'test:\n  runner: echo HACKED\n', 'utf8');
     const resolved = resolveTrustedTestCommand(repo, { baseRef: 'main' });
-    assert.equal(resolved.command, 'node --version');
+    assert.match(resolved.command, /TAP version 13/);
     assert.match(resolved.commandHash, /^sha256:/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
@@ -61,7 +63,7 @@ test('M2 Structured Test Reports: distinguishes assertion Red from compile/env e
   assert.equal(tapRed.isValidRed, true);
   assert.equal(tapRed.errorKind, 'assertion');
 
-  const tapCompile = parseStructuredTestReport('TAP version 13\nnot ok 1 - SyntaxError: Unexpected token\n', '', 1);
+  const tapCompile = parseStructuredTestReport('TAP version 13\nnot ok 1 - bad.test.js\n  ---\n  error: |-\n    SyntaxError: Unexpected token\n  ...\n', '', 1);
   assert.equal(tapCompile.isValidRed, false);
   assert.equal(tapCompile.errorKind, 'compile_or_env');
 
@@ -76,6 +78,23 @@ test('M2 Structured Test Reports: distinguishes assertion Red from compile/env e
   const jsonPass = parseStructuredTestReport(JSON.stringify({ numTotalTests: 2, numFailedTests: 0 }), '', 0);
   assert.equal(jsonPass.format, 'json');
   assert.equal(jsonPass.passed, true);
+
+  // Major 1a: Passing TAP with 'ENOENT' in title or 'Cannot find module' on stderr must remain passed=true
+  const tapPassWithWords = parseStructuredTestReport('TAP version 13\nok 1 - handles ENOENT gracefully\n', 'Cannot find module notice', 0);
+  assert.equal(tapPassWithWords.passed, true);
+
+  // Major 1b: Missing structured report on exit 0 is rejected by default
+  const unstructuredPass = parseStructuredTestReport('all good', '', 0);
+  assert.equal(unstructuredPass.passed, false);
+  assert.equal(unstructuredPass.errorKind, 'missing_structured_report');
+
+  // Major 6: Bidirectional checkbox sync unchecks requeued/pending tasks
+  const syncedUnchecked = syncNativeTasksMdCheckboxes(
+    '- [x] 1.1 [IMPL] Task T1 (AC1)\n',
+    { tasks: [{ id: 'T1', ac: ['AC1'] }] },
+    { tasks: { T1: { status: 'pending' } } }
+  );
+  assert.equal(syncedUnchecked, '- [ ] 1.1 [IMPL] Task T1 (AC1)\n');
 });
 
 test('M2 Red/Green Boundary & Integration Test: blocks Green that edits test files and runs K-task integration test', async () => {

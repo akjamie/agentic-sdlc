@@ -8,7 +8,7 @@ import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { isSinglePrLevel, readEffectiveLevel } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
-import { changeLockedPaths } from '../lib/policy.js';
+import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
 import { createHarnessExecutor, runReviewFixLoop, probeHarness } from '../run/harness.js';
 import { parseTasksYaml } from '../run/tasks-schema.js';
@@ -398,92 +398,125 @@ export function register(program) {
     .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())
     .option('--repo-root <path>')
     .action(async (changeId, opts) => {
-      const repoRoot = requireRepo(opts);
-      const slug = toChangeSlug(changeId);
-      const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
-      const hCfg = resolveHarnessConfig({
-        cliHarness: opts.harness,
-        cliReviewHarness: opts.reviewHarness,
-        cliImplModel: opts.model,
-        cliReviewModel: opts.reviewModel,
-        repoRoot,
-      });
+      try {
+        const repoRoot = requireRepo(opts);
+        const slug = toChangeSlug(changeId);
+        const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
+        const baseBranch = opts.targetBranch ?? opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
+        const hCfg = resolveHarnessConfig({
+          cliHarness: opts.harness,
+          cliReviewHarness: opts.reviewHarness,
+          cliImplModel: opts.model,
+          cliReviewModel: opts.reviewModel,
+          repoRoot,
+          baseRef: baseBranch,
+        });
 
-      if (exists(tasksYamlPath) && !opts.guardOnly && !opts.fromPr) {
-        const probe = await probeHarness(hCfg.harness);
-        if (!probe.ok) {
-          fail(`Harness '${hCfg.harness}' is not available: ${probe.error}`, {
-            code: 'HARNESS_UNAVAILABLE',
-            hint: `Ensure '${probe.command}' is installed and authenticated, or run \`asdlc doctor\`.`,
-          });
-        }
-        if (hCfg.reviewHarness && hCfg.reviewHarness !== hCfg.harness) {
-          const revProbe = await probeHarness(hCfg.reviewHarness);
-          if (!revProbe.ok) {
-            fail(`Review harness '${hCfg.reviewHarness}' is not available: ${revProbe.error}`, {
+        if (exists(tasksYamlPath) && !opts.guardOnly && !opts.fromPr && !opts.resolveThread) {
+          const guardCode = applyGuard(changeId, opts);
+          if (guardCode !== 0) {
+            process.exitCode = guardCode;
+            return;
+          }
+
+          const probe = await probeHarness(hCfg.harness);
+          if (!probe.ok) {
+            fail(`Harness '${hCfg.harness}' is not available: ${probe.error}`, {
               code: 'HARNESS_UNAVAILABLE',
-              hint: `Ensure '${revProbe.command}' is installed and authenticated, or run \`asdlc doctor\`.`,
+              hint: `Ensure '${probe.command}' is installed and authenticated, or run \`asdlc doctor\`.`,
             });
           }
-        }
-        const guardCode = applyGuard(changeId, opts);
-        if (guardCode !== 0) {
-          process.exitCode = guardCode;
+          if (hCfg.reviewHarness && hCfg.reviewHarness !== hCfg.harness) {
+            const revProbe = await probeHarness(hCfg.reviewHarness);
+            if (!revProbe.ok) {
+              fail(`Review harness '${hCfg.reviewHarness}' is not available: ${revProbe.error}`, {
+                code: 'HARNESS_UNAVAILABLE',
+                hint: `Ensure '${revProbe.command}' is installed and authenticated, or run \`asdlc doctor\`.`,
+              });
+            }
+          }
+
+          const levelInfo = readEffectiveLevel(repoRoot, slug, { baseRef: baseBranch });
+          const runnerMode = resolveRunnerMode({
+            cliMode: opts.runnerMode,
+            repoRoot,
+            baseRef: baseBranch,
+            riskLevel: levelInfo?.effectiveLevel || null,
+          });
+          const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
+          const integrationEvery = pol?.runner?.integration_every ?? 1;
+          const testSlots = pol?.runner?.test_slots ?? 1;
+
+          const ac = new AbortController();
+          const onSig = () => { ac.abort(); };
+          process.on('SIGINT', onSig);
+          process.on('SIGTERM', onSig);
+
+          let res;
+          let reviewLoopResult = null;
+          try {
+            res = await runChangeDag(changeId, {
+              repoRoot,
+              concurrency: opts.concurrency,
+              baseRef: baseBranch,
+              mode: runnerMode,
+              integrationTestEvery: integrationEvery,
+              testSlotCapacity: testSlots,
+              signal: ac.signal,
+              onEvent: (ev) => {
+                if (opts.json) return;
+                const taskLabel = ev.taskId ? ` [${ev.taskId}]` : '';
+                log.info(`[${slug}]${taskLabel} ${ev.type}${ev.payload?.reason ? ` (${ev.payload.reason})` : ''}`);
+              },
+              executor: createHarnessExecutor({
+                harness: hCfg.harness,
+                model: hCfg.implModel,
+                repoRoot,
+                slug,
+              }),
+            });
+            if (res.status === 'completed' && !ac.signal.aborted) {
+              if (!opts.json) {
+                log.info(`[${slug}] Running independent review via ${hCfg.reviewHarness}${hCfg.reviewModel ? ` (${hCfg.reviewModel})` : ''}...`);
+              }
+              const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
+              reviewLoopResult = await runReviewFixLoop({
+                implHarness: hCfg.harness,
+                implModel: hCfg.implModel,
+                reviewHarness: hCfg.reviewHarness,
+                reviewModel: hCfg.reviewModel,
+                repoRoot,
+                slug,
+                runId: res.runId,
+                integrationBranch: res.integrationBranch,
+                baseRef: baseBranch,
+                tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
+                signal: ac.signal,
+              });
+              res.review = reviewLoopResult.review;
+              res.reviewFixRounds = reviewLoopResult.rounds;
+            }
+          } finally {
+            process.removeListener('SIGINT', onSig);
+            process.removeListener('SIGTERM', onSig);
+          }
+
+          if (opts.json) {
+            jsonOut(res);
+          } else {
+            log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}${reviewLoopResult ? `, review=${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})` : ''}`);
+          }
+          const reviewOk = !reviewLoopResult || reviewLoopResult.ok;
+          process.exitCode = res.status === 'completed' && reviewOk ? 0 : 1;
           return;
         }
-        const levelInfo = readEffectiveLevel(repoRoot, slug);
-        const runnerMode = resolveRunnerMode({
-          cliMode: opts.runnerMode,
-          repoRoot,
-          riskLevel: levelInfo?.effectiveLevel || null,
-        });
-        const res = await runChangeDag(changeId, {
-          repoRoot,
-          concurrency: opts.concurrency,
-          mode: runnerMode,
-          onEvent: (ev) => {
-            if (opts.json) return;
-            const taskLabel = ev.taskId ? ` [${ev.taskId}]` : '';
-            log.info(`[${slug}]${taskLabel} ${ev.type}${ev.payload?.reason ? ` (${ev.payload.reason})` : ''}`);
-          },
-          executor: createHarnessExecutor({
-            harness: hCfg.harness,
-            model: hCfg.implModel,
-            repoRoot,
-            slug,
-          }),
-        });
-        let reviewLoopResult = null;
-        if (res.status === 'completed') {
-          if (!opts.json) {
-            log.info(`[${slug}] Running independent review via ${hCfg.reviewHarness}${hCfg.reviewModel ? ` (${hCfg.reviewModel})` : ''}...`);
-          }
-          const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
-          reviewLoopResult = await runReviewFixLoop({
-            implHarness: hCfg.harness,
-            implModel: hCfg.implModel,
-            reviewHarness: hCfg.reviewHarness,
-            reviewModel: hCfg.reviewModel,
-            repoRoot,
-            slug,
-            runId: res.runId,
-            integrationBranch: res.integrationBranch,
-            tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
-          });
-          res.review = reviewLoopResult.review;
-          res.reviewFixRounds = reviewLoopResult.rounds;
-        }
-        if (opts.json) {
-          jsonOut(res);
-        } else {
-          log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}${reviewLoopResult ? `, review=${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})` : ''}`);
-        }
-        const reviewOk = !reviewLoopResult || reviewLoopResult.ok;
-        process.exitCode = res.status === 'completed' && reviewOk ? 0 : 1;
-        return;
-      }
 
-      requireAgentRuntime('apply', opts);
-      process.exitCode = applyGuard(changeId, opts);
+        requireAgentRuntime('apply', opts);
+        process.exitCode = applyGuard(changeId, opts);
+      } catch (err) {
+        log.error(err?.message || String(err));
+        if (err?.hint) log.info(`hint: ${err.hint}`);
+        process.exitCode = err?.exitCode || 1;
+      }
     });
 }

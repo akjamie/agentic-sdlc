@@ -281,6 +281,7 @@ export function deriveState(events = [], tasksDoc = null) {
           specSha: p.specSha || null,
           planHash: p.planHash || null,
           diffDigest: p.diffDigest || null,
+          harness: p.harness || null,
           model: p.model || null,
           sessionId: p.sessionId || null,
           verdict: p.verdict || null,

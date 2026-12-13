@@ -143,6 +143,14 @@ export function initRepo(opts = {}) {
       if (b.status === 0) log.ok('built graphify code graph -> graphify-out/ (bound to HEAD)');
       else log.warn('graphify build failed (non-fatal)');
       if (ensureGitignore(repoRoot)) log.ok('added graphify-out/ to .gitignore');
+      const giPath = path.join(repoRoot, '.gitignore');
+      const giCur = exists(giPath) ? readText(giPath) : '';
+      const sddIgnores = ['.asdlc/', '.sdd/**/runner-events.jsonl', '.sdd/**/dag-state.json', '.sdd/**/runs/'];
+      const missingIgnores = sddIgnores.filter((line) => !giCur.split(/\r?\n/).some((l) => l.trim() === line));
+      if (missingIgnores.length > 0) {
+        writeText(giPath, `${giCur.trimEnd()}\n${missingIgnores.join('\n')}\n`);
+        log.ok('added .asdlc/ and .sdd/ runtime artifacts to .gitignore');
+      }
     }
   }
 

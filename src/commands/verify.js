@@ -756,16 +756,32 @@ export function runVerify(changeId, opts = {}) {
     try {
       const events = loadLedger(repoRoot, slug);
       const tYamlPath = resolveTasksYamlPath(repoRoot, slug);
-      const tDoc = exists(tYamlPath) ? parseTasksYaml(readText(tYamlPath)).doc : null;
-      sddState = deriveState(events, tDoc);
-      const rec = reconcileWithGit(sddState, repoRoot);
-      const notDone = Object.values(sddState.tasks).filter((t) => t.status !== 'done' && t.status !== 'skipped');
-      if (rec.downgraded.length > 0) {
-        add('evidence-binding', 'fail', `ledger/Git mismatch: missing commit(s) for ${rec.downgraded.join(', ')}`);
-      } else if (notDone.length > 0) {
-        add('evidence-binding', 'fail', `${notDone.length} DAG task(s) not done in .sdd/ ledger`);
+      if (!exists(tYamlPath)) {
+        add('evidence-binding', 'fail', 'runner-events.jsonl exists but tasks.yaml is missing');
       } else {
-        add('evidence-binding', 'pass', `${Object.keys(sddState.tasks).length} DAG task(s) verified in .sdd/ ledger & Git`);
+        const parsedYaml = parseTasksYaml(readText(tYamlPath));
+        const tDoc = parsedYaml.ok ? parsedYaml.doc : null;
+        if (!tDoc) {
+          add('evidence-binding', 'fail', `invalid tasks.yaml: ${parsedYaml.errors.join('; ')}`);
+        } else {
+          sddState = deriveState(events, tDoc);
+          const rec = reconcileWithGit(sddState, repoRoot);
+          const tasksList = Object.values(sddState.tasks);
+          const notDone = tasksList.filter((t) => t.status !== 'done' && t.status !== 'skipped');
+          const missingDigests = tasksList.filter((t) => t.status === 'done' && (!t.greenCommit || !t.reportDigest || !t.testCmdHash));
+          const tasksMdMismatch = exists(tasksPath) && countUncheckedTasks(readText(tasksPath)) > 0 && notDone.length === 0;
+          if (rec.downgraded.length > 0) {
+            add('evidence-binding', 'fail', `ledger/Git mismatch: missing commit(s) for ${rec.downgraded.join(', ')}`);
+          } else if (notDone.length > 0) {
+            add('evidence-binding', 'fail', `${notDone.length} DAG task(s) not done in .sdd/ ledger`);
+          } else if (missingDigests.length > 0) {
+            add('evidence-binding', 'fail', `missing greenCommit/reportDigest/testCmdHash for ${missingDigests.map((t) => t.id).join(', ')}`);
+          } else if (tasksMdMismatch) {
+            add('evidence-binding', 'fail', 'tasks.md has unchecked tasks out of sync with .sdd/ ledger');
+          } else {
+            add('evidence-binding', 'pass', `${tasksList.length} DAG task(s) verified with Git + report digests`);
+          }
+        }
       }
     } catch (err) {
       add('evidence-binding', 'fail', `ledger verification failed: ${err.message}`);
@@ -846,20 +862,24 @@ export function runVerify(changeId, opts = {}) {
   const vcfg = readYamlConfig(repoRoot, { baseRef: base }).verify ?? {};
   const command = process.env.ASDLC_VERIFY_COMMAND ?? vcfg.command;
   const required2 = Boolean(opts.required ?? vcfg.required ?? false);
+  if (sddState?.review) {
+    const headCommit = (git(['rev-parse', head], repoRoot, { allowFail: true }) || '').trim();
+    const intHead = sddState.run?.integrationBranch
+      ? (git(['rev-parse', sddState.run.integrationBranch], repoRoot, { allowFail: true }) || '').trim()
+      : null;
+    const headMatches = sddState.review.headSha === headCommit || (intHead && sddState.review.headSha === intHead);
+    if (sddState.review.verdict === 'APPROVE' && headMatches) {
+      add('review-credential', 'pass', `bound review credential (${sddState.review.harness || 'harness'}:${sddState.review.model || 'default'} @ ${sddState.review.headSha.slice(0, 8)})`);
+    } else if (!headMatches) {
+      add('review-credential', 'fail', `bound review credential is stale (reviewed ${sddState.review.headSha?.slice(0, 8)}, current ${(headCommit || intHead || '').slice(0, 8)})`);
+    } else {
+      add('review-credential', 'fail', `bound review verdict is ${sddState.review.verdict}`);
+    }
+  }
+
   if (!command) {
     if (sddState?.review) {
-      const headCommit = (git(['rev-parse', head], repoRoot, { allowFail: true }) || '').trim();
-      const intHead = sddState.run?.integrationBranch
-        ? (git(['rev-parse', sddState.run.integrationBranch], repoRoot, { allowFail: true }) || '').trim()
-        : null;
-      const headMatches = sddState.review.headSha === headCommit || (intHead && sddState.review.headSha === intHead);
-      if (sddState.review.verdict === 'APPROVE' && headMatches) {
-        add('AI verification', 'pass', `bound review credential (${sddState.review.harness || 'harness'}:${sddState.review.model || 'default'} @ ${sddState.review.headSha.slice(0, 8)})`);
-      } else if (!headMatches) {
-        add('AI verification', 'fail', `bound review credential is stale (reviewed ${sddState.review.headSha?.slice(0, 8)}, current ${(headCommit || intHead || '').slice(0, 8)})`);
-      } else {
-        add('AI verification', 'fail', `bound review verdict is ${sddState.review.verdict}`);
-      }
+      // Already verified above via review-credential without re-calling AI
     } else if (opts.aiReviewResult && (opts.aiReviewResult.status === 'passed' || opts.aiReviewResult.status === 'failed')) {
       add('AI verification', opts.aiReviewResult.status === 'passed' ? 'pass' : 'fail', opts.aiReviewResult.summary || 'independent AI implementation review');
     } else {

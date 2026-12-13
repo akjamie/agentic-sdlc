@@ -366,29 +366,41 @@ export function renderTasksMdProjection(slug, tasksDoc, derivedState = null) {
 }
 
 /**
- * Update checkboxes in an existing native OpenSpec `tasks.md` in-place
- * without altering its OpenSpec Markdown format.
+ * Synchronize checkboxes in an existing native OpenSpec `tasks.md` bidirectionally
+ * from derived ledger state without altering its OpenSpec Markdown format.
  */
 export function syncNativeTasksMdCheckboxes(tasksMdText, tasksDoc, derivedState = null) {
   const doneAcs = new Set();
   const doneIds = new Set();
+  const notDoneAcs = new Set();
+  const notDoneIds = new Set();
   const taskStates = derivedState?.tasks || {};
   for (const t of tasksDoc?.tasks || []) {
     if (taskStates[t.id]?.status === 'done') {
       doneIds.add(t.id);
       for (const ac of t.ac || []) doneAcs.add(ac);
+    } else {
+      notDoneIds.add(t.id);
+      for (const ac of t.ac || []) notDoneAcs.add(ac);
     }
   }
 
   return String(tasksMdText ?? '')
     .split(/\r?\n/)
     .map((line) => {
-      if (!/^\s*-\s+\[\s\]/.test(line)) return line;
+      const m = line.match(/^(\s*-\s+)\[([ xX])\]/);
+      if (!m) return line;
       const acMatches = line.match(/\bAC\d+\b/g) || [];
-      const matchesAc = acMatches.length > 0 && acMatches.every((ac) => doneAcs.has(ac));
-      const matchesId = [...doneIds].some((id) => new RegExp(`\\b${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(line));
-      if (matchesAc || matchesId) {
-        return line.replace(/^(\s*-\s+)\[\s\]/, '$1[x]');
+      const allAcsDone = acMatches.length > 0 && acMatches.every((ac) => doneAcs.has(ac) && !notDoneAcs.has(ac));
+      const anyAcNotDone = acMatches.some((ac) => notDoneAcs.has(ac));
+      const matchesDoneId = [...doneIds].some((id) => new RegExp(`\\b${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(line));
+      const matchesNotDoneId = [...notDoneIds].some((id) => new RegExp(`\\b${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(line));
+
+      if ((allAcsDone || matchesDoneId) && !anyAcNotDone && !matchesNotDoneId) {
+        return line.replace(/^(\s*-\s+)\[[ xX]\]/, '$1[x]');
+      }
+      if (anyAcNotDone || matchesNotDoneId) {
+        return line.replace(/^(\s*-\s+)\[[ xX]\]/, '$1[ ]');
       }
       return line;
     })

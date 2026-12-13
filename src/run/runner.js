@@ -70,8 +70,8 @@ export async function runChangeDag(changeId, opts = {}) {
     defaultTimeoutMs = 300000,
     lockDir = null,
     slotWaitTimeoutMs = 60000,
-    integrationTestEvery = 0,
-    testSlotCapacity = 1,
+    integrationTestEvery = null,
+    testSlotCapacity = null,
     testCommandOverride = null,
     signal = null,
     keepWorktrees = false,
@@ -133,7 +133,9 @@ export async function runChangeDag(changeId, opts = {}) {
     if (!impact.found || impact.error) {
       fail(`Impact envelope invalid for '${slug}': ${impact.error || 'missing Impact YAML paths block'}`, { code: 'IMPACT_INVALID' });
     }
-    const policy = loadPolicy(repoRoot);
+    const policy = loadPolicy(repoRoot, { baseRef: baseRef || 'HEAD' });
+    const effectiveIntegrationEvery = integrationTestEvery ?? policy?.runner?.integration_every ?? 0;
+    const effectiveTestSlots = testSlotCapacity ?? policy?.runner?.test_slots ?? 1;
     const envCheck = validateImpactEnvelope(impact.paths, {
       repoRoot,
       policy,
@@ -252,6 +254,15 @@ export async function runChangeDag(changeId, opts = {}) {
         }));
         started = true;
 
+        const specSlice = specAcs
+          .filter((a) => (task.ac || []).includes(a.id))
+          .map((a) => `${a.id}: ${a.text}${a.testPath ? ` (test: ${a.testPath})` : ''}`);
+        const latestBeforeStart = deriveState(loadLedger(repoRoot, slug), tasksDoc);
+        const dependencySummary = (task.dependsOn || []).map((depId) => {
+          const dt = latestBeforeStart.tasks[depId];
+          return `${depId} (${dt?.title || depId}): merged=${dt?.mergeCommit?.slice(0, 8) || 'none'}`;
+        });
+
         const execPromise = Promise.resolve(executor({
           task,
           slug,
@@ -260,6 +271,10 @@ export async function runChangeDag(changeId, opts = {}) {
           worktreePath: wt.worktreePath,
           taskBranch: wt.branch,
           baseSha: wt.baseSha,
+          baseRef: effectiveBaseRef,
+          specSlice,
+          dependencySummary,
+          testSlotCapacity: effectiveTestSlots,
           env: { ASDLC_TASK_ID: task.id },
           signal: taskAbort.signal,
         }));
@@ -411,7 +426,7 @@ export async function runChangeDag(changeId, opts = {}) {
                 },
               }));
               mergedCount += 1;
-              if (integrationTestEvery > 0 && mergedCount % integrationTestEvery === 0) {
+              if (effectiveIntegrationEvery > 0 && mergedCount % effectiveIntegrationEvery === 0) {
                 const intTest = await runTrustedTestInWorktree({
                   repoRoot,
                   worktreePath: intWt.worktreePath,
@@ -419,7 +434,7 @@ export async function runChangeDag(changeId, opts = {}) {
                   taskId: `${task.id}-integration`,
                   runId,
                   lockDir,
-                  testSlotCapacity,
+                  testSlotCapacity: effectiveTestSlots,
                   signal,
                   commandOverride: testCommandOverride,
                 });
@@ -565,10 +580,32 @@ export async function runChangeDag(changeId, opts = {}) {
       await Promise.race(inFlight.values());
     }
 
+    const preFinalEvents = loadLedger(repoRoot, slug);
+    const preFinalState = deriveState(preFinalEvents, tasksDoc);
+    const preAllDone = Object.values(preFinalState.tasks).every((t) => t.status === 'done' || t.status === 'skipped');
+    const isPaused = Boolean(signal?.aborted || pauseReason);
+    let integrationFailed = false;
+
+    if (!isPaused && preAllDone && effectiveIntegrationEvery > 0 && mergedCount > 0 && mergedCount % effectiveIntegrationEvery !== 0) {
+      const finalIntTest = await runTrustedTestInWorktree({
+        repoRoot,
+        worktreePath: intWt.worktreePath,
+        baseRef: effectiveBaseRef,
+        taskId: 'final-integration',
+        runId,
+        lockDir,
+        testSlotCapacity: effectiveTestSlots,
+        signal,
+        commandOverride: testCommandOverride,
+      });
+      if (!finalIntTest.report.passed) {
+        integrationFailed = true;
+      }
+    }
+
     const finalEvents = loadLedger(repoRoot, slug);
     const finalState = deriveState(finalEvents, tasksDoc);
-    const allDone = Object.values(finalState.tasks).every((t) => t.status === 'done' || t.status === 'skipped');
-    const isPaused = Boolean(signal?.aborted || pauseReason);
+    const allDone = !integrationFailed && Object.values(finalState.tasks).every((t) => t.status === 'done' || t.status === 'skipped');
     const finalStatus = isPaused ? 'paused' : (allDone ? 'completed' : 'blocked');
 
     if (!isPaused) {

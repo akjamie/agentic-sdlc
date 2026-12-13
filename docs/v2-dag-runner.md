@@ -1,6 +1,6 @@
 # V2 Local DAG Runner Guide (`v2.0.0-alpha.1`)
 
-This guide covers the **M0 + M1** capabilities of the V2 Local DAG Runner on the `v2` branch. All existing V1 workflows remain fully backward-compatible when `tasks.yaml` is not present.
+This guide covers the **M0–M3** capabilities of the V2 Local DAG Runner on the `v2` branch. All existing V1 workflows remain fully backward-compatible when `tasks.yaml` is not present.
 
 ---
 
@@ -9,8 +9,8 @@ This guide covers the **M0 + M1** capabilities of the V2 Local DAG Runner on the
 ### Execution Pace (`runner.mode`)
 `runner.mode` controls execution pace (`guided` vs `goal`) independently of `workflow_mode` (`supervised` | `spec-first` | `auto`):
 
-- **`guided`** *(default)*: Pauses at checkpoints; valid for all risk levels (`L0`–`L3`).
-- **`goal`**: Advances through the DAG without intermediate pauses unless `BLOCK`, `SPEC_GAP`, timeout, or gate failure occurs. Allowed **only** on `L0`/`L1` changes with non-low confidence and no `mandatory_human_review`.
+- **`guided`** *(default)*: Enforced for `L2`/`L3`, low confidence, and `mandatory_human_review`; `runner.mode` is recorded in the ledger and validated against the risk matrix (checkpoint pause hooks are scheduled for M4).
+- **`goal`**: Allowed **only** on `L0`/`L1` changes with non-low confidence and no `mandatory_human_review`.
 
 Set globally in `~/.asdlc/config.yaml`:
 
@@ -102,10 +102,10 @@ tasks:
 
 ## 4. Programmatic DAG Runner (`src/run/runner.js`)
 
-In M1, the core DAG execution engine (`runChangeDag`) can be driven directly with a task executor:
+The core DAG execution engine (`runChangeDag`) can also be driven directly with a task executor:
 
 - Acquires a single-writer Change lease (`RUN_ALREADY_ACTIVE` if another runner is active on the same change)
 - Creates an isolated integration branch (`asdlc/int/<slug>/<runId>`) and per-task worktrees (`asdlc/task/<slug>/<runId>/<taskId>`) without touching your main checkout
-- Runs non-overlapping ready tasks concurrently up to `concurrency`
+- Runs non-overlapping ready tasks concurrently up to `concurrency`, runs trusted tests and enforces Green-no-test-edits
 - Merges completed tasks via `git merge --no-ff` (preserving commit SHAs; never rebases)
-- Persists SHA-256 hash-chained events in `openspec/changes/<ID>/runner-events.jsonl` and resumes cleanly after Ctrl-C (`task.interrupted` → `task.requeued`) or crashes (`running` → `task.requeued`)
+- Persists SHA-256 hash-chained events in `.sdd/changes/<ID>/runner-events.jsonl` and resumes cleanly after Ctrl-C (`task.interrupted` → `task.requeued`) or crashes (`running` → `task.requeued`)
