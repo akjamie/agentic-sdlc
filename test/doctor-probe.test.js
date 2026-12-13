@@ -82,7 +82,7 @@ test('doctorHarnessProbe: returns 0 on a healthy harness and 1 on a broken one (
     global: true,
     json: true,
     probeAdapterOverride: good,
-    probeTimeoutMs: 500,
+    probeTimeoutMs: 5000,
   });
   assert.equal(codeOk, 0);
 

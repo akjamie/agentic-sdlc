@@ -156,6 +156,82 @@ test('driveSpecAuthoring: standalone CLI drives planning harness, collects answe
   }
 });
 
+test('driveSpecAuthoring: multi-round clarifications consume the injected answer queue in order (history is not re-consumed)', async () => {
+  const repo = tmpRepo();
+  try {
+    const slug = newChange('build planner demo module', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'plan-demo',
+      standaloneDrive: true,
+    });
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+
+    // Fake harness that raises a DIFFERENT question on rounds 1 and 2, records every
+    // prompt it receives, and finalizes on round 3.
+    const script = `
+const fs = require('fs'); const path = require('path');
+const cwd = process.cwd();
+const prompt = fs.readFileSync(0, 'utf8');
+const roundFile = path.join(cwd, '.fake-plan-round');
+const round = fs.existsSync(roundFile) ? (Number(fs.readFileSync(roundFile, 'utf8')) || 0) + 1 : 1;
+fs.writeFileSync(roundFile, String(round));
+fs.appendFileSync(path.join(cwd, '.plan-prompts.jsonl'), JSON.stringify({ round, prompt }) + '\\n');
+const slug = 'plan-demo';
+const cdir = path.join(cwd, 'openspec', 'changes', slug);
+fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+fs.mkdirSync(path.join(cwd, '.sdd', 'changes', slug), { recursive: true });
+if (round === 1) {
+  fs.writeFileSync(path.join(cdir, 'clarifications.md'), '# Clarifications\\n\\n## Open questions\\n- [OPEN] Storage backend? (recommended: Postgres)\\n');
+} else if (round === 2) {
+  fs.writeFileSync(path.join(cdir, 'clarifications.md'), '# Clarifications\\n\\n## Open questions\\n- [OPEN] Retry policy? (recommended: exponential)\\n');
+} else {
+  fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\\n\\n## Impact\\n\\n\`\`\`yaml\\npaths:\\n  - src/planner-demo/**\\n  - test/planner-demo/**\\n\`\`\`\\n');
+  fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\\nImplements the planner demo capability end-to-end with full test coverage.\\n## ADDED Requirements\\n### Requirement: Demo capability\\nThe system SHALL demo.\\n#### Scenario: S\\n- **GIVEN** x\\n- **WHEN** y\\n- **THEN** z\\n- [ ] AC1: works (test: test/planner-demo/app.test.js)\\n## Test Strategy\\nUnit\\n');
+  fs.writeFileSync(path.join(cdir, 'clarifications.md'), '# Clarifications\\n\\n## Settled decisions\\n- Storage backend? -> Postgres\\n- Retry policy? -> exponential\\n\\n## Open questions\\n<!-- none -->\\n');
+  fs.writeFileSync(path.join(cdir, 'tasks.md'), '# Tasks\\n\\n- [ ] T1 [IMPL] demo\\n');
+}
+console.log(JSON.stringify({ sessionId: 'plan-' + round, result: 'ok', text: 'round ' + round }));
+`;
+    const adapter = {
+      id: 'mock-plan-multi',
+      command: process.execPath,
+      useStdin: true,
+      probeArgs: ['-e', 'console.log("fake-plan 2.0.0")'],
+      buildArgs: () => ['-e', script],
+      parseOutput: parseJsonOutput,
+    };
+
+    const lintCode = await driveSpecAuthoring({
+      repoRoot: repo,
+      slug,
+      requirement: 'build planner demo module',
+      opts: { adapterOverride: adapter, answers: ['Postgres', 'exponential'] },
+    });
+    assert.equal(lintCode, 0);
+
+    const prompts = fs.readFileSync(path.join(repo, '.plan-prompts.jsonl'), 'utf8')
+      .trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(prompts.length, 3);
+
+    // Round 2 sees the round-1 decision as history.
+    assert.match(prompts[1].prompt, /Storage backend\? \(recommended: Postgres\) -> Postgres/);
+    assert.doesNotMatch(prompts[1].prompt, /Retry policy\?/);
+
+    // Round 3 sees BOTH decisions, each paired with its own answer (not re-consumed).
+    assert.match(prompts[2].prompt, /Storage backend\? \(recommended: Postgres\) -> Postgres/);
+    assert.match(prompts[2].prompt, /Retry policy\? \(recommended: exponential\) -> exponential/);
+    assert.doesNotMatch(prompts[2].prompt, /exponential -> Postgres|Postgres -> exponential/);
+
+    const clar = fs.readFileSync(path.join(cdir, 'clarifications.md'), 'utf8');
+    assert.doesNotMatch(clar, /\[OPEN\]/);
+    assert.match(clar, /Storage backend\? -> Postgres/);
+    assert.match(clar, /Retry policy\? -> exponential/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('driveSpecAuthoring: non-interactive without answers leaves open questions and does not fail the process', async () => {
   const repo = tmpRepo();
   try {

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { runChangeDag } from '../src/run/runner.js';
-import { loadLedger, appendEvent } from '../src/run/ledger.js';
+import { loadLedger, appendEvent, computeEventHash, GENESIS_HASH, LEDGER_FILE } from '../src/run/ledger.js';
 import { applyPlanEvolution, computePlanDrift, renderPlanDriftSummary } from '../src/run/plan-evolution.js';
 import { computeRunnerMetrics, renderRunnerMetricsDashboard } from '../src/run/metrics.js';
 import { sddChangeDir } from '../src/lib/paths.js';
@@ -296,6 +296,131 @@ test('M4 runner metrics: reports max concurrency, overlap ratio, resume rate, an
     assert.ok(metrics.overlapRatioVsSerialPct !== null && metrics.overlapRatioVsSerialPct > 0, 'overlap ratio should be positive for a parallel run');
     assert.equal(metrics.blockedReasons.test_blocked, 1);
     assert.match(renderRunnerMetricsDashboard(metrics), /Max observed concurrency/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+function writeRawLedger(repo, slug, events) {
+  const dir = sddChangeDir(repo, slug);
+  fs.mkdirSync(dir, { recursive: true });
+  let prevHash = GENESIS_HASH;
+  const lines = events.map((e, i) => {
+    const body = {
+      v: 1,
+      seq: i + 1,
+      ts: e.ts,
+      runId: e.runId ?? null,
+      type: e.type,
+      taskId: e.taskId ?? null,
+      payload: e.payload ?? {},
+      prevHash,
+    };
+    const record = { ...body, hash: computeEventHash(body) };
+    prevHash = record.hash;
+    return JSON.stringify(record);
+  });
+  fs.writeFileSync(path.join(dir, LEDGER_FILE), `${lines.join('\n')}\n`, 'utf8');
+}
+
+function daysAgo(n) {
+  return new Date(Date.now() - n * 24 * 60 * 60 * 1000).toISOString();
+}
+
+test('M4 runner metrics: applies the days window, counts unique interrupted tasks, and totals every pause reason', () => {
+  const repo = makeTmpRepo('asdlc-m4-metrics-window-');
+  try {
+    writeRawLedger(repo, 'old-change', [
+      { ts: daysAgo(40), runId: 'r-old', type: 'run.started', payload: { concurrency: 2 } },
+      { ts: daysAgo(40), runId: 'r-old', type: 'run.finished', payload: { status: 'completed', maxObservedConcurrency: 2 } },
+    ]);
+    writeRawLedger(repo, 'fresh-change', [
+      { ts: daysAgo(1), runId: 'r-new', type: 'run.started', payload: { concurrency: 2 } },
+      { ts: daysAgo(1), runId: 'r-new', type: 'task.started', taskId: 'T1' },
+      { ts: daysAgo(1), runId: 'r-new', type: 'task.interrupted', taskId: 'T1', payload: { reason: 'aborted' } },
+      { ts: daysAgo(1), runId: 'r-new', type: 'task.interrupted', taskId: 'T1', payload: { reason: 'aborted' } },
+      { ts: daysAgo(1), runId: 'r-new', type: 'merged', taskId: 'T1' },
+      { ts: daysAgo(1), runId: 'r-new', type: 'run.paused', payload: { reason: 'slot_timeout' } },
+    ]);
+
+    const recent = computeRunnerMetrics(repo, { days: 30 });
+    assert.equal(recent.changesScanned, 1, 'events older than the window must be excluded');
+    assert.equal(recent.runs.total, 1);
+    assert.equal(recent.runs.paused, 1, 'slot_timeout pauses must be counted as pauses');
+    assert.deepEqual(recent.resume, { interruptedTasks: 1, recoveredTasks: 1, successRatePct: 100 });
+
+    const wide = computeRunnerMetrics(repo, { days: 90 });
+    assert.equal(wide.changesScanned, 2, 'a wider window includes the old change');
+    assert.equal(wide.runs.completed, 1);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('M4 plan evolution: split re-points dependents to the last subtask and skip bridges dangling deps', () => {
+  const repo = makeTmpRepo('asdlc-m4-evolve-edges-');
+  try {
+    const tasksYamlPath = path.join(sddChangeDir(repo, 'm4-demo'), 'tasks.yaml');
+    fs.writeFileSync(tasksYamlPath, `version: 1
+tasks:
+  - id: T1
+    title: Base A
+    ac: [AC1]
+    scope: [src/a/**]
+  - id: T2
+    title: Shared B
+    dependsOn: [T1]
+    ac: [AC1, AC2]
+    scope: [src/a/**]
+  - id: T3
+    title: Downstream C
+    dependsOn: [T2]
+    ac: [AC3]
+    scope: [src/b/**]
+  - id: T4
+    title: Downstream D
+    dependsOn: [T2]
+    ac: [AC4]
+    scope: [src/c/**]
+`, 'utf8');
+
+    const specAcs = [{ id: 'AC1' }, { id: 'AC2' }, { id: 'AC3' }, { id: 'AC4' }];
+    const impactPaths = ['src/a/**', 'src/b/**', 'src/c/**'];
+
+    // Split T2 (T2a -> T2b chain): downstream dependents must wait for T2b (the last).
+    const split = applyPlanEvolution({
+      repoRoot: repo,
+      slug: 'm4-demo',
+      specAcs,
+      impactPaths,
+      mutations: [{
+        type: 'split',
+        taskId: 'T2',
+        into: [
+          { id: 'T2a', title: 'part a', ac: ['AC2'], scope: ['src/a/**'] },
+          { id: 'T2b', title: 'part b', ac: ['AC1'], scope: ['src/a/**'] },
+        ],
+      }],
+    });
+    assert.equal(split.ok, true, split.errors?.join('; '));
+    let doc = parseTasksYaml(fs.readFileSync(tasksYamlPath, 'utf8')).doc;
+    const byId = Object.fromEntries(doc.tasks.map((t) => [t.id, t]));
+    assert.deepEqual(byId.T2b.dependsOn, ['T2a'], 'subtasks chain in order');
+    assert.deepEqual(byId.T3.dependsOn, ['T2b'], 'downstream must wait for the LAST subtask');
+    assert.deepEqual(byId.T4.dependsOn, ['T2b'], 'downstream must wait for the LAST subtask');
+
+    // Skip T1: T2a must bridge onto T1's prerequisites (none) so no dangling edge remains.
+    const skip = applyPlanEvolution({
+      repoRoot: repo,
+      slug: 'm4-demo',
+      specAcs,
+      impactPaths,
+      mutations: [{ type: 'skip', taskId: 'T1', reason: 'AC1 covered by T2b' }],
+    });
+    assert.equal(skip.ok, true, skip.errors?.join('; '));
+    doc = parseTasksYaml(fs.readFileSync(tasksYamlPath, 'utf8')).doc;
+    assert.equal(doc.tasks.some((t) => t.id === 'T1'), false);
+    assert.deepEqual(doc.tasks.find((t) => t.id === 'T2a').dependsOn, []);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

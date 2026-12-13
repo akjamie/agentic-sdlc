@@ -8,10 +8,11 @@ import { loadLedger, deriveState } from './ledger.js';
  * M4 runner metrics (SDD §8): aggregates local `.sdd/changes/*` DAG ledgers into
  * run-level throughput/recovery metrics:
  * - max observed concurrency (per run.finished payload + task-start overlap)
- * - overlap ratio vs serial baseline (1 - parallelWall / serialSum per parallel run)
- * - resume success rate (interrupted tasks that later reached done / total interrupted)
+ * - overlap ratio vs serial baseline (1 - union(intervals) / sum(intervals) per parallel run)
+ * - resume success rate (unique interrupted tasks that later reached done / unique interrupted)
  * - review-fix rounds (max plan.evolved review_fix_round round across changes)
  * - BLOCKED reasons tally
+ * Events are filtered to the last `days` window (all events when days <= 0).
  * Pure local computation; never contacts the network or a live KB.
  */
 export function computeRunnerMetrics(repoRoot, { days = 30 } = {}) {
@@ -28,12 +29,12 @@ export function computeRunnerMetrics(repoRoot, { days = 30 } = {}) {
   };
   if (!fs.existsSync(changesDir)) return empty;
 
-  const cutoffMs = Date.now() - (Number(days) * 24 * 60 * 60 * 1000);
+  const cutoffMs = Number.isFinite(Number(days)) && Number(days) > 0
+    ? Date.now() - (Number(days) * 24 * 60 * 60 * 1000)
+    : null;
   let maxObservedConcurrency = 0;
   const overlapRatios = [];
-  let interruptedTasks = 0;
   const interruptedByTask = new Map();
-  let mergedByTask = 0;
   const mergedTaskIds = new Set();
   let reviewFixRounds = 0;
   const blockedReasons = new Map();
@@ -51,6 +52,12 @@ export function computeRunnerMetrics(repoRoot, { days = 30 } = {}) {
       events = loadLedger(repoRoot, slug);
     } catch {
       continue; // tampered/missing ledger: skip, don't fail metrics
+    }
+    if (cutoffMs !== null) {
+      events = events.filter((ev) => {
+        const ts = new Date(ev.ts).getTime();
+        return Number.isFinite(ts) ? ts >= cutoffMs : true;
+      });
     }
     if (events.length === 0) continue;
     changesScanned += 1;
@@ -70,12 +77,14 @@ export function computeRunnerMetrics(repoRoot, { days = 30 } = {}) {
           break;
         case 'merged':
           run.terminals.set(ev.taskId, new Date(ev.ts).getTime());
-          mergedTaskIds.add(ev.taskId);
+          mergedTaskIds.add(`${slug}:${ev.taskId}`);
           break;
         case 'task.interrupted':
           run.terminals.set(ev.taskId, new Date(ev.ts).getTime());
-          interruptedTasks += 1;
-          interruptedByTask.set(ev.taskId, (interruptedByTask.get(ev.taskId) || 0) + 1);
+          {
+            const key = `${slug}:${ev.taskId}`;
+            interruptedByTask.set(key, (interruptedByTask.get(key) || 0) + 1);
+          }
           break;
         case 'blocked':
           run.terminals.set(ev.taskId, new Date(ev.ts).getTime());
@@ -99,11 +108,8 @@ export function computeRunnerMetrics(repoRoot, { days = 30 } = {}) {
           break;
         case 'run.paused':
           run.pausedReason = ev.payload?.reason || 'checkpoint';
-          if (ev.payload?.reason === 'checkpoint_wave_completed' || ev.payload?.reason === 'checkpoint_pre_review' || ev.payload?.reason === 'risk_escalated_to_guided') {
-            pausedRuns += 1;
-          } else if (ev.payload?.reason === 'lease_lost') {
-            // not a normal pause; ignore for run classification
-          }
+          // Any pause except a lost lease is a real guided/aborted/halt pause.
+          if (ev.payload?.reason !== 'lease_lost') pausedRuns += 1;
           break;
         default:
           break;
@@ -144,12 +150,14 @@ export function computeRunnerMetrics(repoRoot, { days = 30 } = {}) {
     }
   }
 
-  // Resume success: interrupted tasks that later reached done
+  // Resume success: interrupted tasks that later reached done. Count unique tasks (not
+  // raw interruption events) so a task interrupted twice still counts once.
+  const interruptedUnique = interruptedByTask.size;
   let recoveredTasks = 0;
-  for (const tid of mergedTaskIds) {
-    if (interruptedByTask.has(tid)) recoveredTasks += 1;
+  for (const key of mergedTaskIds) {
+    if (interruptedByTask.has(key)) recoveredTasks += 1;
   }
-  const resumeRate = interruptedTasks > 0 ? Math.round((recoveredTasks / interruptedTasks) * 100) : null;
+  const resumeRate = interruptedUnique > 0 ? Math.round((recoveredTasks / interruptedUnique) * 100) : null;
   const meanOverlap = overlapRatios.length > 0 ? Math.round((overlapRatios.reduce((a, b) => a + b, 0) / overlapRatios.length) * 100) : null;
   const blockedSorted = [...blockedReasons.entries()].sort((a, b) => b[1] - a[1]);
 
@@ -160,7 +168,7 @@ export function computeRunnerMetrics(repoRoot, { days = 30 } = {}) {
     maxObservedConcurrency,
     overlapRatioVsSerialPct: meanOverlap,
     resume: {
-      interruptedTasks,
+      interruptedTasks: interruptedUnique,
       recoveredTasks,
       successRatePct: resumeRate,
     },

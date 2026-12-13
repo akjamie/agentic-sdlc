@@ -32,7 +32,7 @@ function deepCloneTasks(doc) {
  * Supported mutation shapes (applied in order):
  * - { type: 'split', taskId, into: [{ id, title, ac, scope }, ...] } — replace a task with
  *   subtasks; each subtask must inherit a non-empty subset of ACs/scope; the original's
- *   dependents are re-pointed to the first subtask (and subtasks chain in order).
+ *   dependents are re-pointed to the LAST subtask (subtasks chain in order).
  * - { type: 'add', task: { id, title, ac, scope, dependsOn } } — insert a new task.
  * - { type: 'deps', taskId, addDependsOn: [ids] } — add dependency edges only (never remove).
  * - { type: 'scope', taskId, addScope: [globs] } — narrow/extend a task's scope, still within envelope.
@@ -88,9 +88,15 @@ export function applyPlanEvolution({
         dependsOn: i === 0 ? [...(target.dependsOn || [])] : [subIds[i - 1]],
       }));
       const rest = doc.tasks.filter((t) => t.id !== m.taskId);
-      doc.tasks = rest.map((t) => (t.dependsOn || []).includes(m.taskId)
-        ? { ...t, dependsOn: t.dependsOn.map((d) => (d === m.taskId ? subIds[0] : d)) }
-        : t);
+      // Downstream dependents must wait for the WHOLE split, i.e. the last subtask
+      // (subtasks are chained in order).
+      const lastSubId = subIds[subIds.length - 1];
+      doc.tasks = rest.map((t) => ((t.dependsOn || []).includes(m.taskId)
+        ? {
+          ...t,
+          dependsOn: [...new Set(t.dependsOn.flatMap((d) => (d === m.taskId ? [lastSubId] : [d])))],
+        }
+        : t));
       doc.tasks.push(...subTasks);
       events.push({ type: 'plan.evolved', taskId: m.taskId, payload: { reason: `split_into_${subIds.join(',')}` } });
     } else if (m.type === 'add') {
@@ -123,7 +129,17 @@ export function applyPlanEvolution({
     } else if (m.type === 'skip') {
       const target = doc.tasks.find((t) => t.id === m.taskId);
       if (!target) return { ok: false, doc, errors: [`skip: unknown task '${m.taskId}'`], events };
-      doc.tasks = doc.tasks.filter((t) => t.id !== m.taskId);
+      // Bridge downstream dependents onto the skipped task's own prerequisites so no
+      // dangling dependsOn edge remains (deduped, self-edges dropped).
+      const inheritedDeps = [...(target.dependsOn || [])];
+      doc.tasks = doc.tasks
+        .filter((t) => t.id !== m.taskId)
+        .map((t) => ((t.dependsOn || []).includes(m.taskId)
+          ? {
+            ...t,
+            dependsOn: [...new Set(t.dependsOn.flatMap((d) => (d === m.taskId ? inheritedDeps : [d])))].filter((d) => d !== t.id),
+          }
+          : t));
       events.push({ type: 'skipped', taskId: m.taskId, payload: { reason: m.reason || 'conditional_skip' } });
     } else {
       return { ok: false, doc, errors: [`unknown mutation type '${m.type}'`], events };

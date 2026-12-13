@@ -3,6 +3,7 @@ import readline from 'node:readline';
 import { exists, readText, writeText, ensureDir, walkFiles } from '../lib/fs.js';
 import { changeDir, sddChangeDir, sddRunDir, resolveTasksYamlPath } from '../lib/paths.js';
 import { resolveHarnessConfig } from '../lib/config.js';
+import { loadPolicy } from '../lib/policy.js';
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { runLint } from '../commands/lint.js';
@@ -190,6 +191,8 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
     cliImplModel: opts.model,
     repoRoot,
   });
+  const pol = loadPolicy(repoRoot);
+  const allowAutoApprove = pol?.runner?.allow_auto_approve !== false;
 
   const probe = await probeHarness(hCfg.harness, { adapterOverride: opts.adapterOverride });
   if (!probe.ok) {
@@ -201,7 +204,11 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
 
   const cdir = changeDir(repoRoot, slug);
   const maxRounds = Number(opts.planRounds) || 3;
+  // Unconsumed injected answers (FIFO) vs. accumulated "question -> answer" history
+  // handed back to the harness. Keeping them separate prevents round-1 history strings
+  // from being consumed as answers to round-2 questions.
   const answers = Array.isArray(opts.answers) ? [...opts.answers] : [];
+  const settledHistory = [];
   const intakeNote = '';
   const designSeeded = exists(path.join(cdir, 'design.md'));
 
@@ -214,7 +221,7 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
       round,
       intakeNote,
       designSeeded,
-      answered: answers.length > 0 ? answers : [],
+      answered: settledHistory,
     });
     await invokeHarness({
       harness: hCfg.harness,
@@ -223,6 +230,7 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
       prompt,
       cwd: repoRoot,
       timeoutMs: Number(opts.planTimeoutMs) || 600000,
+      allowAutoApprove,
       logPath: path.join(sddRunDir(repoRoot, slug, 'plan'), `round-${round}.log`),
       adapterOverride: opts.adapterOverride,
     });
@@ -250,9 +258,12 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
       continue;
     }
     if (collected.length > 0) {
-      const n = settleClarifications(cdir, collected);
+      // Build the history entries BEFORE settling: settleClarifications consumes the
+      // answers array it is given.
+      const historyEntries = collected.map((a, i) => `${open[i]} -> ${a}`);
+      const n = settleClarifications(cdir, [...collected]);
       log.ok(`[standalone] recorded ${n} settled decision(s); re-invoking planning harness...`);
-      answers.unshift(...collected.map((a, i) => `${open[i]} -> ${a}`));
+      settledHistory.push(...historyEntries);
     }
   }
 
