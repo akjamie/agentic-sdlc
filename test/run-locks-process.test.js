@@ -170,3 +170,9 @@ test('M0 Process Supervision: kills entire process tree (parent + grandchild) on
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('M0 Process Supervision (POSIX): signal-killed child reports non-zero exitCode', { skip: process.platform === 'win32' }, async () => {
+  const res = await spawnSupervised(process.execPath, ['-e', "process.kill(process.pid, 'SIGKILL')"]);
+  assert.equal(res.signal, 'SIGKILL');
+  assert.ok(res.exitCode > 0, `expected non-zero exitCode for SIGKILL, got ${res.exitCode}`);
+});

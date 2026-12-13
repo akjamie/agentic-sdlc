@@ -8,9 +8,11 @@ export function integrationBranchName(slug, runId) {
   return `asdlc/int/${slug}/${runId}`;
 }
 
-export function taskBranchName(slug, runId, taskId) {
+export function taskBranchName(slug, runId, taskId, attempt = 1) {
   const safeTask = String(taskId).replace(/[^a-zA-Z0-9._-]/g, '-');
-  return `asdlc/task/${slug}/${runId}/${safeTask}`;
+  return attempt > 1
+    ? `asdlc/task/${slug}/${runId}/${safeTask}-a${attempt}`
+    : `asdlc/task/${slug}/${runId}/${safeTask}`;
 }
 
 export function runWorktreesRoot(repoRoot, slug, runId) {
@@ -51,9 +53,9 @@ export function ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef = 'HE
 /**
  * Create an isolated task worktree branched from the current integration HEAD.
  */
-export function createTaskWorktree(repoRoot, slug, runId, taskId, { fromRef } = {}) {
+export function createTaskWorktree(repoRoot, slug, runId, taskId, { fromRef, attempt = 1 } = {}) {
   const intBranch = fromRef || integrationBranchName(slug, runId);
-  const branch = taskBranchName(slug, runId, taskId);
+  const branch = taskBranchName(slug, runId, taskId, attempt);
   const root = runWorktreesRoot(repoRoot, slug, runId);
   const safeTask = String(taskId).replace(/[^a-zA-Z0-9._-]/g, '-');
   const wtDir = path.join(root, `task-${safeTask}`);

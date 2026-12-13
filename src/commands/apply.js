@@ -243,16 +243,14 @@ export function applyGuard(changeId, opts = {}) {
   }
 
   const isAutoPr = opts.autoPr === true || (opts.autoPr === undefined && meta.autoPr === 'true');
-  if (opts.runnerMode) {
-    resolveRunnerMode({
-      cliMode: opts.runnerMode,
-      repoRoot,
-      baseRef: branch,
-      riskLevel: effectiveLevel,
-      confidence: effectiveConfidence,
-      mandatoryHumanReview: effectiveMandatoryHumanReview,
-    });
-  }
+  resolveRunnerMode({
+    cliMode: opts.runnerMode,
+    repoRoot,
+    baseRef: branch,
+    riskLevel: effectiveLevel,
+    confidence: effectiveConfidence,
+    mandatoryHumanReview: effectiveMandatoryHumanReview,
+  });
   const shaDisplay = approvedSha ? ` (specSha: ${approvedSha.slice(0, 8)}, state: ready_for_impl)` : ` (state: ready_for_impl)`;
   emit(log.ok, `${slug} is READY FOR IMPLEMENTATION on ${branch}${shaDisplay}`);
 

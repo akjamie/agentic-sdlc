@@ -66,6 +66,7 @@ export async function runChangeDag(changeId, opts = {}) {
     maxIterations = 2,
     defaultTimeoutMs = 300000,
     lockDir = null,
+    slotWaitTimeoutMs = 60000,
     signal = null,
     keepWorktrees = false,
     onEvent = null,
@@ -203,6 +204,7 @@ export async function runChangeDag(changeId, opts = {}) {
     const inFlight = new Map();
     const retryCounts = new Map();
     const tasksById = new Map(tasksDoc.tasks.map((t) => [t.id, t]));
+    let pauseReason = null;
 
     const launchTask = async (task) => {
       let workerSlot = null;
@@ -222,10 +224,12 @@ export async function runChangeDag(changeId, opts = {}) {
           capacity: workerPoolCapacity,
           runId,
           lockDir,
+          waitTimeoutMs: slotWaitTimeoutMs,
           signal,
         });
 
-        wt = createTaskWorktree(repoRoot, slug, runId, task.id, { fromRef: intWt.branch });
+        const attempt = (retryCounts.get(task.id) || 0) + 1;
+        wt = createTaskWorktree(repoRoot, slug, runId, task.id, { fromRef: intWt.branch, attempt });
         const workerId = `worker-${workerSlot.target}`;
 
         emit(appendEvent(repoRoot, slug, {
@@ -355,6 +359,16 @@ export async function runChangeDag(changeId, opts = {}) {
         // Serialized merge queue (merge --no-ff only)
         await new Promise((resolveMerge, rejectMerge) => {
           mergeQueue = mergeQueue.then(() => {
+            if (leaseLost) {
+              emit(appendEvent(repoRoot, slug, {
+                runId,
+                type: 'task.interrupted',
+                taskId: task.id,
+                payload: { reason: 'lease_lost' },
+              }));
+              resolveMerge();
+              return;
+            }
             const merged = mergeTaskNoFf(intWt.worktreePath, wt.branch, task.id);
             if (merged.ok) {
               emit(appendEvent(repoRoot, slug, {
@@ -399,13 +413,15 @@ export async function runChangeDag(changeId, opts = {}) {
         });
       } catch (err) {
         const isAborted = err?.code === 'ABORTED' || signal?.aborted;
-        if (isAborted) {
+        const isSlotTimeout = err?.code === 'SLOT_TIMEOUT';
+        if (isAborted || isSlotTimeout) {
+          if (isSlotTimeout) pauseReason = 'slot_timeout';
           if (started) {
             emit(appendEvent(repoRoot, slug, {
               runId,
               type: 'task.interrupted',
               taskId: task.id,
-              payload: { reason: 'aborted' },
+              payload: { reason: isSlotTimeout ? 'slot_timeout' : 'aborted' },
             }));
           }
         } else {
@@ -432,16 +448,21 @@ export async function runChangeDag(changeId, opts = {}) {
         if (inFlight.size > 0) {
           await Promise.allSettled(inFlight.values());
         }
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'run.paused',
+          payload: { reason: 'lease_lost' },
+        }));
         fail(`lost Change lease for '${slug}' after consecutive heartbeat failures`, { code: 'LEASE_LOST' });
       }
-      if (signal?.aborted) {
+      if (signal?.aborted || pauseReason) {
         if (inFlight.size > 0) {
           await Promise.allSettled(inFlight.values());
         }
         emit(appendEvent(repoRoot, slug, {
           runId,
           type: 'run.paused',
-          payload: { reason: 'aborted' },
+          payload: { reason: pauseReason || 'aborted' },
         }));
         break;
       }
@@ -485,7 +506,7 @@ export async function runChangeDag(changeId, opts = {}) {
       }
 
       if (inFlight.size === 0) {
-        if (signal?.aborted) continue;
+        if (signal?.aborted || pauseReason) continue;
         break;
       }
 
@@ -495,9 +516,10 @@ export async function runChangeDag(changeId, opts = {}) {
     const finalEvents = loadLedger(repoRoot, slug);
     const finalState = deriveState(finalEvents, tasksDoc);
     const allDone = Object.values(finalState.tasks).every((t) => t.status === 'done' || t.status === 'skipped');
-    const finalStatus = signal?.aborted ? 'paused' : (allDone ? 'completed' : 'blocked');
+    const isPaused = Boolean(signal?.aborted || pauseReason);
+    const finalStatus = isPaused ? 'paused' : (allDone ? 'completed' : 'blocked');
 
-    if (!signal?.aborted) {
+    if (!isPaused) {
       emit(appendEvent(repoRoot, slug, {
         runId,
         type: 'run.finished',

@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { runChangeDag } from '../src/run/runner.js';
 import { appendEvent, loadLedger, deriveState } from '../src/run/ledger.js';
 import { tryAcquireSlot, releaseLock } from '../src/run/locks.js';
+import { taskBranchName } from '../src/run/worktree.js';
 import { runLint } from '../src/commands/lint.js';
 import { statusChange } from '../src/commands/status.js';
 
@@ -321,6 +322,31 @@ test('M1 DAG Runner (Major 1 & 6): rejects empty executor result and missing Imp
       (err) => err.code === 'IMPACT_INVALID'
     );
   } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('M1 DAG Runner (non-blocking): SLOT_TIMEOUT pauses cleanly and retry branches use attempt suffix', async () => {
+  assert.equal(taskBranchName('dag-demo', 'r1', 'T1', 1), 'asdlc/task/dag-demo/r1/T1');
+  assert.equal(taskBranchName('dag-demo', 'r1', 'T1', 2), 'asdlc/task/dag-demo/r1/T1-a2');
+
+  const repo = makeTmpRepo('asdlc-dag-slottimeout-');
+  const heldSlot = tryAcquireSlot(repo, 'worker', { capacity: 1, runId: 'other-change' });
+  assert.equal(heldSlot.acquired, true);
+  try {
+    const res = await runChangeDag('dag-demo', {
+      repoRoot: repo,
+      concurrency: 1,
+      workerPoolCapacity: 1,
+      slotWaitTimeoutMs: 100,
+      executor: async () => ({}),
+    });
+    assert.equal(res.status, 'paused');
+    assert.equal(res.state.tasks.T1.status, 'pending');
+    const events = loadLedger(repo, 'dag-demo');
+    assert.ok(events.some((e) => e.type === 'run.paused' && e.payload?.reason === 'slot_timeout'));
+  } finally {
+    releaseLock(heldSlot.handle);
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
