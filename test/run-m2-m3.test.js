@@ -1,0 +1,219 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import {
+  resolveTrustedTestCommand,
+  parseStructuredTestReport,
+  checkGreenNoTestEdits,
+  runTrustedTestInWorktree,
+} from '../src/run/testing.js';
+import { runChangeDag } from '../src/run/runner.js';
+import { runReviewFixLoop } from '../src/run/harness.js';
+import { sddChangeDir } from '../src/lib/paths.js';
+
+function makeTmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeRepo(prefix) {
+  const repo = makeTmpDir(prefix);
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+
+  fs.mkdirSync(path.join(repo, 'src', 'm2'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'test', 'm2'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'openspec', 'changes', 'm2-demo', 'specs', 'm2'), { recursive: true });
+  fs.mkdirSync(sddChangeDir(repo, 'm2-demo'), { recursive: true });
+
+  fs.writeFileSync(path.join(repo, 'openspec', 'config.yaml'), 'schema: agentic-repo-change\ntest:\n  runner: node --version\n', 'utf8');
+  fs.writeFileSync(path.join(repo, 'src', 'm2', 'app.js'), 'export const v = 1;\n', 'utf8');
+  fs.writeFileSync(path.join(repo, 'test', 'm2', 'app.test.js'), '// test\n', 'utf8');
+  fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'm2-demo', 'proposal.md'), '# P\n## Impact\n```yaml\npaths:\n  - src/m2/**\n  - test/m2/**\n```\n', 'utf8');
+  fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'm2-demo', 'specs', 'm2', 'spec.md'), '## Purpose\nM2\n## ADDED Requirements\n### Requirement: M2\nSHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/m2/app.test.js)\n## Test Strategy\nUnit\n', 'utf8');
+  fs.writeFileSync(path.join(sddChangeDir(repo, 'm2-demo'), 'tasks.yaml'), 'version: 1\ntasks:\n  - id: T1\n    title: Impl m2\n    ac: [AC1]\n    scope: [src/m2/**, test/m2/**]\n', 'utf8');
+
+  execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+  return repo;
+}
+
+test('M2 Trusted Test Command: reads from baseRef and ignores tampered workspace config', () => {
+  const repo = makeRepo('asdlc-m2-cmd-');
+  try {
+    // Tamper workspace openspec/config.yaml without committing to main
+    fs.writeFileSync(path.join(repo, 'openspec', 'config.yaml'), 'test:\n  runner: echo HACKED\n', 'utf8');
+    const resolved = resolveTrustedTestCommand(repo, { baseRef: 'main' });
+    assert.equal(resolved.command, 'node --version');
+    assert.match(resolved.commandHash, /^sha256:/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('M2 Structured Test Reports: distinguishes assertion Red from compile/env errors across TAP, JUnit, and JSON', () => {
+  const tapRed = parseStructuredTestReport('TAP version 13\nnot ok 1 - expected 1 to equal 2\n', '', 1);
+  assert.equal(tapRed.format, 'tap');
+  assert.equal(tapRed.passed, false);
+  assert.equal(tapRed.isValidRed, true);
+  assert.equal(tapRed.errorKind, 'assertion');
+
+  const tapCompile = parseStructuredTestReport('TAP version 13\nnot ok 1 - SyntaxError: Unexpected token\n', '', 1);
+  assert.equal(tapCompile.isValidRed, false);
+  assert.equal(tapCompile.errorKind, 'compile_or_env');
+
+  const junitRed = parseStructuredTestReport('<testsuite tests="3" failures="1" errors="0"></testsuite>', '', 1);
+  assert.equal(junitRed.format, 'junit');
+  assert.equal(junitRed.isValidRed, true);
+
+  const junitErr = parseStructuredTestReport('<testsuite tests="3" failures="0" errors="1"></testsuite>', '', 1);
+  assert.equal(junitErr.isValidRed, false);
+  assert.equal(junitErr.errorKind, 'compile_or_env');
+
+  const jsonPass = parseStructuredTestReport(JSON.stringify({ numTotalTests: 2, numFailedTests: 0 }), '', 0);
+  assert.equal(jsonPass.format, 'json');
+  assert.equal(jsonPass.passed, true);
+});
+
+test('M2 Red/Green Boundary & Integration Test: blocks Green that edits test files and runs K-task integration test', async () => {
+  const repo = makeRepo('asdlc-m2-green-');
+  try {
+    // 1. Green modifying a test file after redCommit must be blocked
+    const resBad = await runChangeDag('m2-demo', {
+      repoRoot: repo,
+      concurrency: 1,
+      executor: async ({ worktreePath }) => {
+        fs.writeFileSync(path.join(worktreePath, 'test', 'm2', 'app.test.js'), '// red\n', 'utf8');
+        execFileSync('git', ['add', 'test/m2/app.test.js'], { cwd: worktreePath, stdio: 'ignore' });
+        execFileSync('git', ['commit', '-m', 'test: red'], { cwd: worktreePath, stdio: 'ignore' });
+        const redCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath, encoding: 'utf8' }).trim();
+
+        fs.writeFileSync(path.join(worktreePath, 'src', 'm2', 'app.js'), 'export const v = 2;\n', 'utf8');
+        fs.writeFileSync(path.join(worktreePath, 'test', 'm2', 'app.test.js'), '// green cheated\n', 'utf8');
+        execFileSync('git', ['add', '.'], { cwd: worktreePath, stdio: 'ignore' });
+        execFileSync('git', ['commit', '-m', 'feat: green'], { cwd: worktreePath, stdio: 'ignore' });
+        const greenCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath, encoding: 'utf8' }).trim();
+
+        return { redCommit, greenCommit };
+      },
+    });
+    assert.equal(resBad.status, 'blocked');
+    assert.match(resBad.state.tasks.T1.reason, /green_modified_test_files/);
+
+    // 2. Valid Red -> Green + integrationTestEvery: 1 passes
+    const repo2 = makeRepo('asdlc-m2-int-');
+    try {
+      const resOk = await runChangeDag('m2-demo', {
+        repoRoot: repo2,
+        concurrency: 1,
+        integrationTestEvery: 1,
+        executor: async ({ worktreePath }) => {
+          fs.writeFileSync(path.join(worktreePath, 'test', 'm2', 'app.test.js'), '// red\n', 'utf8');
+          execFileSync('git', ['add', 'test/m2/app.test.js'], { cwd: worktreePath, stdio: 'ignore' });
+          execFileSync('git', ['commit', '-m', 'test: red'], { cwd: worktreePath, stdio: 'ignore' });
+          const redCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath, encoding: 'utf8' }).trim();
+
+          fs.writeFileSync(path.join(worktreePath, 'src', 'm2', 'app.js'), 'export const v = 2;\n', 'utf8');
+          execFileSync('git', ['add', 'src/m2/app.js'], { cwd: worktreePath, stdio: 'ignore' });
+          execFileSync('git', ['commit', '-m', 'feat: green'], { cwd: worktreePath, stdio: 'ignore' });
+          const greenCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath, encoding: 'utf8' }).trim();
+
+          const testRun = await runTrustedTestInWorktree({
+            repoRoot: repo2,
+            worktreePath,
+            baseRef: 'main',
+            taskId: 'T1',
+            runId: 'r-test',
+          });
+          assert.equal(testRun.report.passed, true);
+          return { redCommit, greenCommit, reportDigest: testRun.report.reportDigest };
+        },
+      });
+      assert.equal(resOk.status, 'completed');
+    } finally {
+      fs.rmSync(repo2, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('M3 Review Fix Loop: converges within 2 fix rounds and blocks when unresolved after 2 rounds', async () => {
+  const repo = makeRepo('asdlc-m3-loop-');
+  try {
+    execFileSync('git', ['branch', 'int-branch', 'main'], { cwd: repo, stdio: 'ignore' });
+
+    let reviewCalls = 0;
+    const convergingReview = {
+      id: 'mock-rev',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => {
+        reviewCalls += 1;
+        const verdict = reviewCalls === 1 ? 'REQUEST_CHANGES' : 'APPROVE';
+        return ['-e', `console.log(JSON.stringify({ sessionId: "rev-${reviewCalls}", verdict: "${verdict}" }))`];
+      },
+    };
+    const fixAdapter = {
+      id: 'mock-fix',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => [
+        '-e',
+        `const fs = require('fs'); const { execFileSync } = require('child_process');
+         fs.writeFileSync('src/m2/app.js', 'export const v = ' + Date.now() + ';\\n');
+         execFileSync('git', ['add', 'src/m2/app.js']);
+         execFileSync('git', ['commit', '-m', 'fix: address review']);`,
+      ],
+    };
+
+    const res1 = await runReviewFixLoop({
+      implHarness: 'opencode',
+      reviewHarness: 'agy',
+      repoRoot: repo,
+      slug: 'm2-demo',
+      runId: 'r-conv',
+      integrationBranch: 'int-branch',
+      baseRef: 'main',
+      tasksDoc: { tasks: [{ id: 'T1', scope: ['src/m2/**', 'test/m2/**'] }] },
+      implAdapterOverride: fixAdapter,
+      reviewAdapterOverride: convergingReview,
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.rounds, 1);
+
+    // Always REQUEST_CHANGES -> blocks after 2 rounds (fresh repo so headSha is unreviewed)
+    const repo2 = makeRepo('asdlc-m3-block-');
+    try {
+      execFileSync('git', ['branch', 'int-branch', 'main'], { cwd: repo2, stdio: 'ignore' });
+      const alwaysReject = {
+        id: 'mock-rev-reject',
+        command: process.execPath,
+        useStdin: true,
+        buildArgs: () => ['-e', 'console.log(JSON.stringify({ verdict: "REQUEST_CHANGES" }))'],
+      };
+      const res2 = await runReviewFixLoop({
+        implHarness: 'opencode',
+        reviewHarness: 'agy',
+        repoRoot: repo2,
+        slug: 'm2-demo',
+        runId: 'r-block',
+        integrationBranch: 'int-branch',
+        baseRef: 'main',
+        tasksDoc: { tasks: [{ id: 'T1', scope: ['src/m2/**', 'test/m2/**'] }] },
+        implAdapterOverride: fixAdapter,
+        reviewAdapterOverride: alwaysReject,
+      });
+      assert.equal(res2.ok, false);
+      assert.equal(res2.rounds, 2);
+      assert.equal(res2.reason, 'review_not_converged_after_2_rounds');
+    } finally {
+      fs.rmSync(repo2, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

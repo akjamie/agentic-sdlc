@@ -10,7 +10,8 @@ import { isSinglePrLevel, readEffectiveLevel } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
-import { createHarnessExecutor, invokeReviewSession, probeHarness } from '../run/harness.js';
+import { createHarnessExecutor, runReviewFixLoop, probeHarness } from '../run/harness.js';
+import { parseTasksYaml } from '../run/tasks-schema.js';
 import { assess, loadLatestAssessment } from '../assess/index.js';
 import {
   triagePullRequest,
@@ -452,27 +453,32 @@ export function register(program) {
             slug,
           }),
         });
-        let reviewResult = null;
+        let reviewLoopResult = null;
         if (res.status === 'completed') {
           if (!opts.json) {
             log.info(`[${slug}] Running independent review via ${hCfg.reviewHarness}${hCfg.reviewModel ? ` (${hCfg.reviewModel})` : ''}...`);
           }
-          reviewResult = await invokeReviewSession({
-            harness: hCfg.reviewHarness,
-            model: hCfg.reviewModel,
+          const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
+          reviewLoopResult = await runReviewFixLoop({
+            implHarness: hCfg.harness,
+            implModel: hCfg.implModel,
+            reviewHarness: hCfg.reviewHarness,
+            reviewModel: hCfg.reviewModel,
             repoRoot,
             slug,
             runId: res.runId,
             integrationBranch: res.integrationBranch,
+            tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
           });
-          res.review = reviewResult;
+          res.review = reviewLoopResult.review;
+          res.reviewFixRounds = reviewLoopResult.rounds;
         }
         if (opts.json) {
           jsonOut(res);
         } else {
-          log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}${reviewResult ? `, review=${reviewResult.verdict}` : ''}`);
+          log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}${reviewLoopResult ? `, review=${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})` : ''}`);
         }
-        const reviewOk = !reviewResult || reviewResult.verdict === 'APPROVE';
+        const reviewOk = !reviewLoopResult || reviewLoopResult.ok;
         process.exitCode = res.status === 'completed' && reviewOk ? 0 : 1;
         return;
       }

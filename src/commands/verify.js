@@ -3,7 +3,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { exists, readText, writeText, walkFiles } from '../lib/fs.js';
 import { readYaml, parseYaml } from '../lib/yaml.js';
-import { openspecDir, changeDir } from '../lib/paths.js';
+import { openspecDir, changeDir, resolveTasksYamlPath } from '../lib/paths.js';
+import { loadLedger, deriveState, reconcileWithGit, ledgerPath } from '../run/ledger.js';
+import { parseTasksYaml } from '../run/tasks-schema.js';
 import { requireRepo, toChangeSlug, readLintConfig, jsonOut } from '../lib/cliutil.js';
 import { validateChange } from '../lib/openspec.js';
 import { runShell } from '../lib/exec.js';
@@ -748,6 +750,28 @@ export function runVerify(changeId, opts = {}) {
     add('tdd-evidence', evidence.ok ? 'pass' : 'fail', evidence.detail);
   }
 
+  let sddState = null;
+  const sddLedgerFile = ledgerPath(repoRoot, slug);
+  if (exists(sddLedgerFile)) {
+    try {
+      const events = loadLedger(repoRoot, slug);
+      const tYamlPath = resolveTasksYamlPath(repoRoot, slug);
+      const tDoc = exists(tYamlPath) ? parseTasksYaml(readText(tYamlPath)).doc : null;
+      sddState = deriveState(events, tDoc);
+      const rec = reconcileWithGit(sddState, repoRoot);
+      const notDone = Object.values(sddState.tasks).filter((t) => t.status !== 'done' && t.status !== 'skipped');
+      if (rec.downgraded.length > 0) {
+        add('evidence-binding', 'fail', `ledger/Git mismatch: missing commit(s) for ${rec.downgraded.join(', ')}`);
+      } else if (notDone.length > 0) {
+        add('evidence-binding', 'fail', `${notDone.length} DAG task(s) not done in .sdd/ ledger`);
+      } else {
+        add('evidence-binding', 'pass', `${Object.keys(sddState.tasks).length} DAG task(s) verified in .sdd/ ledger & Git`);
+      }
+    } catch (err) {
+      add('evidence-binding', 'fail', `ledger verification failed: ${err.message}`);
+    }
+  }
+
   const { rules } = readLintConfig(repoRoot);
   const findings = [];
   for (const file of specFiles) {
@@ -823,7 +847,20 @@ export function runVerify(changeId, opts = {}) {
   const command = process.env.ASDLC_VERIFY_COMMAND ?? vcfg.command;
   const required2 = Boolean(opts.required ?? vcfg.required ?? false);
   if (!command) {
-    if (opts.aiReviewResult && (opts.aiReviewResult.status === 'passed' || opts.aiReviewResult.status === 'failed')) {
+    if (sddState?.review) {
+      const headCommit = (git(['rev-parse', head], repoRoot, { allowFail: true }) || '').trim();
+      const intHead = sddState.run?.integrationBranch
+        ? (git(['rev-parse', sddState.run.integrationBranch], repoRoot, { allowFail: true }) || '').trim()
+        : null;
+      const headMatches = sddState.review.headSha === headCommit || (intHead && sddState.review.headSha === intHead);
+      if (sddState.review.verdict === 'APPROVE' && headMatches) {
+        add('AI verification', 'pass', `bound review credential (${sddState.review.harness || 'harness'}:${sddState.review.model || 'default'} @ ${sddState.review.headSha.slice(0, 8)})`);
+      } else if (!headMatches) {
+        add('AI verification', 'fail', `bound review credential is stale (reviewed ${sddState.review.headSha?.slice(0, 8)}, current ${(headCommit || intHead || '').slice(0, 8)})`);
+      } else {
+        add('AI verification', 'fail', `bound review verdict is ${sddState.review.verdict}`);
+      }
+    } else if (opts.aiReviewResult && (opts.aiReviewResult.status === 'passed' || opts.aiReviewResult.status === 'failed')) {
       add('AI verification', opts.aiReviewResult.status === 'passed' ? 'pass' : 'fail', opts.aiReviewResult.summary || 'independent AI implementation review');
     } else {
       add('AI verification', required2 ? 'fail' : 'skip', required2 ? 'no verifier configured (set ASDLC_VERIFY_COMMAND)' : 'no verifier configured');

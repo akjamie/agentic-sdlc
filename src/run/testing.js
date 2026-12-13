@@ -1,0 +1,246 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { git } from '../lib/git.js';
+import { parseYaml } from '../lib/yaml.js';
+import { loadPolicyFromRef, POLICY_REL } from '../lib/policy.js';
+import { isTestFile } from '../lib/tdd.js';
+import { fail } from '../lib/errors.js';
+import { acquireSlot, releaseLock } from './locks.js';
+import { spawnSupervised } from './process.js';
+
+const COMPILE_OR_ENV_RE = /\b(SyntaxError|ReferenceError|ERR_MODULE_NOT_FOUND|Cannot find module|Cannot find package|error TS\d+|Compilation failed|ENOENT|EACCES)\b/;
+
+function sha256(text) {
+  return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
+}
+
+/**
+ * Resolve trusted test command strictly from `baseRef` (never from `--runner` or modified workspace config).
+ */
+export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD' } = {}) {
+  const pol = loadPolicyFromRef(repoRoot, baseRef);
+  if (pol?.test?.runner && typeof pol.test.runner === 'string') {
+    const cmd = pol.test.runner.trim();
+    return { command: cmd, commandHash: sha256(cmd), source: `${baseRef}:${POLICY_REL}` };
+  }
+
+  const rawCfg = git(['show', `${baseRef}:openspec/config.yaml`], repoRoot, { allowFail: true });
+  if (rawCfg) {
+    try {
+      const cfg = parseYaml(rawCfg) ?? {};
+      const runner = cfg?.test?.runner || cfg?.testing?.runner || cfg?.test?.fullCommand || cfg?.testing?.fullCommand;
+      if (runner && typeof runner === 'string') {
+        const cmd = runner.trim();
+        return { command: cmd, commandHash: sha256(cmd), source: `${baseRef}:openspec/config.yaml` };
+      }
+    } catch { /* ignore invalid yaml */ }
+  }
+
+  const rawPkg = git(['show', `${baseRef}:package.json`], repoRoot, { allowFail: true });
+  if (rawPkg) {
+    try {
+      const pkg = JSON.parse(rawPkg);
+      if (pkg?.scripts?.test && !/no test specified/i.test(pkg.scripts.test)) {
+        const cmd = 'npm test';
+        return { command: cmd, commandHash: sha256(cmd), source: `${baseRef}:package.json` };
+      }
+    } catch { /* ignore */ }
+  }
+
+  fail(`No trusted test runner configured on baseRef '${baseRef}'`, {
+    code: 'TRUSTED_TEST_CMD_MISSING',
+    hint: `Set test.runner in ${POLICY_REL} or openspec/config.yaml on ${baseRef}.`,
+  });
+}
+
+/**
+ * Compute deterministic SHA-256 hash of all test files in `worktreePath`.
+ */
+export function computeTestFileTreeHash(worktreePath) {
+  const tracked = (git(['ls-files'], worktreePath, { allowFail: true }) || '').split(/\r?\n/);
+  const untracked = (git(['ls-files', '--others', '--exclude-standard'], worktreePath, { allowFail: true }) || '').split(/\r?\n/);
+  const all = [...new Set([...tracked, ...untracked])]
+    .map((f) => f.trim().replace(/\\/g, '/'))
+    .filter((f) => f && isTestFile(f))
+    .sort();
+
+  const h = crypto.createHash('sha256');
+  for (const rel of all) {
+    const full = path.join(worktreePath, rel);
+    if (!fs.existsSync(full)) continue;
+    h.update(rel, 'utf8');
+    h.update('\0', 'utf8');
+    h.update(fs.readFileSync(full));
+    h.update('\0', 'utf8');
+  }
+  return `sha256:${h.digest('hex')}`;
+}
+
+/**
+ * Parse structured test output (JSON, JUnit XML, or TAP) to distinguish
+ * assertion failures (valid Red) from compile/environment errors.
+ */
+export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0) {
+  const out = String(stdout ?? '');
+  const err = String(stderr ?? '');
+  const combined = `${out}\n${err}`;
+  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(combined);
+
+  // 1. JSON report
+  const trimmed = out.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const data = JSON.parse(trimmed);
+      const failures = Number(data.numFailedTests ?? data.failures ?? data.stats?.failures ?? 0);
+      const errors = Number(data.errors ?? data.numRuntimeErrorTestSuites ?? (hasCompileOrEnvErr ? 1 : 0));
+      const total = Number(data.numTotalTests ?? data.tests ?? data.stats?.tests ?? failures);
+      const passed = exitCode === 0 && failures === 0 && errors === 0;
+      const isValidRed = !passed && failures > 0 && errors === 0 && !hasCompileOrEnvErr;
+      return {
+        format: 'json',
+        passed,
+        total,
+        failures,
+        errors,
+        isValidRed,
+        errorKind: errors > 0 || hasCompileOrEnvErr ? 'compile_or_env' : (failures > 0 ? 'assertion' : null),
+        reportDigest: sha256(JSON.stringify({ format: 'json', total, failures, errors, passed })),
+      };
+    } catch { /* fall through */ }
+  }
+
+  // 2. JUnit XML report
+  const suiteMatch = out.match(/<testsuite\b[^>]*>/i);
+  if (suiteMatch) {
+    const attr = (name) => {
+      const m = suiteMatch[0].match(new RegExp(`\\b${name}=["'](\\d+)["']`, 'i'));
+      return m ? Number(m[1]) : 0;
+    };
+    const total = attr('tests');
+    const failures = attr('failures');
+    const errors = attr('errors') + (hasCompileOrEnvErr ? 1 : 0);
+    const passed = exitCode === 0 && failures === 0 && errors === 0;
+    const isValidRed = !passed && failures > 0 && errors === 0;
+    return {
+      format: 'junit',
+      passed,
+      total,
+      failures,
+      errors,
+      isValidRed,
+      errorKind: errors > 0 ? 'compile_or_env' : (failures > 0 ? 'assertion' : null),
+      reportDigest: sha256(JSON.stringify({ format: 'junit', total, failures, errors, passed })),
+    };
+  }
+
+  // 3. TAP report (including Node --test TAP output)
+  const tapLines = out.split(/\r?\n/);
+  const okCount = tapLines.filter((l) => /^ok \d+/.test(l)).length;
+  const notOkCount = tapLines.filter((l) => /^not ok \d+/.test(l)).length;
+  if (/^TAP version \d+/m.test(out) || okCount + notOkCount > 0) {
+    const total = okCount + notOkCount;
+    const errors = hasCompileOrEnvErr ? 1 : 0;
+    const failures = errors > 0 ? 0 : notOkCount;
+    const passed = exitCode === 0 && notOkCount === 0 && errors === 0;
+    const isValidRed = !passed && failures > 0 && errors === 0;
+    return {
+      format: 'tap',
+      passed,
+      total,
+      failures,
+      errors,
+      isValidRed,
+      errorKind: errors > 0 ? 'compile_or_env' : (failures > 0 ? 'assertion' : null),
+      reportDigest: sha256(JSON.stringify({ format: 'tap', total, failures, errors, passed })),
+    };
+  }
+
+  // Unstructured output: cannot prove valid Red
+  const passed = exitCode === 0 && !hasCompileOrEnvErr;
+  return {
+    format: 'unstructured',
+    passed,
+    total: 0,
+    failures: passed ? 0 : 1,
+    errors: passed ? 0 : 1,
+    isValidRed: false,
+    errorKind: passed ? null : (hasCompileOrEnvErr ? 'compile_or_env' : 'unstructured_failure'),
+    reportDigest: sha256(JSON.stringify({ format: 'unstructured', exitCode, passed })),
+  };
+}
+
+/**
+ * Execute the trusted test command inside `worktreePath` under the cross-process `test` semaphore.
+ */
+export async function runTrustedTestInWorktree({
+  repoRoot,
+  worktreePath,
+  baseRef = 'HEAD',
+  taskId = 'integration',
+  runId = 'run',
+  lockDir = null,
+  testSlotCapacity = 1,
+  timeoutMs = 120000,
+  signal = null,
+  commandOverride = null,
+}) {
+  const { command, commandHash, source } = commandOverride
+    ? { command: commandOverride, commandHash: sha256(commandOverride), source: 'trusted-override' }
+    : resolveTrustedTestCommand(repoRoot, { baseRef });
+
+  const testSlot = await acquireSlot(repoRoot, 'test', {
+    capacity: testSlotCapacity,
+    runId,
+    lockDir,
+    signal,
+  });
+
+  try {
+    const res = await spawnSupervised(command, {
+      cwd: worktreePath,
+      env: { ASDLC_TASK_ID: taskId, NODE_TEST_CONTEXT: undefined },
+      timeoutMs,
+      signal,
+    });
+    const report = parseStructuredTestReport(res.stdout, res.stderr, res.exitCode);
+    const testFileTreeHash = computeTestFileTreeHash(worktreePath);
+    return {
+      command,
+      commandHash,
+      source,
+      testFileTreeHash,
+      exitCode: res.exitCode,
+      timedOut: res.timedOut,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      report,
+    };
+  } finally {
+    releaseLock(testSlot);
+  }
+}
+
+/**
+ * Structural Red -> Green boundary guard: Green commits must NOT modify any test files.
+ */
+export function checkGreenNoTestEdits(worktreePath, redCommit) {
+  if (!redCommit) return { ok: true, modifiedTests: [] };
+  const committed = git(['diff', '--name-only', redCommit, 'HEAD'], worktreePath, { allowFail: true }) || '';
+  const unstaged = git(['diff', '--name-only'], worktreePath, { allowFail: true }) || '';
+  const untracked = git(['ls-files', '--others', '--exclude-standard'], worktreePath, { allowFail: true }) || '';
+
+  const changed = new Set();
+  for (const block of [committed, unstaged, untracked]) {
+    for (const line of block.split(/\r?\n/)) {
+      const f = line.trim().replace(/\\/g, '/');
+      if (f) changed.add(f);
+    }
+  }
+
+  const modifiedTests = [...changed].filter((f) => isTestFile(f));
+  return {
+    ok: modifiedTests.length === 0,
+    modifiedTests,
+  };
+}

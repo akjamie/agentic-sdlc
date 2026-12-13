@@ -7,6 +7,8 @@ import { git } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
 import { spawnSupervised } from './process.js';
 import { appendEvent, loadLedger, deriveState } from './ledger.js';
+import { parseTasksYaml } from './tasks-schema.js';
+import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from './worktree.js';
 
 function redactSecrets(text) {
   return String(text ?? '')
@@ -366,5 +368,110 @@ export async function invokeReviewSession({
     model: model || null,
     sessionId: out.sessionId || null,
     verdict,
+    text: out.text,
   };
+}
+
+/**
+ * M3 Review Fix Loop: runs independent review, and on REQUEST_CHANGES runs up to
+ * `maxFixRounds` (default 2) scoped fix rounds via the impl harness before re-reviewing.
+ * Fails closed if unparseable or still REQUEST_CHANGES after maxFixRounds.
+ */
+export async function runReviewFixLoop({
+  implHarness,
+  implModel = null,
+  reviewHarness,
+  reviewModel = null,
+  repoRoot,
+  slug,
+  runId,
+  integrationBranch,
+  baseRef = 'HEAD',
+  maxFixRounds = 2,
+  tasksDoc = null,
+  implAdapterOverride = null,
+  reviewAdapterOverride = null,
+}) {
+  let review = await invokeReviewSession({
+    harness: reviewHarness,
+    model: reviewModel,
+    repoRoot,
+    slug,
+    runId,
+    integrationBranch,
+    baseRef,
+    adapterOverride: reviewAdapterOverride,
+  });
+
+  if (review.verdict === 'APPROVE') {
+    return { ok: true, rounds: 0, review };
+  }
+
+  const unionScope = [...new Set((tasksDoc?.tasks || []).flatMap((t) => t.scope || []))];
+
+  for (let round = 1; round <= maxFixRounds; round += 1) {
+    const fixTaskId = `review-fix-${round}`;
+    const wt = createTaskWorktree(repoRoot, slug, runId || 'review', fixTaskId, { fromRef: integrationBranch, attempt: round });
+    let intWtPath = null;
+    try {
+      const fixPrompt = [
+        `Fix the issues raised by the independent review for change '${slug}' (round ${round}/${maxFixRounds}).`,
+        `Allowed Scope (strictly enforced): ${unionScope.length ? unionScope.join(', ') : '(inherited)'}`,
+        'Do NOT introduce new Spec ACs or modify proposal.md / specs/** / tasks.yaml.',
+        'Commit your fix to the current branch in this worktree.',
+        '',
+        'Review feedback:',
+        String(review.text || 'REQUEST_CHANGES').slice(0, 4000),
+      ].join('\n');
+
+      const logPath = path.join(sddRunDir(repoRoot, slug, runId || 'review'), `${fixTaskId}.log`);
+      await invokeHarness({
+        harness: implHarness,
+        role: 'impl',
+        model: implModel,
+        prompt: fixPrompt,
+        cwd: wt.worktreePath,
+        logPath,
+        adapterOverride: implAdapterOverride,
+      });
+
+      if (unionScope.length > 0) {
+        const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, unionScope);
+        if (!scopeCheck.ok) {
+          return { ok: false, rounds: round, reason: `fix_scope_violation:${scopeCheck.violations.join(',')}`, review };
+        }
+      }
+
+      // Merge fix commit into integrationBranch via a temporary integration worktree
+      intWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${runId || 'review'}-fix-int-${round}`);
+      git(['worktree', 'add', intWtPath, integrationBranch], repoRoot, { allowFail: true });
+      const merged = mergeTaskNoFf(intWtPath, wt.branch, fixTaskId);
+      if (!merged.ok) {
+        return { ok: false, rounds: round, reason: merged.conflict ? 'fix_merge_conflict' : 'fix_produced_no_changes', review };
+      }
+    } finally {
+      if (intWtPath && fs.existsSync(intWtPath)) {
+        git(['worktree', 'remove', '--force', intWtPath], repoRoot, { allowFail: true });
+        fs.rmSync(intWtPath, { recursive: true, force: true });
+      }
+      removeTaskWorktree(repoRoot, wt.worktreePath, wt.branch);
+    }
+
+    review = await invokeReviewSession({
+      harness: reviewHarness,
+      model: reviewModel,
+      repoRoot,
+      slug,
+      runId,
+      integrationBranch,
+      baseRef,
+      adapterOverride: reviewAdapterOverride,
+    });
+
+    if (review.verdict === 'APPROVE') {
+      return { ok: true, rounds: round, review };
+    }
+  }
+
+  return { ok: false, rounds: maxFixRounds, reason: `review_not_converged_after_${maxFixRounds}_rounds`, review };
 }

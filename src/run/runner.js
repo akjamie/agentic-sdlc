@@ -37,6 +37,7 @@ import {
   mergeTaskNoFf,
 } from './worktree.js';
 import { selectReadyTasks } from './scheduler.js';
+import { checkGreenNoTestEdits, runTrustedTestInWorktree } from './testing.js';
 
 function sha256Text(text) {
   return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
@@ -69,6 +70,9 @@ export async function runChangeDag(changeId, opts = {}) {
     defaultTimeoutMs = 300000,
     lockDir = null,
     slotWaitTimeoutMs = 60000,
+    integrationTestEvery = 0,
+    testSlotCapacity = 1,
+    testCommandOverride = null,
     signal = null,
     keepWorktrees = false,
     onEvent = null,
@@ -207,6 +211,7 @@ export async function runChangeDag(changeId, opts = {}) {
     const retryCounts = new Map();
     const tasksById = new Map(tasksDoc.tasks.map((t) => [t.id, t]));
     let pauseReason = null;
+    let mergedCount = 0;
 
     const launchTask = async (task) => {
       let workerSlot = null;
@@ -346,6 +351,29 @@ export async function runChangeDag(changeId, opts = {}) {
           return;
         }
 
+        if (result?.redReport && !result.redReport.isValidRed) {
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason: `invalid_red_report:${result.redReport.errorKind || 'not_assertion_failure'}` },
+          }));
+          return;
+        }
+
+        if (result?.redCommit && result?.greenCommit && result.redCommit !== result.greenCommit) {
+          const greenGuard = checkGreenNoTestEdits(wt.worktreePath, result.redCommit);
+          if (!greenGuard.ok) {
+            emit(appendEvent(repoRoot, slug, {
+              runId,
+              type: 'blocked',
+              taskId: task.id,
+              payload: { reason: `green_modified_test_files: ${greenGuard.modifiedTests.join(', ')}` },
+            }));
+            return;
+          }
+        }
+
         emit(appendEvent(repoRoot, slug, {
           runId,
           type: 'green.recorded',
@@ -360,7 +388,7 @@ export async function runChangeDag(changeId, opts = {}) {
 
         // Serialized merge queue (merge --no-ff only)
         await new Promise((resolveMerge, rejectMerge) => {
-          mergeQueue = mergeQueue.then(() => {
+          mergeQueue = mergeQueue.then(async () => {
             if (leaseLost) {
               emit(appendEvent(repoRoot, slug, {
                 runId,
@@ -382,6 +410,28 @@ export async function runChangeDag(changeId, opts = {}) {
                   taskBranch: wt.branch,
                 },
               }));
+              mergedCount += 1;
+              if (integrationTestEvery > 0 && mergedCount % integrationTestEvery === 0) {
+                const intTest = await runTrustedTestInWorktree({
+                  repoRoot,
+                  worktreePath: intWt.worktreePath,
+                  baseRef: effectiveBaseRef,
+                  taskId: `${task.id}-integration`,
+                  runId,
+                  lockDir,
+                  testSlotCapacity,
+                  signal,
+                  commandOverride: testCommandOverride,
+                });
+                if (!intTest.report.passed) {
+                  emit(appendEvent(repoRoot, slug, {
+                    runId,
+                    type: 'blocked',
+                    taskId: task.id,
+                    payload: { reason: `integration_test_failed:exit_${intTest.exitCode}` },
+                  }));
+                }
+              }
               resolveMerge();
               return;
             }
