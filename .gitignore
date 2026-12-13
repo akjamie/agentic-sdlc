@@ -9,3 +9,7 @@ Jenkinsfile
 verify-report.json
 .DS_Store
 Thumbs.db
+.asdlc/
+.sdd/**/runner-events.jsonl
+.sdd/**/dag-state.json
+.sdd/**/runs/

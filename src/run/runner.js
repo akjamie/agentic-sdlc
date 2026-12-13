@@ -439,12 +439,15 @@ export async function runChangeDag(changeId, opts = {}) {
                   commandOverride: testCommandOverride,
                 });
                 if (!intTest.report.passed) {
+                  // Revert the failing merge on the integration branch (no rebase) and mark interrupted for recovery
+                  git(['revert', '-m', '1', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
                   emit(appendEvent(repoRoot, slug, {
                     runId,
-                    type: 'blocked',
+                    type: 'task.interrupted',
                     taskId: task.id,
-                    payload: { reason: `integration_test_failed:exit_${intTest.exitCode}` },
+                    payload: { reason: `integration_test_failed:exit_${intTest.exitCode}`, revertedMerge: merged.mergeCommit },
                   }));
+                  pauseReason = 'integration_test_failed';
                 }
               }
               resolveMerge();
@@ -583,10 +586,11 @@ export async function runChangeDag(changeId, opts = {}) {
     const preFinalEvents = loadLedger(repoRoot, slug);
     const preFinalState = deriveState(preFinalEvents, tasksDoc);
     const preAllDone = Object.values(preFinalState.tasks).every((t) => t.status === 'done' || t.status === 'skipped');
-    const isPaused = Boolean(signal?.aborted || pauseReason);
+    let isPaused = Boolean(signal?.aborted || pauseReason);
     let integrationFailed = false;
+    const prevRunFailedFinalInt = preFinalEvents.some((e) => e.type === 'run.paused' && e.payload?.reason === 'final_integration_test_failed');
 
-    if (!isPaused && preAllDone && effectiveIntegrationEvery > 0 && mergedCount > 0 && mergedCount % effectiveIntegrationEvery !== 0) {
+    if (!isPaused && preAllDone && effectiveIntegrationEvery > 0 && ((mergedCount > 0 && mergedCount % effectiveIntegrationEvery !== 0) || prevRunFailedFinalInt)) {
       const finalIntTest = await runTrustedTestInWorktree({
         repoRoot,
         worktreePath: intWt.worktreePath,
@@ -597,9 +601,16 @@ export async function runChangeDag(changeId, opts = {}) {
         testSlotCapacity: effectiveTestSlots,
         signal,
         commandOverride: testCommandOverride,
+        requireClean: true,
       });
       if (!finalIntTest.report.passed) {
         integrationFailed = true;
+        isPaused = true;
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'run.paused',
+          payload: { reason: 'final_integration_test_failed', exitCode: finalIntTest.exitCode },
+        }));
       }
     }
 

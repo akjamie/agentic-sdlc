@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { Option } from 'commander';
 import { exists, readText, writeText } from '../lib/fs.js';
-import { changeDir, resolveTasksYamlPath } from '../lib/paths.js';
+import { changeDir, openspecDir, resolveRepoRoot, resolveTasksYamlPath } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, requireAgentRuntime, jsonOut } from '../lib/cliutil.js';
 import { lastCommitTouching, git, resolveDefaultBranch, headSha } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
@@ -399,9 +399,18 @@ export function register(program) {
     .option('--repo-root <path>')
     .action(async (changeId, opts) => {
       try {
-        const repoRoot = requireRepo(opts);
+        const maybeRoot = resolveRepoRoot(opts);
         const slug = toChangeSlug(changeId);
-        const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
+        const hasProject = exists(openspecDir(maybeRoot));
+        const tasksYamlPath = hasProject ? resolveTasksYamlPath(maybeRoot, slug) : null;
+
+        if (!hasProject || !exists(tasksYamlPath) || opts.guardOnly || opts.fromPr || opts.resolveThread) {
+          requireAgentRuntime('apply', opts);
+          process.exitCode = applyGuard(changeId, opts);
+          return;
+        }
+
+        const repoRoot = requireRepo(opts);
         const baseBranch = opts.targetBranch ?? opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
         const hCfg = resolveHarnessConfig({
           cliHarness: opts.harness,
@@ -412,7 +421,7 @@ export function register(program) {
           baseRef: baseBranch,
         });
 
-        if (exists(tasksYamlPath) && !opts.guardOnly && !opts.fromPr && !opts.resolveThread) {
+        {
           const guardCode = applyGuard(changeId, opts);
           if (guardCode !== 0) {
             process.exitCode = guardCode;
@@ -510,9 +519,6 @@ export function register(program) {
           process.exitCode = res.status === 'completed' && reviewOk ? 0 : 1;
           return;
         }
-
-        requireAgentRuntime('apply', opts);
-        process.exitCode = applyGuard(changeId, opts);
       } catch (err) {
         log.error(err?.message || String(err));
         if (err?.hint) log.info(`hint: ${err.hint}`);

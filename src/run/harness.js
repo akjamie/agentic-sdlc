@@ -8,7 +8,7 @@ import { fail } from '../lib/errors.js';
 import { loadPolicy, changeLockedPaths } from '../lib/policy.js';
 import { spawnSupervised } from './process.js';
 import { appendEvent, loadLedger, deriveState } from './ledger.js';
-import { runTrustedTestInWorktree } from './testing.js';
+import { runTrustedTestInWorktree, isWorktreeClean } from './testing.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from './worktree.js';
 import { isScopeWithinEnvelope } from './tasks-schema.js';
 
@@ -364,10 +364,48 @@ export function createHarnessExecutor({
       return { blocked: true, reason: 'harness_produced_no_commits' };
     }
 
+    if (!isWorktreeClean(worktreePath)) {
+      return { blocked: true, reason: 'dirty_worktree_before_test' };
+    }
+
     const greenCommit = commits[commits.length - 1];
     const redCommit = commits.length >= 2 ? commits[0] : null;
+    let redReportDigest = null;
 
-    // M2: Runner executes the trusted test command and binds reportDigest, testCmdHash, testFileTreeHash
+    if (redCommit) {
+      const redWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${effectiveRunId}-red-${task.id}`);
+      fs.mkdirSync(path.dirname(redWtPath), { recursive: true });
+      try {
+        git(['worktree', 'add', '--detach', redWtPath, redCommit], repoRoot, { allowFail: true });
+        if (fs.existsSync(redWtPath)) {
+          const redRun = await runTrustedTestInWorktree({
+            repoRoot,
+            worktreePath: redWtPath,
+            baseRef,
+            taskId: `${task.id}-red`,
+            runId: effectiveRunId,
+            testSlotCapacity,
+            signal,
+            commandOverride: testCommandOverride,
+            requireClean: true,
+          });
+          if (!redRun.report.isValidRed) {
+            return {
+              blocked: true,
+              reason: `invalid_red_report:${redRun.report.errorKind || 'not_assertion_failure'}`,
+            };
+          }
+          redReportDigest = redRun.report.reportDigest;
+        }
+      } finally {
+        if (fs.existsSync(redWtPath)) {
+          git(['worktree', 'remove', '--force', redWtPath], repoRoot, { allowFail: true });
+          fs.rmSync(redWtPath, { recursive: true, force: true });
+        }
+      }
+    }
+
+    // M2: Runner executes the trusted test command on a clean committed tree and binds digests
     const testRun = await runTrustedTestInWorktree({
       repoRoot,
       worktreePath,
@@ -377,17 +415,23 @@ export function createHarnessExecutor({
       testSlotCapacity,
       signal,
       commandOverride: testCommandOverride,
+      requireClean: true,
     });
 
     if (!testRun.report.passed) {
+      const kind = testRun.report.errorKind || `exit_${testRun.exitCode}`;
+      const hint = kind === 'missing_structured_report'
+        ? ' (configure test.runner to emit TAP/JUnit/JSON/node:test spec output)'
+        : '';
       return {
         blocked: true,
-        reason: `trusted_test_failed:${testRun.report.errorKind || `exit_${testRun.exitCode}`}`,
+        reason: `trusted_test_failed:${kind}${hint}`,
       };
     }
 
     return {
       redCommit,
+      redReportDigest,
       greenCommit,
       reportDigest: testRun.report.reportDigest,
       testCmdHash: testRun.commandHash,
@@ -479,13 +523,17 @@ export async function invokeReviewSession({
   let out;
   try {
     git(['worktree', 'add', '--detach', reviewWtPath, integrationBranch], repoRoot, { allowFail: true });
-    const cwd = fs.existsSync(reviewWtPath) ? reviewWtPath : repoRoot;
+    if (!fs.existsSync(reviewWtPath)) {
+      fail(`Failed to create isolated review worktree for '${integrationBranch}'`, {
+        code: 'REVIEW_WORKTREE_FAILED',
+      });
+    }
     out = await invokeHarness({
       harness,
       role: 'review',
       model,
       prompt,
-      cwd,
+      cwd: reviewWtPath,
       timeoutMs,
       signal,
       logPath,
@@ -636,6 +684,10 @@ export async function runReviewFixLoop({
         }
       }
 
+      if (!isWorktreeClean(wt.worktreePath)) {
+        return { ok: false, rounds: round, reason: 'fix_dirty_worktree_before_test', review };
+      }
+
       const testRun = await runTrustedTestInWorktree({
         repoRoot,
         worktreePath: wt.worktreePath,
@@ -644,6 +696,7 @@ export async function runReviewFixLoop({
         runId: runId || 'review',
         signal,
         commandOverride: testCommandOverride,
+        requireClean: true,
       });
       if (!testRun.report.passed) {
         return { ok: false, rounds: round, reason: `fix_test_failed:exit_${testRun.exitCode}`, review };

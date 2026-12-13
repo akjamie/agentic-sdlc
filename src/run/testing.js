@@ -156,6 +156,27 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
     };
   }
 
+  // 4. Node --test spec reporter (Node 20+/24+ default when stdout is piped)
+  const specTests = out.match(/^ℹ tests (\d+)/m);
+  const specFail = out.match(/^ℹ fail (\d+)/m);
+  if (specTests && specFail) {
+    const total = Number(specTests[1]);
+    const failures = Number(specFail[1]);
+    const errors = (exitCode !== 0 && failures === 0) ? 1 : 0;
+    const passed = exitCode === 0 && failures === 0 && errors === 0;
+    const isValidRed = !passed && failures > 0 && errors === 0;
+    return {
+      format: 'node-spec',
+      passed,
+      total,
+      failures,
+      errors,
+      isValidRed,
+      errorKind: errors > 0 ? 'compile_or_env' : (failures > 0 ? 'assertion' : null),
+      reportDigest: sha256(JSON.stringify({ format: 'node-spec', total, failures, errors, passed })),
+    };
+  }
+
   // Unstructured output: reject missing structured report unless policy explicitly allows exit-code-only
   const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(`${out}\n${err}`);
   const passed = Boolean(allowUnstructured && exitCode === 0 && !hasCompileOrEnvErr);
@@ -169,6 +190,11 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
     errorKind: passed ? null : (hasCompileOrEnvErr ? 'compile_or_env' : 'missing_structured_report'),
     reportDigest: sha256(JSON.stringify({ format: 'unstructured', exitCode, passed })),
   };
+}
+
+export function isWorktreeClean(worktreePath) {
+  const status = (git(['status', '--porcelain'], worktreePath, { allowFail: true }) ?? '').trim();
+  return status.length === 0;
 }
 
 /**
@@ -185,8 +211,18 @@ export async function runTrustedTestInWorktree({
   timeoutMs = 120000,
   signal = null,
   commandOverride = null,
-  allowUnstructured = false,
+  allowUnstructured = null,
+  requireClean = false,
 }) {
+  if (requireClean && !isWorktreeClean(worktreePath)) {
+    fail(`Worktree '${worktreePath}' has uncommitted or untracked changes; trusted test must run on a clean committed tree`, {
+      code: 'DIRTY_WORKTREE',
+    });
+  }
+
+  const pol = loadPolicyFromRef(repoRoot, baseRef);
+  const effectiveAllowUnstructured = allowUnstructured ?? Boolean(pol?.test?.allow_unstructured);
+
   const { command, commandHash, source } = commandOverride
     ? { command: commandOverride, commandHash: sha256(commandOverride), source: 'trusted-override' }
     : resolveTrustedTestCommand(repoRoot, { baseRef });
@@ -205,7 +241,7 @@ export async function runTrustedTestInWorktree({
       timeoutMs,
       signal,
     });
-    const report = parseStructuredTestReport(res.stdout, res.stderr, res.exitCode, { allowUnstructured });
+    const report = parseStructuredTestReport(res.stdout, res.stderr, res.exitCode, { allowUnstructured: effectiveAllowUnstructured });
     const testFileTreeHash = computeTestFileTreeHash(worktreePath);
     return {
       command,

@@ -88,6 +88,14 @@ test('M2 Structured Test Reports: distinguishes assertion Red from compile/env e
   assert.equal(unstructuredPass.passed, false);
   assert.equal(unstructuredPass.errorKind, 'missing_structured_report');
 
+  // R4: Node 24 spec reporter output is parsed natively
+  const specPass = parseStructuredTestReport('✔ test one (1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n', '', 0);
+  assert.equal(specPass.format, 'node-spec');
+  assert.equal(specPass.passed, true);
+  const specRed = parseStructuredTestReport('✖ test one (1ms)\nℹ tests 1\nℹ pass 0\nℹ fail 1\n', '', 1);
+  assert.equal(specRed.format, 'node-spec');
+  assert.equal(specRed.isValidRed, true);
+
   // Major 6: Bidirectional checkbox sync unchecks requeued/pending tasks
   const syncedUnchecked = syncNativeTasksMdCheckboxes(
     '- [x] 1.1 [IMPL] Task T1 (AC1)\n',
@@ -232,6 +240,46 @@ test('M3 Review Fix Loop: converges within 2 fix rounds and blocks when unresolv
     } finally {
       fs.rmSync(repo2, { recursive: true, force: true });
     }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('M2 Integration Recovery (R3): integration failure reverts merge, pauses, and resumes cleanly', async () => {
+  const repo = makeRepo('asdlc-r3-int-');
+  try {
+    const failingIntCmd = `${JSON.stringify(process.execPath)} -e "console.log('TAP version 13\\nnot ok 1 - int fail'); process.exit(1)"`;
+    const res1 = await runChangeDag('m2-demo', {
+      repoRoot: repo,
+      concurrency: 1,
+      integrationTestEvery: 1,
+      testCommandOverride: failingIntCmd,
+      executor: async ({ worktreePath }) => {
+        fs.writeFileSync(path.join(worktreePath, 'src', 'm2', 'app.js'), 'export const v = 10;\n', 'utf8');
+        execFileSync('git', ['add', 'src/m2/app.js'], { cwd: worktreePath, stdio: 'ignore' });
+        execFileSync('git', ['commit', '-m', 'feat: T1'], { cwd: worktreePath, stdio: 'ignore' });
+        return { greenCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath, encoding: 'utf8' }).trim() };
+      },
+    });
+    assert.equal(res1.status, 'paused');
+    assert.equal(res1.state.tasks.T1.status, 'interrupted');
+
+    // Resume with passing integration test -> requeues T1 and completes
+    const passingIntCmd = `${JSON.stringify(process.execPath)} -e "console.log('TAP version 13\\nok 1 - int pass')"`;
+    const res2 = await runChangeDag('m2-demo', {
+      repoRoot: repo,
+      concurrency: 1,
+      integrationTestEvery: 1,
+      testCommandOverride: passingIntCmd,
+      executor: async ({ worktreePath }) => {
+        fs.writeFileSync(path.join(worktreePath, 'src', 'm2', 'app.js'), 'export const v = 11;\n', 'utf8');
+        execFileSync('git', ['add', 'src/m2/app.js'], { cwd: worktreePath, stdio: 'ignore' });
+        execFileSync('git', ['commit', '-m', 'feat: T1 fixed'], { cwd: worktreePath, stdio: 'ignore' });
+        return { greenCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath, encoding: 'utf8' }).trim() };
+      },
+    });
+    assert.equal(res2.status, 'completed');
+    assert.equal(res2.state.tasks.T1.status, 'done');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

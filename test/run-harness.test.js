@@ -226,6 +226,40 @@ test('Harness Executor + DAG Runner: executes task via harness in worktree and w
       adapterOverride: mockReviewAdapter,
     });
     assert.equal(rev2.skipped, true);
+
+    // R2: dirty worktree before trusted test must block
+    const dirtyExecutor = createHarnessExecutor({
+      harness: 'opencode',
+      repoRoot: repo,
+      slug: 'h-demo',
+      testCommandOverride: `${JSON.stringify(process.execPath)} -e "console.log('TAP version 13\\nok 1 - pass')"`,
+      adapterOverride: {
+        id: 'mock-dirty',
+        command: process.execPath,
+        useStdin: true,
+        buildArgs: () => [
+          '-e',
+          `const fs = require('fs'); const { execFileSync } = require('child_process');
+           fs.writeFileSync('src/pay/committed.js', 'export const c = 1;\\n');
+           execFileSync('git', ['add', 'src/pay/committed.js']);
+           execFileSync('git', ['commit', '-m', 'commit1']);
+           fs.writeFileSync('src/pay/uncommitted.js', 'export const u = 2;\\n');`,
+        ],
+      },
+    });
+    const tmpWt = path.join(repo, '.asdlc', 'tmp-dirty-wt');
+    execFileSync('git', ['worktree', 'add', '--detach', tmpWt, 'main'], { cwd: repo, stdio: 'ignore' });
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpWt, encoding: 'utf8' }).trim();
+    const dirtyRes = await dirtyExecutor({
+      task: { id: 'T1', title: 'Impl', ac: ['AC1'], scope: ['src/pay/**'] },
+      worktreePath: tmpWt,
+      baseSha,
+      baseRef: 'main',
+      runId: 'r-dirty',
+    });
+    assert.equal(dirtyRes.blocked, true);
+    assert.equal(dirtyRes.reason, 'dirty_worktree_before_test');
+    execFileSync('git', ['worktree', 'remove', '--force', tmpWt], { cwd: repo, stdio: 'ignore' });
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
