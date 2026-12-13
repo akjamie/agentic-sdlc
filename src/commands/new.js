@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { exists, readText, writeText, ensureDir } from '../lib/fs.js';
-import { changeDir, schemaAssetDir } from '../lib/paths.js';
-import { requireRepo, deriveChangeSlug, extractRequirementTerms, requireAgentRuntime, toChangeSlug, jsonOut } from '../lib/cliutil.js';
+import { changeDir, schemaAssetDir, resolveRepoRoot } from '../lib/paths.js';
+import { requireRepo, deriveChangeSlug, extractRequirementTerms, isAgentRuntime, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { ensureGraphify, ensureFreshGraph, graphifyQuery } from '../lib/graphify.js';
 import { runOpenspec } from '../lib/openspec.js';
 import { runShell } from '../lib/exec.js';
@@ -17,6 +17,7 @@ import { recordEvent } from '../lib/telemetry.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
 import { triagePullRequest, isBotOrSelfAuthor } from '../lib/triage.js';
 import { runLint } from './lint.js';
+import { driveSpecAuthoring } from '../run/planner.js';
 
 function collectOption(val, prev = []) {
   return [...prev, val];
@@ -284,6 +285,9 @@ ${intakeSectionMd}
   if (opts.scaffoldOnly) {
     log.info('');
     log.info('Scaffold complete (--scaffold-only). Switch to your AI Agent and run /asdlc-new to continue grilling and spec authoring.');
+  } else if (opts.standaloneDrive) {
+    log.info('');
+    log.info('Scaffold complete. Standalone CLI mode: driving the configured planning harness to author the spec next.');
   } else {
     log.info('');
     log.info('[ASDLC PROTOCOL: IMMEDIATE ACTION REQUIRED FOR AGENT]');
@@ -466,13 +470,15 @@ export function register(program) {
     .option('--no-grill', 'skip interactive grilling interview (self-settle decisions in clarifications.md)')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
     .option('--lang <lang>', 'spec/PR authoring language: en (default) | zh-CN')
+    .option('--harness <name>', 'planning/spec harness adapter (default: opencode): agy | claude | codex | opencode')
+    .option('--model <model>', 'override the planning harness model')
+    .option('--plan-rounds <n>', 'max clarification rounds when driving the planning harness standalone (default: 3)')
     .option('--json', 'output machine-readable JSON (for --from-pr)')
     .option('--scaffold-only', 'only scaffold change directory and explore.md in terminal without an AI agent')
     .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())
     .addOption(new Option('--level <level>', 'internal governance level override (hidden)').hideHelp())
     .option('--repo-root <path>')
     .action(async (requirement, opts) => {
-      requireAgentRuntime('new', opts);
       if (opts.fromPr) {
         if (!requirement) {
           fail('changeId is required when using --from-pr', {
@@ -483,6 +489,17 @@ export function register(program) {
         process.exitCode = await syncSpecFromPr(requirement, opts);
         return;
       }
-      newChange(requirement, opts);
+
+      // Inside an AI agent session (or explicit --scaffold-only): the agent drives grilling
+      // and spec authoring, so just scaffold and hand off. In a bare terminal with a
+      // configured harness, drive the planning harness standalone (SDD §10).
+      if (isAgentRuntime(opts) || opts.scaffoldOnly) {
+        newChange(requirement, opts);
+        return;
+      }
+
+      const repoRoot = resolveRepoRoot(opts);
+      const slug = newChange(requirement, { ...opts, standaloneDrive: true });
+      process.exitCode = await driveSpecAuthoring({ repoRoot, slug, requirement, opts });
     });
 }

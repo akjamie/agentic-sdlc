@@ -2,6 +2,20 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [Unreleased] — V2 Standalone `new` + M4 Guided Runner
+
+### Added
+- **Standalone `asdlc new` (`src/commands/new.js`, `src/run/planner.js`)**: `asdlc new "<intent>"` now runs without an agent session — it scaffolds the change, drives the configured planning harness to author `proposal.md` / `specs/**` / `clarifications.md` / `tasks.md`, resolves `- [OPEN]` clarifications over a bounded loop (`--plan-rounds`, default 3), and generates a deterministic `.sdd/changes/<ID>/tasks.yaml` fallback from Requirement groups scoped to the Impact envelope when the harness did not author one. New `--harness`, `--model`, `--plan-rounds` options; in-agent and `--scaffold-only` behaviour is unchanged.
+- **M4 guided checkpoints (`src/run/runner.js`, `src/commands/apply.js`)**: `guided` runs pause at wave boundaries (`runner.checkpoint_every`, default 1) and once before independent review, returning `pausedReason` (`checkpoint_wave_completed` / `checkpoint_pre_review`) with exit code `0` and a resume hint. A paused checkpoint is not a failure.
+- **M4 runtime risk escalation**: `goal` runs re-assess mid-run risk (effective level ≥ L2, low confidence, `mandatory_human_review`, or diff larger than `runner.diff_escalation_lines`, default 1000) and pause into guided mode with `risk_escalated_to_guided:<reason>`.
+- **Controlled plan evolution & drift (`src/run/plan-evolution.js`, `src/commands/status.js`)**: split/add/deps/scope/skip mutations re-validate AC coverage and the Impact envelope, emit `plan.evolved` ledger events, and expose advisory `dag.planDrift` from `asdlc status <ID> --json`.
+- **Runner metrics (`src/run/metrics.js`)**: `asdlc status --metrics` (and `--json`) now includes max observed concurrency, overlap ratio vs serial baseline, resume success rate, max review-fix rounds, and BLOCKED reasons, computed locally from `.sdd/` ledgers.
+- **Deep harness probe (`src/commands/doctor.js`, `src/run/harness.js`)**: `asdlc doctor --probe-harness [name] [--json]` verifies binary/version, deterministic JSON round-trip with session-ID parsing, and clean timeout handling without switching harnesses.
+- **Multi-change E2E coverage (`test/multi-change-e2e.test.js`)**: two Changes running concurrently in separate processes through shared worker/test slots, with no main-checkout or integration-branch interference.
+
+### Fixed
+- **DAG schema validation (`src/run/tasks-schema.js`)**: omitted `timeoutMs` / `maxIterations` on generated tasks are now treated as unset instead of invalid.
+
 ## [1.16.3] - 2026-12-06
 
 ### Fixed

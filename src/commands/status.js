@@ -12,6 +12,8 @@ import { computeTeamMetrics, renderMetricsDashboard, renderMetricsReportMarkdown
 import { changeLockedPaths } from '../lib/policy.js';
 import { parseTasksYaml } from '../run/tasks-schema.js';
 import { loadLedger, deriveState, computeReadySet } from '../run/ledger.js';
+import { computePlanDrift } from '../run/plan-evolution.js';
+import { computeRunnerMetrics, renderRunnerMetricsDashboard } from '../run/metrics.js';
 
 // "Where am I?" for a change - a read-only view of the 7 stages from the working
 // tree + git. Useful for humans and for an agent deciding the next command.
@@ -115,6 +117,11 @@ export function statusChange(changeId, opts = {}) {
             downstreamBlocked,
             tasks: Object.values(dagState.tasks),
           };
+          try {
+            payload.dag.planDrift = computePlanDrift(repoRoot, slug, parsed.doc);
+          } catch (err) {
+            payload.dag.planDrift = { error: err?.message || 'PLAN_DRIFT_FAILED' };
+          }
         } catch (err) {
           payload.dag = {
             error: err?.code || 'LEDGER_ERROR',
@@ -276,16 +283,22 @@ export function statusPortfolio(opts = {}) {
 
 export function statusMetrics(opts = {}) {
   const repoRoot = requireRepo(opts);
-  const metrics = computeTeamMetrics(repoRoot, { days: opts.days ? Number(opts.days) : 30 });
+  const days = Number(opts.days) || 30;
+  const metrics = computeTeamMetrics(repoRoot, { days });
+  metrics.runner = computeRunnerMetrics(repoRoot, { days });
   if (opts.report) {
     const reportPath = path.resolve(repoRoot, opts.report);
-    writeText(reportPath, renderMetricsReportMarkdown(metrics));
+    const md = renderMetricsReportMarkdown(metrics);
+    const runnerMd = `\n## Runner DAG Metrics (local .sdd/)\n${renderRunnerMetricsDashboard(metrics.runner).split('\n').map((l) => `- ${l}`).join('\n')}\n`;
+    writeText(reportPath, `${md.trimEnd()}\n${runnerMd}`);
     if (!opts.json) log.ok(`exported metrics report -> ${opts.report}`);
   }
   if (opts.json) {
     jsonOut(metrics);
   } else {
     log.plain(renderMetricsDashboard(metrics));
+    log.plain('');
+    log.plain(renderRunnerMetricsDashboard(metrics.runner));
   }
   return 0;
 }

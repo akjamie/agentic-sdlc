@@ -1,0 +1,181 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { newChange } from '../src/commands/new.js';
+import { driveSpecAuthoring, settleClarifications, extractOpenQuestions, generateTasksYamlFromSpecs } from '../src/run/planner.js';
+import { parseTasksYaml, validateTasksDag } from '../src/run/tasks-schema.js';
+import { parseJsonOutput } from '../src/run/harness.js';
+
+function tmpRepo() {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-planner-'));
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+  fs.mkdirSync(path.join(repo, 'openspec'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'src', 'planner-demo'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'test', 'planner-demo'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'README.md'), '# test');
+  execFileSync('git', ['add', '-A'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'init'], { cwd: repo });
+  return repo;
+}
+
+// Node -e script that behaves like a planning harness across two invocations:
+// round 1 raises an [OPEN] clarification; round 2 finalizes all spec artifacts.
+const FAKE_SCRIPT = `
+const fs = require('fs'); const path = require('path');
+const cwd = process.cwd();
+const roundFile = path.join(cwd, '.fake-plan-round');
+const round = fs.existsSync(roundFile) ? (Number(fs.readFileSync(roundFile, 'utf8')) || 0) + 1 : 1;
+fs.writeFileSync(roundFile, String(round));
+const slug = 'plan-demo';
+const cdir = path.join(cwd, 'openspec', 'changes', slug);
+fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+fs.mkdirSync(path.join(cwd, '.sdd', 'changes', slug), { recursive: true });
+if (round === 1) {
+  fs.writeFileSync(path.join(cdir, 'clarifications.md'),
+    '# Clarifications: ' + slug + '\\n\\n## Open questions\\n- [OPEN] Which storage backend should we use: Postgres or SQLite? (recommended: Postgres)\\n');
+} else {
+  fs.writeFileSync(path.join(cdir, 'proposal.md'),
+    '# Proposal: ' + slug + '\\n\\n## Impact\\n\\n\`\`\`yaml\\npaths:\\n  - src/planner-demo/**\\n  - test/planner-demo/**\\n\`\`\`\\n');
+  fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'),
+    '## Purpose\\nImplements the planner demo capability end-to-end with full test coverage.\\n## ADDED Requirements\\n### Requirement: Demo capability\\nThe system SHALL demo.\\n#### Scenario: S\\n- **GIVEN** x\\n- **WHEN** y\\n- **THEN** z\\n- [ ] AC1: works (test: test/planner-demo/app.test.js)\\n## Test Strategy\\nUnit\\n');
+  fs.writeFileSync(path.join(cdir, 'clarifications.md'),
+    '# Clarifications: ' + slug + '\\n\\n## Settled decisions\\n- Which storage backend should we use: Postgres or SQLite? -> Postgres\\n\\n## Open questions\\n<!-- none -->\\n');
+  fs.writeFileSync(path.join(cdir, 'tasks.md'), '# Tasks: ' + slug + '\\n\\n- [ ] T1 [IMPL] demo\\n');
+}
+console.log(JSON.stringify({ sessionId: 'plan-' + round, result: 'ok', text: 'authored round ' + round }));
+`;
+
+function makePlanAdapter() {
+  return {
+    id: 'mock-plan',
+    command: process.execPath,
+    useStdin: true,
+    probeArgs: ['-e', 'console.log("fake-plan 1.0.0")'],
+    buildArgs: () => ['-e', FAKE_SCRIPT],
+    parseOutput: parseJsonOutput,
+  };
+}
+
+test('extractOpenQuestions / settleClarifications: moves [OPEN] forks into settled decisions', () => {
+  const cdir = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-clar-'));
+  try {
+    fs.writeFileSync(path.join(cdir, 'clarifications.md'), [
+      '# Clarifications: demo',
+      '',
+      '## Settled decisions',
+      '- existing decision -> yes',
+      '',
+      '## Open questions',
+      '- [OPEN] A or B? (recommended: A)',
+      '- [OPEN] X or Y?',
+    ].join('\n'));
+    const open = extractOpenQuestions(fs.readFileSync(path.join(cdir, 'clarifications.md'), 'utf8'));
+    assert.deepEqual(open, ['A or B? (recommended: A)', 'X or Y?']);
+
+    const settledCount = settleClarifications(cdir, ['A', 'X']);
+    assert.equal(settledCount, 2);
+    const text = fs.readFileSync(path.join(cdir, 'clarifications.md'), 'utf8');
+    assert.doesNotMatch(text, /\[OPEN\]/);
+    assert.match(text, /A or B\? \(recommended: A\) -> A/);
+    assert.match(text, /X or Y\? -> X/);
+  } finally {
+    fs.rmSync(cdir, { recursive: true, force: true });
+  }
+});
+
+test('generateTasksYamlFromSpecs: deterministic DAG from spec ACs + Impact envelope that passes DAG validation', () => {
+  const repo = tmpRepo();
+  try {
+    newChange('build planner demo module', { repoRoot: repo, openspec: false, id: 'plan-demo' });
+    const cdir = path.join(repo, 'openspec', 'changes', 'plan-demo');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n## Impact\n```yaml\npaths:\n  - src/planner-demo/**\n  - test/planner-demo/**\n```\n');
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\nP\n## ADDED Requirements\n### Requirement: R1\nThe system SHALL do X.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/planner-demo/app.test.js)\n- [ ] AC2: also works\n## Test Strategy\nUnit\n');
+
+    const gen = generateTasksYamlFromSpecs(repo, 'plan-demo');
+    assert.equal(gen.generated, true);
+    assert.equal(gen.taskCount, 1);
+
+    const parsed = parseTasksYaml(fs.readFileSync(path.join(repo, '.sdd', 'changes', 'plan-demo', 'tasks.yaml'), 'utf8'));
+    assert.equal(parsed.ok, true);
+    const dag = validateTasksDag(parsed.doc, {
+      specAcs: [{ id: 'AC1' }, { id: 'AC2' }],
+      impactPaths: ['src/planner-demo/**', 'test/planner-demo/**'],
+    });
+    assert.equal(dag.ok, true);
+    assert.deepEqual(parsed.doc.tasks[0].ac, ['AC1', 'AC2']);
+    assert.deepEqual(parsed.doc.tasks[0].scope, ['src/planner-demo/**', 'test/planner-demo/**']);
+
+    // Idempotent: a second call does not overwrite
+    const again = generateTasksYamlFromSpecs(repo, 'plan-demo');
+    assert.equal(again.generated, false);
+    assert.equal(again.reason, 'already_exists');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('driveSpecAuthoring: standalone CLI drives planning harness, collects answers, generates tasks.yaml, and lints clean', async () => {
+  const repo = tmpRepo();
+  try {
+    const slug = newChange('build planner demo module', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'plan-demo',
+      standaloneDrive: true,
+    });
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+
+    const lintCode = await driveSpecAuthoring({
+      repoRoot: repo,
+      slug,
+      requirement: 'build planner demo module',
+      opts: { adapterOverride: makePlanAdapter(), answers: ['Postgres'] },
+    });
+    assert.equal(lintCode, 0, 'lint should pass after standalone spec authoring');
+
+    const clar = fs.readFileSync(path.join(cdir, 'clarifications.md'), 'utf8');
+    assert.doesNotMatch(clar, /\[OPEN\]/);
+    assert.match(clar, /Postgres/);
+
+    const proposal = fs.readFileSync(path.join(cdir, 'proposal.md'), 'utf8');
+    assert.match(proposal, /## Impact/);
+
+    // Native tasks.md + .sdd tasks.yaml both exist
+    assert.equal(fs.existsSync(path.join(cdir, 'tasks.md')), true);
+    const tasksYamlPath = path.join(repo, '.sdd', 'changes', slug, 'tasks.yaml');
+    assert.equal(fs.existsSync(tasksYamlPath), true);
+    const parsed = parseTasksYaml(fs.readFileSync(tasksYamlPath, 'utf8'));
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.doc.tasks.length, 1);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('driveSpecAuthoring: non-interactive without answers leaves open questions and does not fail the process', async () => {
+  const repo = tmpRepo();
+  try {
+    const slug = newChange('build planner demo module', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'plan-demo',
+      standaloneDrive: true,
+    });
+    // No answers, no TTY: round 1 raises a question, round 2 still finalizes (loop runs again)
+    const lintCode = await driveSpecAuthoring({
+      repoRoot: repo,
+      slug,
+      requirement: 'build planner demo module',
+      opts: { adapterOverride: makePlanAdapter() },
+    });
+    assert.equal(lintCode, 0);
+    const clar = fs.readFileSync(path.join(repo, 'openspec', 'changes', slug, 'clarifications.md'), 'utf8');
+    assert.doesNotMatch(clar, /\[OPEN\]/); // round 2 settled it
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
