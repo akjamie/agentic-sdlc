@@ -41,6 +41,10 @@ test('Harness Config: validates adapters and resolves CLI > Env > Repo > Global 
   assert.ok(agyReviewArgs.includes('--model'));
   assert.ok(agyReviewArgs.includes('gemini-pro'));
 
+  // Verify opencode uses `run --auto --format json --model <model>`
+  const opencodeArgs = getHarnessAdapter('opencode').buildArgs({ prompt: 'impl', model: 'agent-plan/glm-5.4', role: 'impl' });
+  assert.deepEqual(opencodeArgs, ['run', '--auto', '--format', 'json', '--model', 'agent-plan/glm-5.4']);
+
   assert.throws(() => validateHarness('unknown-cli'), (err) => err.code === 'INVALID_HARNESS');
 
   const tmp = makeTmpDir('asdlc-hcfg-');

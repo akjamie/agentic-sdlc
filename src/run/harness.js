@@ -77,9 +77,11 @@ export const HARNESS_ADAPTERS = {
     name: 'OpenCode CLI',
     command: 'opencode',
     probeArgs: ['--version'],
-    useStdin: false,
-    buildArgs({ prompt }) {
-      return ['--auto', '-p', prompt];
+    useStdin: true,
+    buildArgs({ model }) {
+      const args = ['run', '--auto', '--format', 'json'];
+      if (model) args.push('--model', model);
+      return args;
     },
     parseOutput: parseJsonOutput,
   },
