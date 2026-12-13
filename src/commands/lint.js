@@ -7,7 +7,14 @@ import { assess } from '../assess/index.js';
 import { resolveWorkflowMode } from '../lib/config.js';
 import { log, dim } from '../lib/log.js';
 import { recordEvent, getChangeIteration, writeGitHubStepSummary } from '../lib/telemetry.js';
-import { generateTasksFromSpecs } from '../lib/tasks-gen.js';
+import { generateTasksFromSpecs, parseSpecAcceptanceCriteria } from '../lib/tasks-gen.js';
+import { loadPolicy } from '../lib/policy.js';
+import {
+  parseImpactPaths,
+  validateImpactEnvelope,
+  parseTasksYaml,
+  validateTasksDag,
+} from '../run/tasks-schema.js';
 
 // THE spec check (v10: lint absorbed review). Deterministic:
 //   - required artifacts (explore.md + proposal.md + >=1 spec delta)
@@ -246,6 +253,36 @@ export function runLint(changeId, opts = {}) {
     bddDetail = `${blockers} blocker(s) [${list.join('; ')}${overflow}] (see docs/spec-format.md)`;
   }
   add('BDD + acceptance criteria', blockers === 0 ? 'pass' : 'fail', bddDetail);
+
+  const tasksYamlPath = path.join(cdir, 'tasks.yaml');
+  if (exists(tasksYamlPath)) {
+    const specAcs = specFiles.flatMap((file) =>
+      parseSpecAcceptanceCriteria(readText(path.join(cdir, 'specs', file)))
+    );
+    const impact = parseImpactPaths(proposalText);
+    const policy = loadPolicy(repoRoot);
+    if (!impact.found || impact.error) {
+      add('Impact envelope', 'fail', impact.error || 'missing Impact YAML paths block');
+    } else {
+      const envCheck = validateImpactEnvelope(impact.paths, {
+        repoRoot,
+        policy,
+        specTestPaths: specAcs.map((a) => a.testPath).filter(Boolean),
+      });
+      add('Impact envelope', envCheck.ok ? 'pass' : 'fail', envCheck.ok ? `${impact.paths.length} path(s)` : envCheck.errors.join('; '));
+    }
+
+    const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
+    if (!parsedTasks.ok) {
+      add('tasks.yaml DAG', 'fail', parsedTasks.errors.join('; '));
+    } else {
+      const dagCheck = validateTasksDag(parsedTasks.doc, {
+        specAcs,
+        impactPaths: impact.found && !impact.error ? impact.paths : [],
+      });
+      add('tasks.yaml DAG', dagCheck.ok ? 'pass' : 'fail', dagCheck.ok ? `${parsedTasks.doc.tasks.length} task(s)` : dagCheck.errors.join('; '));
+    }
+  }
 
   if (opts.genTasks && blockers === 0) {
     const gen = generateTasksFromSpecs(repoRoot, slug);

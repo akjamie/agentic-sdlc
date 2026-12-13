@@ -7,8 +7,9 @@ import { lastCommitTouching, git, resolveDefaultBranch, headSha } from '../lib/g
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { isSinglePrLevel, readEffectiveLevel } from '../lib/level.js';
-import { resolveWorkflowMode } from '../lib/config.js';
-import { assess } from '../assess/index.js';
+import { resolveWorkflowMode, resolveRunnerMode } from '../lib/config.js';
+import { changeLockedPaths } from '../lib/policy.js';
+import { assess, loadLatestAssessment } from '../assess/index.js';
 import {
   triagePullRequest,
   checkAntiThrashingCircuitBreaker,
@@ -80,7 +81,7 @@ export function applyGuard(changeId, opts = {}) {
     ?? resolveDefaultBranch(repoRoot);
 
   const resolvedMode = resolveWorkflowMode({ cliMode: opts.mode, repoRoot, baseRef: branch });
-  const locked = [`openspec/changes/${slug}/proposal.md`, `openspec/changes/${slug}/specs`];
+  const locked = changeLockedPaths(slug);
 
   const levelInfo = readEffectiveLevel(repoRoot, slug, { baseRef: branch });
   if (levelInfo?.tampered) {
@@ -91,6 +92,8 @@ export function applyGuard(changeId, opts = {}) {
   }
 
   let effectiveLevel = levelInfo?.effectiveLevel || meta.level || null;
+  let effectiveConfidence = null;
+  let effectiveMandatoryHumanReview = false;
   const agentAssessPath = path.join(cdir, '.agent-assess.json');
   if (meta.level && (exists(agentAssessPath) || levelInfo?.maxHistoryLevel)) {
     const assessment = assess({
@@ -100,6 +103,8 @@ export function applyGuard(changeId, opts = {}) {
       mode: resolvedMode,
       persist: true
     });
+    effectiveConfidence = assessment.risk?.confidence || null;
+    effectiveMandatoryHumanReview = Boolean(assessment.governance?.mandatory_human_review);
     const assessedLevel = assessment.risk.level;
     const rank = { L0: 0, L1: 1, L2: 2, L3: 3 };
     if ((rank[assessedLevel] ?? 0) > (rank[effectiveLevel] ?? 0)) {
@@ -223,7 +228,29 @@ export function applyGuard(changeId, opts = {}) {
     }
   }
 
+  if (effectiveConfidence === null) {
+    try {
+      const latest = loadLatestAssessment(repoRoot, slug);
+      if (latest) {
+        effectiveConfidence = latest.risk?.confidence || null;
+        effectiveMandatoryHumanReview = Boolean(latest.governance?.mandatory_human_review);
+      }
+    } catch { /* ignore */ }
+  }
+
+  if (opts.concurrency !== undefined && (!Number.isInteger(opts.concurrency) || opts.concurrency < 1)) {
+    fail(`Invalid --concurrency '${opts.concurrency}': must be a positive integer`, { code: 'INVALID_CONCURRENCY' });
+  }
+
   const isAutoPr = opts.autoPr === true || (opts.autoPr === undefined && meta.autoPr === 'true');
+  resolveRunnerMode({
+    cliMode: opts.runnerMode,
+    repoRoot,
+    baseRef: branch,
+    riskLevel: effectiveLevel,
+    confidence: effectiveConfidence,
+    mandatoryHumanReview: effectiveMandatoryHumanReview,
+  });
   const shaDisplay = approvedSha ? ` (specSha: ${approvedSha.slice(0, 8)}, state: ready_for_impl)` : ` (state: ready_for_impl)`;
   emit(log.ok, `${slug} is READY FOR IMPLEMENTATION on ${branch}${shaDisplay}`);
 
@@ -349,6 +376,8 @@ export function register(program) {
     .option('--protected-branch <ref>', 'branch the approved spec must be merged into', 'origin/main')
     .option('--target-branch <ref>', 'target branch to merge into')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--runner-mode <mode>', 'runner execution mode: guided (default) | goal')
+    .option('--concurrency <n>', 'max concurrent DAG worker tasks (default: 1)', (v) => (/^\d+$/.test(String(v).trim()) ? Number(v) : NaN), 1)
     .option('--from-pr <pr>', 'triage review comments from a GitHub PR number or #N')
     .option('--resolve-thread <threadId>', 'reply and resolve a PR review thread (or escalate via --dispute)')
     .option('--commit <sha>', 'commit SHA to cite when resolving a review thread')

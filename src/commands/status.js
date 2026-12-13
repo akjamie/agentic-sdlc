@@ -9,6 +9,9 @@ import { parseTaskItems } from '../lib/tdd.js';
 import { log } from '../lib/log.js';
 import { resolveTopology } from '../lib/level.js';
 import { computeTeamMetrics, renderMetricsDashboard, renderMetricsReportMarkdown } from '../lib/telemetry.js';
+import { changeLockedPaths } from '../lib/policy.js';
+import { parseTasksYaml } from '../run/tasks-schema.js';
+import { loadLedger, deriveState, computeReadySet } from '../run/ledger.js';
 
 // "Where am I?" for a change - a read-only view of the 7 stages from the working
 // tree + git. Useful for humans and for an agent deciding the next command.
@@ -38,7 +41,7 @@ export function statusChange(changeId, opts = {}) {
     ? walkFiles(path.join(cdir, 'specs')).filter((f) => f.endsWith('spec.md')) : [];
   const review = has('review.md') ? readText(path.join(cdir, 'review.md')) : null;
   const verdict = review ? verdictOf(review) : null;
-  const locked = [`openspec/changes/${slug}/proposal.md`, `openspec/changes/${slug}/specs`];
+  const locked = changeLockedPaths(slug);
   const approvedSha = lastCommitTouching(repoRoot, branch, locked);
   const tasksText = has('tasks.md') ? readText(path.join(cdir, 'tasks.md')) : null;
   const unchecked = tasksText !== null ? countUncheckedTasks(tasksText) : null;
@@ -97,6 +100,28 @@ export function statusChange(changeId, opts = {}) {
       payload.mode = 'single-pr';
       payload.approvalTrack = 'colocated';
     }
+    if (has('tasks.yaml')) {
+      const parsed = parseTasksYaml(readText(path.join(cdir, 'tasks.yaml')));
+      if (parsed.ok) {
+        try {
+          const events = loadLedger(repoRoot, slug);
+          const dagState = deriveState(events, parsed.doc);
+          const { ready, downstreamBlocked } = computeReadySet(dagState, parsed.doc);
+          payload.dag = {
+            run: dagState.run,
+            planHash: dagState.planHash,
+            ready,
+            downstreamBlocked,
+            tasks: Object.values(dagState.tasks),
+          };
+        } catch (err) {
+          payload.dag = {
+            error: err?.code || 'LEDGER_ERROR',
+            message: err?.message || 'failed to load runner ledger',
+          };
+        }
+      }
+    }
     jsonOut(payload);
     return 0;
   }
@@ -154,7 +179,7 @@ export function statusPortfolio(opts = {}) {
       try { requirement = JSON.parse(requirement); } catch { /* keep raw */ }
     }
 
-    const locked = [`openspec/changes/${slug}/proposal.md`, `openspec/changes/${slug}/specs`];
+    const locked = changeLockedPaths(slug);
     const approvedSha = lastCommitTouching(repoRoot, branch, locked);
     const tasksText = has('tasks.md') ? readText(path.join(cdir, 'tasks.md')) : null;
   const unchecked = tasksText !== null ? countUncheckedTasks(tasksText) : null;

@@ -1,4 +1,4 @@
-import { loadGlobalConfig, saveGlobalConfig, validateWorkflowMode } from '../lib/config.js';
+import { loadGlobalConfig, saveGlobalConfig, validateWorkflowMode, validateRunnerMode } from '../lib/config.js';
 import { validateLanguage } from '../lib/i18n.js';
 import { log } from '../lib/log.js';
 
@@ -78,6 +78,9 @@ export function register(program) {
       const cfg = loadGlobalConfig();
       if (key === 'workflow_mode' || key === 'workflow.mode') {
         const validated = validateWorkflowMode(value);
+        setNested(cfg, key, validated);
+      } else if (key === 'runner.mode') {
+        const validated = validateRunnerMode(value);
         setNested(cfg, key, validated);
       } else if (key === 'language' || key === 'ui.language') {
         const validated = validateLanguage(value);

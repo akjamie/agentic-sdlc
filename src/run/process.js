@@ -1,0 +1,179 @@
+import { spawn, spawnSync } from 'node:child_process';
+import os from 'node:os';
+
+/**
+ * Kill a process and its entire descendant tree.
+ * On Windows, uses `taskkill /F /T /PID <pid>` with fallback to `process.kill`.
+ * On POSIX, kills the process group `-pid` when detached, with fallback to `pid`.
+ */
+export function killProcessTree(pid, { platform = process.platform } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (platform === 'win32') {
+    try {
+      const res = spawnSync('taskkill', ['/F', '/T', '/PID', String(pid)], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      if (res.status === 0) return true;
+    } catch {
+      // fall through to process.kill
+    }
+    try {
+      process.kill(pid, 'SIGKILL');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  try {
+    process.kill(-pid, 'SIGKILL');
+    return true;
+  } catch {
+    try {
+      process.kill(pid, 'SIGKILL');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/**
+ * Spawn an async child process with streaming stdout/stderr, wall-clock timeout,
+ * AbortSignal cancellation, and full process-tree cleanup on timeout/abort.
+ */
+export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
+  let args = [];
+  let opts = {};
+  if (Array.isArray(argsOrOpts)) {
+    args = argsOrOpts;
+    opts = maybeOpts || {};
+  } else {
+    opts = argsOrOpts || {};
+  }
+
+  const {
+    cwd = process.cwd(),
+    env = {},
+    timeoutMs = 0,
+    signal = null,
+    input = null,
+    shell = !Array.isArray(argsOrOpts),
+    onStdout = null,
+    onStderr = null,
+  } = opts;
+
+  const mergedEnv = { ...process.env, ...env };
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) delete mergedEnv[k];
+  }
+
+  return new Promise((resolve) => {
+    const start = Date.now();
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let timer = null;
+
+    if (signal?.aborted) {
+      resolve({
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Aborted before start',
+        timedOut: false,
+        aborted: true,
+        durationMs: 0,
+        signal: 'SIGKILL',
+      });
+      return;
+    }
+
+    const child = spawn(command, args, {
+      cwd,
+      env: mergedEnv,
+      shell,
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const finish = (exitCode, exitSignal = null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      let resolvedCode = exitCode;
+      if (resolvedCode === null || resolvedCode === undefined) {
+        if (exitSignal) {
+          const sigNum = os.constants?.signals?.[exitSignal];
+          resolvedCode = Number.isInteger(sigNum) ? 128 + sigNum : 1;
+        } else {
+          resolvedCode = timedOut || aborted ? 1 : 0;
+        }
+      }
+      resolve({
+        exitCode: resolvedCode,
+        stdout,
+        stderr,
+        timedOut,
+        aborted,
+        durationMs: Date.now() - start,
+        signal: exitSignal,
+      });
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      if (child.pid) killProcessTree(child.pid);
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        if (child.pid) killProcessTree(child.pid);
+      }, timeoutMs);
+    }
+
+    child.stdout?.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      stdout += text;
+      if (onStdout) onStdout(text);
+    });
+
+    child.stderr?.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      stderr += text;
+      if (onStderr) onStderr(text);
+    });
+
+    if (input !== null && input !== undefined) {
+      child.stdin?.write(input);
+    }
+    child.stdin?.end();
+
+    child.on('error', (err) => {
+      stderr += err?.message ? `\n${err.message}` : '';
+      finish(1, null);
+    });
+
+    child.on('close', (code, exitSignal) => {
+      finish(code, exitSignal);
+    });
+  });
+}

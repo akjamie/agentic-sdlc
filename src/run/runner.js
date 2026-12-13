@@ -1,0 +1,554 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { changeDir } from '../lib/paths.js';
+import { exists, readText, writeText, walkFiles } from '../lib/fs.js';
+import { fail } from '../lib/errors.js';
+import { git } from '../lib/git.js';
+import { loadPolicy } from '../lib/policy.js';
+import { parseSpecAcceptanceCriteria } from '../lib/tasks-gen.js';
+import {
+  acquireChangeLease,
+  acquireSlot,
+  releaseLock,
+  renewLock,
+} from './locks.js';
+import {
+  parseImpactPaths,
+  validateImpactEnvelope,
+  parseTasksYaml,
+  validateTasksDag,
+  renderTasksMdProjection,
+} from './tasks-schema.js';
+import {
+  loadLedger,
+  appendEvent,
+  deriveState,
+  reconcileWithGit,
+} from './ledger.js';
+import {
+  ensureIntegrationWorktree,
+  createTaskWorktree,
+  removeTaskWorktree,
+  cleanupRunWorktrees,
+  checkWorktreeScope,
+  mergeTaskNoFf,
+} from './worktree.js';
+import { selectReadyTasks } from './scheduler.js';
+
+function sha256Text(text) {
+  return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
+}
+
+function loadSpecAcsForChange(cdir) {
+  const specsDir = path.join(cdir, 'specs');
+  if (!exists(specsDir)) return [];
+  const specFiles = walkFiles(specsDir).filter((f) => f.endsWith('spec.md'));
+  const all = [];
+  for (const rel of specFiles) {
+    const acs = parseSpecAcceptanceCriteria(readText(path.join(specsDir, rel)));
+    all.push(...acs);
+  }
+  return all;
+}
+
+/**
+ * Execute a Change's `tasks.yaml` DAG using isolated worktrees, cross-process
+ * locks/slots, hash-chained event ledger, and deterministic `merge --no-ff`.
+ */
+export async function runChangeDag(changeId, opts = {}) {
+  const {
+    repoRoot,
+    concurrency = 1,
+    workerPoolCapacity = Math.max(concurrency, 2),
+    baseRef = null,
+    mode = 'guided',
+    maxIterations = 2,
+    defaultTimeoutMs = 300000,
+    lockDir = null,
+    slotWaitTimeoutMs = 60000,
+    signal = null,
+    keepWorktrees = false,
+    onEvent = null,
+    executor = null,
+  } = opts;
+
+  if (!repoRoot) fail('runChangeDag requires repoRoot', { code: 'INVALID_ARGS' });
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    fail(`Invalid concurrency '${concurrency}': must be a positive integer`, { code: 'INVALID_ARGS' });
+  }
+  if (typeof executor !== 'function') {
+    fail('runChangeDag requires a task executor function', { code: 'EXECUTOR_MISSING' });
+  }
+
+  const slug = String(changeId).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  const cdir = changeDir(repoRoot, slug);
+  const tasksYamlPath = path.join(cdir, 'tasks.yaml');
+  if (!exists(tasksYamlPath)) {
+    fail(`'${slug}' missing tasks.yaml`, { code: 'TASKS_YAML_MISSING' });
+  }
+
+  const runId = opts.runId || `run-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+  const startTime = Date.now();
+
+  // 1. Acquire single-writer Change lease (fast-fails with RUN_ALREADY_ACTIVE if held)
+  const leaseHandle = acquireChangeLease(repoRoot, slug, { runId, lockDir });
+  let missedHeartbeats = 0;
+  let leaseLost = false;
+  const heartbeatTimer = setInterval(() => {
+    if (renewLock(leaseHandle)) {
+      missedHeartbeats = 0;
+    } else {
+      missedHeartbeats += 1;
+      if (missedHeartbeats >= 3) leaseLost = true;
+    }
+  }, 5000);
+  if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+
+  let mergeQueue = Promise.resolve();
+  let maxObservedConcurrency = 0;
+
+  try {
+    // 2. Parse & validate tasks.yaml + Impact envelope
+    const rawTasksYaml = readText(tasksYamlPath);
+    const parsed = parseTasksYaml(rawTasksYaml);
+    if (!parsed.ok) {
+      fail(`Invalid tasks.yaml for '${slug}': ${parsed.errors.join('; ')}`, { code: 'TASKS_YAML_INVALID' });
+    }
+    const tasksDoc = parsed.doc;
+    const planHash = sha256Text(rawTasksYaml);
+
+    const specAcs = loadSpecAcsForChange(cdir);
+    const proposalPath = path.join(cdir, 'proposal.md');
+    if (!exists(proposalPath)) {
+      fail(`'${slug}' missing proposal.md with ## Impact envelope`, { code: 'IMPACT_INVALID' });
+    }
+    const impact = parseImpactPaths(readText(proposalPath));
+    if (!impact.found || impact.error) {
+      fail(`Impact envelope invalid for '${slug}': ${impact.error || 'missing Impact YAML paths block'}`, { code: 'IMPACT_INVALID' });
+    }
+    const policy = loadPolicy(repoRoot);
+    const envCheck = validateImpactEnvelope(impact.paths, {
+      repoRoot,
+      policy,
+      specTestPaths: specAcs.map((a) => a.testPath).filter(Boolean),
+    });
+    if (!envCheck.ok) {
+      fail(`Impact envelope invalid for '${slug}': ${envCheck.errors.join('; ')}`, { code: 'IMPACT_INVALID' });
+    }
+    const impactPaths = impact.paths;
+
+    const dagCheck = validateTasksDag(tasksDoc, { specAcs, impactPaths });
+    if (!dagCheck.ok) {
+      fail(`tasks.yaml DAG validation failed for '${slug}': ${dagCheck.errors.join('; ')}`, { code: 'DAG_INVALID' });
+    }
+
+    // 3. Load ledger, reconcile with Git, and requeue interrupted/crashed tasks
+    const existingEvents = loadLedger(repoRoot, slug);
+    const state = deriveState(existingEvents, tasksDoc);
+    const rec = reconcileWithGit(state, repoRoot);
+
+    let effectiveBaseRef = baseRef;
+    if (!effectiveBaseRef && state.run.integrationBranch) {
+      const prevExists = git(['show-ref', '--verify', '--quiet', `refs/heads/${state.run.integrationBranch}`], repoRoot, { allowFail: true }) !== null;
+      if (prevExists) {
+        effectiveBaseRef = state.run.integrationBranch;
+      }
+    }
+    if (!effectiveBaseRef) effectiveBaseRef = 'HEAD';
+
+    const intWt = ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef: effectiveBaseRef });
+
+    const emit = (ev) => {
+      if (onEvent) onEvent(ev);
+    };
+
+    emit(appendEvent(repoRoot, slug, {
+      runId,
+      type: 'run.started',
+      payload: {
+        concurrency,
+        mode,
+        integrationBranch: intWt.branch,
+        baseHead: intWt.headSha,
+      },
+    }));
+
+    if (!state.planHash) {
+      emit(appendEvent(repoRoot, slug, {
+        runId,
+        type: 'plan.snapshot',
+        payload: { planHash, taskCount: tasksDoc.tasks.length },
+      }));
+    }
+
+    // Persist recovery requeues into the ledger so scheduler and status --json agree
+    const requeuedSet = new Set(rec.downgraded);
+    for (const t of Object.values(state.tasks)) {
+      if (t.status === 'interrupted') {
+        requeuedSet.add(t.id);
+      } else if (t.status === 'blocked' && (t.reason === 'aborted' || /^timeout_/.test(t.reason || ''))) {
+        requeuedSet.add(t.id);
+      }
+    }
+    for (const tid of requeuedSet) {
+      emit(appendEvent(repoRoot, slug, {
+        runId,
+        type: 'task.requeued',
+        taskId: tid,
+        payload: { reason: state.tasks[tid]?.reason || 'recovered_from_previous_run' },
+      }));
+    }
+
+    // 4. Async DAG scheduling loop
+    const inFlight = new Map();
+    const retryCounts = new Map();
+    const tasksById = new Map(tasksDoc.tasks.map((t) => [t.id, t]));
+    let pauseReason = null;
+
+    const launchTask = async (task) => {
+      let workerSlot = null;
+      let wt = null;
+      let started = false;
+      let preserveTaskBranch = false;
+      const taskAbort = new AbortController();
+      const onParentAbort = () => taskAbort.abort();
+      if (signal) signal.addEventListener('abort', onParentAbort, { once: true });
+
+      const timeoutMs = task.timeoutMs ?? defaultTimeoutMs;
+      let timer = null;
+      let timedOut = false;
+
+      try {
+        workerSlot = await acquireSlot(repoRoot, 'worker', {
+          capacity: workerPoolCapacity,
+          runId,
+          lockDir,
+          waitTimeoutMs: slotWaitTimeoutMs,
+          signal,
+        });
+
+        const attempt = (retryCounts.get(task.id) || 0) + 1;
+        wt = createTaskWorktree(repoRoot, slug, runId, task.id, { fromRef: intWt.branch, attempt });
+        const workerId = `worker-${workerSlot.target}`;
+
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'task.started',
+          taskId: task.id,
+          payload: {
+            workerId,
+            worktreePath: wt.worktreePath,
+            taskBranch: wt.branch,
+            baseSha: wt.baseSha,
+          },
+        }));
+        started = true;
+
+        const execPromise = Promise.resolve(executor({
+          task,
+          slug,
+          runId,
+          workerId,
+          worktreePath: wt.worktreePath,
+          taskBranch: wt.branch,
+          baseSha: wt.baseSha,
+          env: { ASDLC_TASK_ID: task.id },
+          signal: taskAbort.signal,
+        }));
+
+        const timeoutPromise = timeoutMs > 0
+          ? new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              taskAbort.abort();
+              reject(Object.assign(new Error(`Task '${task.id}' timed out after ${timeoutMs}ms`), { code: 'TASK_TIMEOUT' }));
+            }, timeoutMs);
+          })
+          : null;
+
+        const result = timeoutPromise
+          ? await Promise.race([execPromise, timeoutPromise])
+          : await execPromise;
+
+        if (result?.specGap) {
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'spec_gap',
+            taskId: task.id,
+            payload: { reason: result.reason || 'spec_gap' },
+          }));
+          return;
+        }
+
+        if (result?.blocked) {
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason: result.reason || 'blocked' },
+          }));
+          return;
+        }
+
+        // Scope guard on worktree diff
+        const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, task.scope);
+        if (!scopeCheck.ok) {
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: {
+              reason: `scope_violation: ${scopeCheck.violations.join(', ')}`,
+            },
+          }));
+          return;
+        }
+
+        if (result?.redCommit) {
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'red.recorded',
+            taskId: task.id,
+            payload: {
+              commitSha: result.redCommit,
+              reportDigest: result.redReportDigest || null,
+              testCmdHash: result.testCmdHash || null,
+              testFileTreeHash: result.testFileTreeHash || null,
+            },
+          }));
+        }
+
+        if (!result?.greenCommit) {
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason: 'missing_green_commit' },
+          }));
+          return;
+        }
+
+        const greenOnBranch = git(
+          ['merge-base', '--is-ancestor', result.greenCommit, wt.branch],
+          wt.worktreePath,
+          { allowFail: true }
+        ) !== null;
+        if (!greenOnBranch) {
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason: `green_commit_not_on_branch:${result.greenCommit}` },
+          }));
+          return;
+        }
+
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'green.recorded',
+          taskId: task.id,
+          payload: {
+            commitSha: result.greenCommit,
+            reportDigest: result.greenReportDigest || result.reportDigest || null,
+            testCmdHash: result.testCmdHash || null,
+            testFileTreeHash: result.testFileTreeHash || null,
+          },
+        }));
+
+        // Serialized merge queue (merge --no-ff only)
+        await new Promise((resolveMerge, rejectMerge) => {
+          mergeQueue = mergeQueue.then(() => {
+            if (leaseLost) {
+              emit(appendEvent(repoRoot, slug, {
+                runId,
+                type: 'task.interrupted',
+                taskId: task.id,
+                payload: { reason: 'lease_lost' },
+              }));
+              resolveMerge();
+              return;
+            }
+            const merged = mergeTaskNoFf(intWt.worktreePath, wt.branch, task.id);
+            if (merged.ok) {
+              emit(appendEvent(repoRoot, slug, {
+                runId,
+                type: 'merged',
+                taskId: task.id,
+                payload: {
+                  mergeCommit: merged.mergeCommit,
+                  taskBranch: wt.branch,
+                },
+              }));
+              resolveMerge();
+              return;
+            }
+
+            if (merged.noChanges) {
+              emit(appendEvent(repoRoot, slug, {
+                runId,
+                type: 'blocked',
+                taskId: task.id,
+                payload: { reason: 'no_changes_to_merge' },
+              }));
+              resolveMerge();
+              return;
+            }
+
+            // Merge conflict: preserve task branch so red/green evidence SHAs remain reachable
+            preserveTaskBranch = true;
+            const attempts = (retryCounts.get(task.id) || 0) + 1;
+            retryCounts.set(task.id, attempts);
+            const limit = task.maxIterations ?? maxIterations;
+            if (attempts >= limit) {
+              emit(appendEvent(repoRoot, slug, {
+                runId,
+                type: 'blocked',
+                taskId: task.id,
+                payload: { reason: `merge_conflict_after_${attempts}_attempts` },
+              }));
+            }
+            resolveMerge();
+          }).catch(rejectMerge);
+        });
+      } catch (err) {
+        const isAborted = err?.code === 'ABORTED' || signal?.aborted;
+        const isSlotTimeout = err?.code === 'SLOT_TIMEOUT';
+        if (isAborted || isSlotTimeout) {
+          if (isSlotTimeout) pauseReason = 'slot_timeout';
+          if (started) {
+            emit(appendEvent(repoRoot, slug, {
+              runId,
+              type: 'task.interrupted',
+              taskId: task.id,
+              payload: { reason: isSlotTimeout ? 'slot_timeout' : 'aborted' },
+            }));
+          }
+        } else {
+          const reason = timedOut
+            ? `timeout_${timeoutMs}ms`
+            : (err?.message || 'task_failed');
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason },
+          }));
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onParentAbort);
+        if (wt) removeTaskWorktree(repoRoot, wt.worktreePath, preserveTaskBranch ? null : wt.branch);
+        if (workerSlot) releaseLock(workerSlot);
+      }
+    };
+
+    while (true) {
+      if (leaseLost) {
+        if (inFlight.size > 0) {
+          await Promise.allSettled(inFlight.values());
+        }
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'run.paused',
+          payload: { reason: 'lease_lost' },
+        }));
+        fail(`lost Change lease for '${slug}' after consecutive heartbeat failures`, { code: 'LEASE_LOST' });
+      }
+      if (signal?.aborted || pauseReason) {
+        if (inFlight.size > 0) {
+          await Promise.allSettled(inFlight.values());
+        }
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'run.paused',
+          payload: { reason: pauseReason || 'aborted' },
+        }));
+        break;
+      }
+
+      const events = loadLedger(repoRoot, slug);
+      const loopState = deriveState(events, tasksDoc);
+      // Preserve pending status for tasks awaiting retry after merge conflict
+      for (const [tid, count] of retryCounts.entries()) {
+        if (loopState.tasks[tid]?.status === 'running' && count > 0) {
+          loopState.tasks[tid].status = 'pending';
+        }
+      }
+
+      const { selected, downstreamBlocked } = selectReadyTasks(tasksDoc, loopState, {
+        concurrency,
+        runningTaskIds: [...inFlight.keys()],
+      });
+
+      for (const blockedId of downstreamBlocked) {
+        if (loopState.tasks[blockedId]?.status === 'pending') {
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: blockedId,
+            payload: { reason: 'upstream_dependency_blocked' },
+          }));
+        }
+      }
+
+      for (const taskId of selected) {
+        const task = tasksById.get(taskId);
+        if (!task) continue;
+        const p = launchTask(task).finally(() => {
+          inFlight.delete(taskId);
+        });
+        inFlight.set(taskId, p);
+      }
+
+      if (inFlight.size > maxObservedConcurrency) {
+        maxObservedConcurrency = inFlight.size;
+      }
+
+      if (inFlight.size === 0) {
+        if (signal?.aborted || pauseReason) continue;
+        break;
+      }
+
+      await Promise.race(inFlight.values());
+    }
+
+    const finalEvents = loadLedger(repoRoot, slug);
+    const finalState = deriveState(finalEvents, tasksDoc);
+    const allDone = Object.values(finalState.tasks).every((t) => t.status === 'done' || t.status === 'skipped');
+    const isPaused = Boolean(signal?.aborted || pauseReason);
+    const finalStatus = isPaused ? 'paused' : (allDone ? 'completed' : 'blocked');
+
+    if (!isPaused) {
+      emit(appendEvent(repoRoot, slug, {
+        runId,
+        type: 'run.finished',
+        payload: {
+          status: finalStatus,
+          maxObservedConcurrency,
+          durationMs: Date.now() - startTime,
+        },
+      }));
+    }
+
+    // Update read-only tasks.md projection
+    const refreshedState = deriveState(loadLedger(repoRoot, slug), tasksDoc);
+    writeText(path.join(cdir, 'tasks.md'), renderTasksMdProjection(slug, tasksDoc, refreshedState));
+
+    return {
+      runId,
+      slug,
+      status: finalStatus,
+      maxObservedConcurrency,
+      integrationBranch: intWt.branch,
+      state: refreshedState,
+      durationMs: Date.now() - startTime,
+    };
+  } finally {
+    clearInterval(heartbeatTimer);
+    if (!keepWorktrees) {
+      cleanupRunWorktrees(repoRoot, slug, runId);
+    }
+    releaseLock(leaseHandle);
+  }
+}
