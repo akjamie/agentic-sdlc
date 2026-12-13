@@ -41,11 +41,18 @@ export function doctor(opts = {}) {
 
   try {
     const hCfg = resolveHarnessConfig({ repoRoot });
-    if (hCfg.harness) {
-      const probe = probeHarnessSync(hCfg.harness);
-      add(`runner harness (${hCfg.harness})`, probe.ok ? 'pass' : 'fail', probe.ok ? probe.version : probe.error);
+    const probe = probeHarnessSync(hCfg.harness);
+    const label = hCfg.harnessExplicit
+      ? `runner harness (${hCfg.harness})`
+      : `runner harness (${hCfg.harness}, default)`;
+    if (probe.ok) {
+      add(label, 'pass', probe.version);
     } else {
-      add('runner harness', 'warn', 'unset (optional for V2 standalone: `asdlc config set runner.harness <agy|claude|codex|opencode>`)');
+      add(label, hCfg.harnessExplicit ? 'fail' : 'warn', probe.error);
+    }
+    if (hCfg.reviewHarness && hCfg.reviewHarness !== hCfg.harness) {
+      const revProbe = probeHarnessSync(hCfg.reviewHarness);
+      add(`review harness (${hCfg.reviewHarness})`, revProbe.ok ? 'pass' : 'fail', revProbe.ok ? revProbe.version : revProbe.error);
     }
   } catch (err) {
     add('runner harness', 'fail', err.message);

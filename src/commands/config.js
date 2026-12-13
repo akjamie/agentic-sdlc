@@ -82,7 +82,7 @@ export function register(program) {
       } else if (key === 'runner.mode') {
         const validated = validateRunnerMode(value);
         setNested(cfg, key, validated);
-      } else if (key === 'runner.harness') {
+      } else if (key === 'runner.harness' || key === 'runner.review.harness') {
         const validated = validateHarness(value);
         setNested(cfg, key, validated);
       } else if (key === 'language' || key === 'ui.language') {

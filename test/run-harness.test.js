@@ -44,22 +44,36 @@ test('Harness Config: validates adapters and resolves CLI > Env > Repo > Global 
   assert.throws(() => validateHarness('unknown-cli'), (err) => err.code === 'INVALID_HARNESS');
 
   const tmp = makeTmpDir('asdlc-hcfg-');
+  const emptyPath = path.join(tmp, 'empty.yaml');
+  fs.writeFileSync(emptyPath, '{}\n', 'utf8');
+  const defaults = resolveHarnessConfig({ customGlobalPath: emptyPath });
+  assert.equal(defaults.harness, 'opencode');
+  assert.equal(defaults.harnessExplicit, false);
+  assert.equal(defaults.reviewHarness, 'opencode');
+  assert.equal(defaults.implModel, null);
+  assert.equal(defaults.reviewModel, null);
+
   const globalPath = path.join(tmp, 'config.yaml');
-  fs.writeFileSync(globalPath, 'runner:\n  harness: opencode\n  impl_model: g-impl\n  review_model: g-rev\n', 'utf8');
+  fs.writeFileSync(globalPath, 'runner:\n  harness: agy\n  model: g-impl\n', 'utf8');
 
   const fromGlobal = resolveHarnessConfig({ customGlobalPath: globalPath });
-  assert.equal(fromGlobal.harness, 'opencode');
+  assert.equal(fromGlobal.harness, 'agy');
+  assert.equal(fromGlobal.harnessExplicit, true);
+  assert.equal(fromGlobal.reviewHarness, 'agy'); // falls back to runner.harness
   assert.equal(fromGlobal.implModel, 'g-impl');
-  assert.equal(fromGlobal.reviewModel, 'g-rev');
+  assert.equal(fromGlobal.reviewModel, 'g-impl'); // falls back to runner.model
 
   const fromCli = resolveHarnessConfig({
-    cliHarness: 'agy',
+    cliHarness: 'claude',
+    cliReviewHarness: 'codex',
     cliImplModel: 'cli-impl',
+    cliReviewModel: 'cli-rev',
     customGlobalPath: globalPath,
   });
-  assert.equal(fromCli.harness, 'agy');
+  assert.equal(fromCli.harness, 'claude');
+  assert.equal(fromCli.reviewHarness, 'codex');
   assert.equal(fromCli.implModel, 'cli-impl');
-  assert.equal(fromCli.reviewModel, 'g-rev');
+  assert.equal(fromCli.reviewModel, 'cli-rev');
 
   fs.rmSync(tmp, { recursive: true, force: true });
 });

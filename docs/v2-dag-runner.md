@@ -4,8 +4,9 @@ This guide covers the **M0 + M1** capabilities of the V2 Local DAG Runner on the
 
 ---
 
-## 1. Configure `runner.mode`
+## 1. Configure `runner.mode`, Harness & Models
 
+### Execution Pace (`runner.mode`)
 `runner.mode` controls execution pace (`guided` vs `goal`) independently of `workflow_mode` (`supervised` | `spec-first` | `auto`):
 
 - **`guided`** *(default)*: Pauses at checkpoints; valid for all risk levels (`L0`–`L3`).
@@ -20,6 +21,18 @@ asdlc config get runner.mode
 
 Precedence order:
 `--runner-mode` (CLI override) > `ASDLC_RUNNER_MODE` (Env) > `.sdlc/policy.yaml` (`runner.mode`) > `~/.asdlc/config.yaml` (`runner.mode`) > `guided`.
+
+### Harness & Model Resolution
+- **`runner.harness`** defaults to `opencode` (`agy | claude | codex | opencode`).
+- **`runner.review.harness`** optionally overrides the harness for independent review; if unset, falls back to `runner.harness`.
+- **`runner.model`** (or `runner.impl_model`) sets the implementation model; **`runner.review.model`** (or `runner.review_model`) optionally overrides the review model and falls back to `runner.model` if unset.
+
+```bash
+asdlc config set runner.harness agy
+asdlc config set runner.review.harness claude   # optional: different referee harness
+asdlc config set runner.model gemini-pro
+asdlc config set runner.review.model claude-opus # optional: falls back to runner.model
+```
 
 ---
 

@@ -379,8 +379,10 @@ export function register(program) {
     .option('--target-branch <ref>', 'target branch to merge into')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
     .option('--runner-mode <mode>', 'runner execution mode: guided (default) | goal')
-    .option('--harness <name>', 'CLI harness adapter: agy | claude | codex | opencode')
+    .option('--harness <name>', 'CLI harness adapter (default: opencode): agy | claude | codex | opencode')
+    .option('--review-harness <name>', 'override CLI harness for independent review (defaults to --harness)')
     .option('--model <model>', 'override implementation model for the harness')
+    .option('--review-model <model>', 'override review model (defaults to --model)')
     .option('--concurrency <n>', 'max concurrent DAG worker tasks (default: 1)', (v) => (/^\d+$/.test(String(v).trim()) ? Number(v) : NaN), 1)
     .option('--from-pr <pr>', 'triage review comments from a GitHub PR number or #N')
     .option('--resolve-thread <threadId>', 'reply and resolve a PR review thread (or escalate via --dispute)')
@@ -400,11 +402,13 @@ export function register(program) {
       const tasksYamlPath = path.join(changeDir(repoRoot, slug), 'tasks.yaml');
       const hCfg = resolveHarnessConfig({
         cliHarness: opts.harness,
+        cliReviewHarness: opts.reviewHarness,
         cliImplModel: opts.model,
+        cliReviewModel: opts.reviewModel,
         repoRoot,
       });
 
-      if (hCfg.harness && exists(tasksYamlPath) && !opts.guardOnly && !opts.fromPr) {
+      if (exists(tasksYamlPath) && !opts.guardOnly && !opts.fromPr) {
         const probe = await probeHarness(hCfg.harness);
         if (!probe.ok) {
           fail(`Harness '${hCfg.harness}' is not available: ${probe.error}`, {
