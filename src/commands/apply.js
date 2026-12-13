@@ -7,8 +7,10 @@ import { lastCommitTouching, git, resolveDefaultBranch, headSha } from '../lib/g
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { isSinglePrLevel, readEffectiveLevel } from '../lib/level.js';
-import { resolveWorkflowMode, resolveRunnerMode } from '../lib/config.js';
+import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths } from '../lib/policy.js';
+import { runChangeDag } from '../run/runner.js';
+import { createHarnessExecutor, probeHarness } from '../run/harness.js';
 import { assess, loadLatestAssessment } from '../assess/index.js';
 import {
   triagePullRequest,
@@ -377,6 +379,8 @@ export function register(program) {
     .option('--target-branch <ref>', 'target branch to merge into')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
     .option('--runner-mode <mode>', 'runner execution mode: guided (default) | goal')
+    .option('--harness <name>', 'CLI harness adapter: agy | claude | codex | opencode')
+    .option('--model <model>', 'override implementation model for the harness')
     .option('--concurrency <n>', 'max concurrent DAG worker tasks (default: 1)', (v) => (/^\d+$/.test(String(v).trim()) ? Number(v) : NaN), 1)
     .option('--from-pr <pr>', 'triage review comments from a GitHub PR number or #N')
     .option('--resolve-thread <threadId>', 'reply and resolve a PR review thread (or escalate via --dispute)')
@@ -390,7 +394,60 @@ export function register(program) {
     .option('--guard-only', 'only run pre-implementation guard checks in terminal without starting the AI TDD loop')
     .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())
     .option('--repo-root <path>')
-    .action((changeId, opts) => {
+    .action(async (changeId, opts) => {
+      const repoRoot = requireRepo(opts);
+      const slug = toChangeSlug(changeId);
+      const tasksYamlPath = path.join(changeDir(repoRoot, slug), 'tasks.yaml');
+      const hCfg = resolveHarnessConfig({
+        cliHarness: opts.harness,
+        cliImplModel: opts.model,
+        repoRoot,
+      });
+
+      if (hCfg.harness && exists(tasksYamlPath) && !opts.guardOnly && !opts.fromPr) {
+        const probe = await probeHarness(hCfg.harness);
+        if (!probe.ok) {
+          fail(`Harness '${hCfg.harness}' is not available: ${probe.error}`, {
+            code: 'HARNESS_UNAVAILABLE',
+            hint: `Ensure '${probe.command}' is installed and authenticated, or run \`asdlc doctor\`.`,
+          });
+        }
+        const guardCode = applyGuard(changeId, opts);
+        if (guardCode !== 0) {
+          process.exitCode = guardCode;
+          return;
+        }
+        const levelInfo = readEffectiveLevel(repoRoot, slug);
+        const runnerMode = resolveRunnerMode({
+          cliMode: opts.runnerMode,
+          repoRoot,
+          riskLevel: levelInfo?.effectiveLevel || null,
+        });
+        const res = await runChangeDag(changeId, {
+          repoRoot,
+          concurrency: opts.concurrency,
+          mode: runnerMode,
+          onEvent: (ev) => {
+            if (opts.json) return;
+            const taskLabel = ev.taskId ? ` [${ev.taskId}]` : '';
+            log.info(`[${slug}]${taskLabel} ${ev.type}${ev.payload?.reason ? ` (${ev.payload.reason})` : ''}`);
+          },
+          executor: createHarnessExecutor({
+            harness: hCfg.harness,
+            model: hCfg.implModel,
+            repoRoot,
+            slug,
+          }),
+        });
+        if (opts.json) {
+          jsonOut(res);
+        } else {
+          log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}`);
+        }
+        process.exitCode = res.status === 'completed' ? 0 : 1;
+        return;
+      }
+
       requireAgentRuntime('apply', opts);
       process.exitCode = applyGuard(changeId, opts);
     });

@@ -25,6 +25,7 @@ import {
   appendEvent,
   deriveState,
   reconcileWithGit,
+  writeDagStateSnapshot,
 } from './ledger.js';
 import {
   ensureIntegrationWorktree,
@@ -531,9 +532,10 @@ export async function runChangeDag(changeId, opts = {}) {
       }));
     }
 
-    // Update read-only tasks.md projection
+    // Update read-only tasks.md projection in openspec/ and progress snapshot in .sdd/
     const refreshedState = deriveState(loadLedger(repoRoot, slug), tasksDoc);
     writeText(path.join(cdir, 'tasks.md'), renderTasksMdProjection(slug, tasksDoc, refreshedState));
+    writeDagStateSnapshot(repoRoot, slug, refreshedState);
 
     return {
       runId,

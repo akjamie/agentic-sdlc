@@ -1,0 +1,170 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { sddChangeDir, changeDir } from '../src/lib/paths.js';
+import { ledgerPath, dagStatePath } from '../src/run/ledger.js';
+import { resolveHarnessConfig, validateHarness } from '../src/lib/config.js';
+import {
+  getHarnessAdapter,
+  invokeHarness,
+  createHarnessExecutor,
+  probeHarnessSync,
+  VALID_HARNESSES,
+} from '../src/run/harness.js';
+import { runChangeDag } from '../src/run/runner.js';
+
+function makeTmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test('SDD Layout: ledger and dag-state live under .sdd/changes/<slug>/ separate from openspec/', () => {
+  const repo = '/tmp/repo-demo';
+  assert.match(ledgerPath(repo, 'feat-x').replace(/\\/g, '/'), /\.sdd\/changes\/feat-x\/runner-events\.jsonl$/);
+  assert.match(dagStatePath(repo, 'feat-x').replace(/\\/g, '/'), /\.sdd\/changes\/feat-x\/dag-state\.json$/);
+  assert.match(sddChangeDir(repo, 'feat-x').replace(/\\/g, '/'), /\.sdd\/changes\/feat-x$/);
+  assert.match(changeDir(repo, 'feat-x').replace(/\\/g, '/'), /openspec\/changes\/feat-x$/);
+});
+
+test('Harness Config: validates adapters and resolves CLI > Env > Repo > Global precedence', () => {
+  for (const h of VALID_HARNESSES) {
+    const adapter = getHarnessAdapter(h);
+    assert.equal(adapter.id, h);
+    assert.ok(Array.isArray(adapter.buildArgs({ prompt: 'hi', model: 'm1', role: 'impl' })));
+  }
+
+  // Verify agy review role isolates session via --new-project
+  const agyReviewArgs = getHarnessAdapter('agy').buildArgs({ prompt: 'review', model: 'gemini-pro', role: 'review' });
+  assert.ok(agyReviewArgs.includes('--new-project'));
+  assert.ok(agyReviewArgs.includes('--model'));
+  assert.ok(agyReviewArgs.includes('gemini-pro'));
+
+  assert.throws(() => validateHarness('unknown-cli'), (err) => err.code === 'INVALID_HARNESS');
+
+  const tmp = makeTmpDir('asdlc-hcfg-');
+  const globalPath = path.join(tmp, 'config.yaml');
+  fs.writeFileSync(globalPath, 'runner:\n  harness: opencode\n  impl_model: g-impl\n  review_model: g-rev\n', 'utf8');
+
+  const fromGlobal = resolveHarnessConfig({ customGlobalPath: globalPath });
+  assert.equal(fromGlobal.harness, 'opencode');
+  assert.equal(fromGlobal.implModel, 'g-impl');
+  assert.equal(fromGlobal.reviewModel, 'g-rev');
+
+  const fromCli = resolveHarnessConfig({
+    cliHarness: 'agy',
+    cliImplModel: 'cli-impl',
+    customGlobalPath: globalPath,
+  });
+  assert.equal(fromCli.harness, 'agy');
+  assert.equal(fromCli.implModel, 'cli-impl');
+  assert.equal(fromCli.reviewModel, 'g-rev');
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('Harness Invocation: writes redacted diagnostic logs and fails closed on non-zero exit', async () => {
+  const tmp = makeTmpDir('asdlc-hinv-');
+  const logFile = path.join(tmp, 'runs', 'r1', 'T1.log');
+  try {
+    const okAdapter = {
+      id: 'mock-ok',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => [
+        '-e',
+        'let d=""; process.stdin.on("data", c => d += c); process.stdin.on("end", () => { console.log(JSON.stringify({ sessionId: "sess-123", result: "ghp_1234567890abcdef token sk-proj-secret123456" })); });',
+      ],
+    };
+
+    const res = await invokeHarness({
+      harness: 'agy',
+      role: 'impl',
+      model: 'test-model',
+      prompt: 'do task',
+      cwd: tmp,
+      logPath: logFile,
+      adapterOverride: okAdapter,
+    });
+    assert.equal(res.sessionId, 'sess-123');
+    const logText = fs.readFileSync(logFile, 'utf8');
+    assert.match(logText, /sessionId: sess-123/);
+    assert.doesNotMatch(logText, /ghp_1234567890abcdef/);
+    assert.doesNotMatch(logText, /sk-proj-secret123456/);
+    assert.match(logText, /REDACTED/);
+
+    const failAdapter = {
+      id: 'mock-fail',
+      command: process.execPath,
+      useStdin: false,
+      buildArgs: () => ['-e', 'console.error("boom"); process.exit(2);'],
+    };
+    await assert.rejects(
+      () => invokeHarness({ harness: 'agy', prompt: 'x', cwd: tmp, adapterOverride: failAdapter }),
+      (err) => err.code === 'HARNESS_FAILED' && /boom/.test(err.message)
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Harness Executor + DAG Runner: executes task via harness in worktree and writes .sdd/ state', async () => {
+  const repo = makeTmpDir('asdlc-hexec-');
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+
+    fs.mkdirSync(path.join(repo, 'src', 'pay'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'openspec', 'changes', 'h-demo', 'specs', 'pay'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'pay', 'init.js'), 'export const init = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'test', 'pay.test.js'), '// test\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'h-demo', 'proposal.md'), '# P\n## Impact\n```yaml\npaths:\n  - src/pay/**\n  - test/pay.test.js\n```\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'h-demo', 'specs', 'pay', 'spec.md'), '## Purpose\nPay\n## ADDED Requirements\n### Requirement: Pay\nSHALL pay.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: pay works (test: test/pay.test.js)\n## Test Strategy\nUnit\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'h-demo', 'tasks.yaml'), 'version: 1\ntasks:\n  - id: T1\n    title: Impl pay\n    ac: [AC1]\n    scope: [src/pay/**]\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    const mockCommitAdapter = {
+      id: 'mock-agy',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => [
+        '-e',
+        `const fs = require('fs'); const { execFileSync } = require('child_process');
+         fs.writeFileSync('src/pay/done.js', 'export const ok = true;\\n');
+         execFileSync('git', ['add', 'src/pay/done.js']);
+         execFileSync('git', ['commit', '-m', 'feat: T1 via harness']);
+         console.log(JSON.stringify({ sessionId: 'agy-sess-1' }));`,
+      ],
+    };
+
+    const res = await runChangeDag('h-demo', {
+      repoRoot: repo,
+      concurrency: 1,
+      executor: createHarnessExecutor({
+        harness: 'agy',
+        repoRoot: repo,
+        slug: 'h-demo',
+        adapterOverride: mockCommitAdapter,
+      }),
+    });
+
+    assert.equal(res.status, 'completed');
+    assert.equal(res.state.tasks.T1.status, 'done');
+    assert.equal(fs.existsSync(ledgerPath(repo, 'h-demo')), true);
+    assert.equal(fs.existsSync(dagStatePath(repo, 'h-demo')), true);
+    // Verify openspec/changes/h-demo/runner-events.jsonl was NOT created
+    assert.equal(fs.existsSync(path.join(changeDir(repo, 'h-demo'), 'runner-events.jsonl')), false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('Harness Probe: probeHarnessSync handles installed/missing gracefully', () => {
+  const res = probeHarnessSync('agy');
+  assert.equal(res.harness, 'agy');
+  assert.equal(typeof res.ok, 'boolean');
+});

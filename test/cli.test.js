@@ -10,7 +10,7 @@ const bin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bi
 
 test('asdlc --version prints the package version', () => {
   const out = execFileSync(process.execPath, [bin, '--version'], { encoding: 'utf8' }).trim();
-  assert.match(out, /^\d+\.\d+\.\d+$/);
+  assert.match(out, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
 });
 
 test('asdlc is a minimal surface: 7 stages + navigation + health + skills + assess + config', () => {
@@ -116,6 +116,6 @@ test('CLI subprocess: hard-blocks agent-only subcommands with concise Agent guid
   // Ensure standard flags still work without tripping AGENT_ONLY_COMMANDS
   const versionRes = runCli(['--version']);
   assert.equal(versionRes.status, 0);
-  assert.match(versionRes.stdout.trim(), /^\d+\.\d+\.\d+$/);
+  assert.match(versionRes.stdout.trim(), /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
 });
 

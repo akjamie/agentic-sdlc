@@ -9,6 +9,8 @@ import { readYaml } from '../lib/yaml.js';
 import { git } from '../lib/git.js';
 import { log, dim } from '../lib/log.js';
 import { detectTools, checkToolHealth, installSkills, installCommands } from '../lib/tools.js';
+import { resolveHarnessConfig } from '../lib/config.js';
+import { probeHarnessSync } from '../run/harness.js';
 import { jsonOut } from '../lib/cliutil.js';
 
 // Environment + setup health. Exit non-zero only on a critical failure
@@ -36,6 +38,18 @@ export function doctor(opts = {}) {
   const schemaCheck = checkSchema(repoRoot || process.cwd(), { stateless: true });
   add('managed schema', schemaCheck.ok ? 'pass' : 'fail',
     schemaCheck.ok ? `v${schemaCheck.installed || builtinSchemaVersion()} (stateless bundled)` : schemaCheck.reason);
+
+  try {
+    const hCfg = resolveHarnessConfig({ repoRoot });
+    if (hCfg.harness) {
+      const probe = probeHarnessSync(hCfg.harness);
+      add(`runner harness (${hCfg.harness})`, probe.ok ? 'pass' : 'fail', probe.ok ? probe.version : probe.error);
+    } else {
+      add('runner harness', 'warn', 'unset (optional for V2 standalone: `asdlc config set runner.harness <agy|claude|codex|opencode>`)');
+    }
+  } catch (err) {
+    add('runner harness', 'fail', err.message);
+  }
 
   let gi = null;
   let ignored = false;

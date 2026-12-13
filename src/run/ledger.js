@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { changeDir } from '../lib/paths.js';
+import { sddChangeDir } from '../lib/paths.js';
 import { git } from '../lib/git.js';
 import { withWindowsRetry } from './locks.js';
 
 export const LEDGER_FILE = 'runner-events.jsonl';
+export const DAG_STATE_FILE = 'dag-state.json';
 export const GENESIS_HASH = 'sha256:GENESIS';
 
 export const EVENT_TYPES = new Set([
@@ -45,7 +46,20 @@ export function computeEventHash(recordWithoutHash) {
 }
 
 export function ledgerPath(repoRoot, slug) {
-  return path.join(changeDir(repoRoot, slug), LEDGER_FILE);
+  return path.join(sddChangeDir(repoRoot, slug), LEDGER_FILE);
+}
+
+export function dagStatePath(repoRoot, slug) {
+  return path.join(sddChangeDir(repoRoot, slug), DAG_STATE_FILE);
+}
+
+export function writeDagStateSnapshot(repoRoot, slug, state) {
+  const p = dagStatePath(repoRoot, slug);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  withWindowsRetry(() => {
+    fs.writeFileSync(p, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  });
+  return p;
 }
 
 /**
