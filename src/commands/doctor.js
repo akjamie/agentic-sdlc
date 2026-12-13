@@ -9,6 +9,8 @@ import { readYaml } from '../lib/yaml.js';
 import { git } from '../lib/git.js';
 import { log, dim } from '../lib/log.js';
 import { detectTools, checkToolHealth, installSkills, installCommands } from '../lib/tools.js';
+import { resolveHarnessConfig } from '../lib/config.js';
+import { probeHarnessSync } from '../run/harness.js';
 import { jsonOut } from '../lib/cliutil.js';
 
 // Environment + setup health. Exit non-zero only on a critical failure
@@ -36,6 +38,25 @@ export function doctor(opts = {}) {
   const schemaCheck = checkSchema(repoRoot || process.cwd(), { stateless: true });
   add('managed schema', schemaCheck.ok ? 'pass' : 'fail',
     schemaCheck.ok ? `v${schemaCheck.installed || builtinSchemaVersion()} (stateless bundled)` : schemaCheck.reason);
+
+  try {
+    const hCfg = resolveHarnessConfig({ repoRoot });
+    const probe = probeHarnessSync(hCfg.harness);
+    const label = hCfg.harnessExplicit
+      ? `runner harness (${hCfg.harness})`
+      : `runner harness (${hCfg.harness}, default)`;
+    if (probe.ok) {
+      add(label, 'pass', probe.version);
+    } else {
+      add(label, hCfg.harnessExplicit ? 'fail' : 'warn', probe.error);
+    }
+    if (hCfg.reviewHarness && hCfg.reviewHarness !== hCfg.harness) {
+      const revProbe = probeHarnessSync(hCfg.reviewHarness);
+      add(`review harness (${hCfg.reviewHarness})`, revProbe.ok ? 'pass' : 'fail', revProbe.ok ? revProbe.version : revProbe.error);
+    }
+  } catch (err) {
+    add('runner harness', 'fail', err.message);
+  }
 
   let gi = null;
   let ignored = false;

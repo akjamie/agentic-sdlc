@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { exists, readText, writeText, walkFiles } from '../lib/fs.js';
-import { changeDir } from '../lib/paths.js';
+import { changeDir, resolveTasksYamlPath } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, readLintConfig, jsonOut } from '../lib/cliutil.js';
 import { lintSpecText, countBlockers } from '../lib/speclint.js';
 import { assess } from '../assess/index.js';
@@ -254,7 +254,7 @@ export function runLint(changeId, opts = {}) {
   }
   add('BDD + acceptance criteria', blockers === 0 ? 'pass' : 'fail', bddDetail);
 
-  const tasksYamlPath = path.join(cdir, 'tasks.yaml');
+  const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
   if (exists(tasksYamlPath)) {
     const specAcs = specFiles.flatMap((file) =>
       parseSpecAcceptanceCriteria(readText(path.join(cdir, 'specs', file)))

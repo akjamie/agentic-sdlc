@@ -21,6 +21,7 @@ export const schemaAssetDir = path.join(assetsDir, 'schema');
 export const DEFAULT_SCHEMA = 'spec-driven';
 
 export const OPENSPEC_DIR = 'openspec';
+export const SDD_DIR = '.sdd';
 export const CHANGES_DIR = 'changes';
 export const SPECS_DIR = 'specs';
 
@@ -40,4 +41,29 @@ export function openspecDir(repoRoot) {
 export function changeDir(repoRoot, changeId) {
   const slug = String(changeId).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
   return path.join(openspecDir(repoRoot), CHANGES_DIR, slug);
+}
+
+export function sddDir(repoRoot) {
+  return path.join(repoRoot, SDD_DIR);
+}
+
+export function sddChangeDir(repoRoot, changeId) {
+  const slug = String(changeId).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return path.join(sddDir(repoRoot), CHANGES_DIR, slug);
+}
+
+export function sddRunDir(repoRoot, changeId, runId) {
+  return path.join(sddChangeDir(repoRoot, changeId), 'runs', runId);
+}
+
+/**
+ * Resolve tasks.yaml DAG path: prefers `.sdd/changes/<slug>/tasks.yaml`,
+ * falling back to `openspec/changes/<slug>/tasks.yaml` for legacy compatibility.
+ */
+export function resolveTasksYamlPath(repoRoot, changeId) {
+  const sddPath = path.join(sddChangeDir(repoRoot, changeId), 'tasks.yaml');
+  if (exists(sddPath)) return sddPath;
+  const legacyPath = path.join(changeDir(repoRoot, changeId), 'tasks.yaml');
+  if (exists(legacyPath)) return legacyPath;
+  return sddPath;
 }

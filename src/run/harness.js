@@ -1,0 +1,757 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { sddRunDir, changeDir, resolveTasksYamlPath } from '../lib/paths.js';
+import { git, lastCommitTouching } from '../lib/git.js';
+import { fail } from '../lib/errors.js';
+import { loadPolicy, changeLockedPaths } from '../lib/policy.js';
+import { spawnSupervised, formatShellCommand } from './process.js';
+import { appendEvent, loadLedger, deriveState } from './ledger.js';
+import { runTrustedTestInWorktree, isWorktreeClean } from './testing.js';
+import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from './worktree.js';
+import { isScopeWithinEnvelope } from './tasks-schema.js';
+
+const SAFE_MODEL_RE = /^[A-Za-z0-9._:/-]+$/;
+
+export function validateModelName(model) {
+  if (model === null || model === undefined || model === '') return null;
+  const s = String(model).trim();
+  if (!SAFE_MODEL_RE.test(s)) {
+    fail(`Invalid model identifier '${s}': contains disallowed characters`, {
+      code: 'INVALID_MODEL',
+      hint: 'Model names may only contain letters, digits, ., _, :, /, and -.',
+    });
+  }
+  return s;
+}
+
+function redactSecrets(text) {
+  return String(text ?? '')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9_]{10,})\b/g, 'ghp_***REDACTED***')
+    .replace(/\b(sk-[A-Za-z0-9_-]{12,})\b/g, 'sk-***REDACTED***')
+    .replace(/\b(AKIA[0-9A-Z]{16})\b/g, 'AKIA***REDACTED***')
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]{10,}/gi, '$1***REDACTED***');
+}
+
+export function parseJsonOutput(stdout) {
+  const trimmed = String(stdout ?? '').trim();
+  if (!trimmed) return { text: '', sessionId: null, json: null };
+
+  // Try single JSON object first
+  try {
+    const parsed = JSON.parse(trimmed);
+    return {
+      text: parsed.result || parsed.response || parsed.text || trimmed,
+      sessionId: parsed.session_id || parsed.sessionId || parsed.conversationId || null,
+      json: parsed,
+    };
+  } catch { /* try NDJSON / JSONL stream */ }
+
+  let sessionId = null;
+  let lastJson = null;
+  const textParts = [];
+  let parsedAny = false;
+
+  for (const line of trimmed.split(/\r?\n/)) {
+    const l = line.trim();
+    if (!l.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(l);
+      parsedAny = true;
+      lastJson = obj;
+      if (obj.session_id || obj.sessionId || obj.conversationId) {
+        sessionId = obj.session_id || obj.sessionId || obj.conversationId;
+      }
+      if (obj.result || obj.response || obj.text) {
+        textParts.push(obj.result || obj.response || obj.text);
+      }
+    } catch { /* ignore non-JSON line */ }
+  }
+
+  if (parsedAny) {
+    return {
+      text: textParts.length > 0 ? textParts.join('\n') : trimmed,
+      sessionId,
+      json: lastJson,
+    };
+  }
+
+  return { text: trimmed, sessionId: null, json: null };
+}
+
+export const HARNESS_ADAPTERS = {
+  agy: {
+    id: 'agy',
+    name: 'Antigravity CLI',
+    command: 'agy',
+    probeArgs: ['--version'],
+    useStdin: true,
+    buildArgs({ model, role, allowAutoApprove = true }) {
+      const args = ['-p', '--output-format', 'json'];
+      if (role === 'review') {
+        args.push('--new-project', '--mode', 'plan');
+      } else if (allowAutoApprove) {
+        args.push('--dangerously-skip-permissions');
+      }
+      if (model) args.push('--model', model);
+      return args;
+    },
+    parseOutput: parseJsonOutput,
+  },
+  claude: {
+    id: 'claude',
+    name: 'Claude Code CLI',
+    command: 'claude',
+    probeArgs: ['--version'],
+    useStdin: true,
+    buildArgs({ model, role, allowAutoApprove = true }) {
+      const args = ['-p', '--output-format', 'json'];
+      if (role !== 'review' && allowAutoApprove) {
+        args.push('--dangerously-skip-permissions');
+      }
+      if (model) args.push('--model', model);
+      return args;
+    },
+    parseOutput: parseJsonOutput,
+  },
+  codex: {
+    id: 'codex',
+    name: 'Codex CLI',
+    command: 'codex',
+    probeArgs: ['--version'],
+    useStdin: true,
+    buildArgs({ model, role, allowAutoApprove = true }) {
+      if (role === 'review') return ['review', '-'];
+      const args = ['exec'];
+      if (allowAutoApprove) args.push('--full-auto');
+      if (model) args.push('--model', model);
+      args.push('-');
+      return args;
+    },
+    parseOutput: parseJsonOutput,
+  },
+  opencode: {
+    id: 'opencode',
+    name: 'OpenCode CLI',
+    command: 'opencode',
+    probeArgs: ['--version'],
+    useStdin: true,
+    buildArgs({ model, role, allowAutoApprove = true }) {
+      const args = ['run'];
+      if (role !== 'review' && allowAutoApprove) args.push('--auto');
+      args.push('--format', 'json');
+      if (model) args.push('--model', model);
+      return args;
+    },
+    parseOutput: parseJsonOutput,
+  },
+};
+
+export const VALID_HARNESSES = Object.keys(HARNESS_ADAPTERS);
+
+export function getHarnessAdapter(name) {
+  const norm = String(name ?? '').toLowerCase().trim();
+  const adapter = HARNESS_ADAPTERS[norm];
+  if (!adapter) {
+    fail(`Unknown harness '${name}'. Supported harnesses: ${VALID_HARNESSES.join(', ')}`, {
+      code: 'INVALID_HARNESS',
+      hint: `Set a supported harness via \`asdlc config set runner.harness <${VALID_HARNESSES.join('|')}>\`.`,
+    });
+  }
+  return adapter;
+}
+
+/**
+ * Probe whether a harness binary is installed and responds to --version.
+ */
+export async function probeHarness(name, { timeoutMs = 5000, adapterOverride = null } = {}) {
+  const adapter = adapterOverride || getHarnessAdapter(name);
+  const useShell = process.platform === 'win32' && !path.isAbsolute(adapter.command) && adapter.command !== 'agy';
+  const res = await spawnSupervised(adapter.command, adapter.probeArgs || ['--version'], {
+    timeoutMs,
+    shell: useShell,
+  });
+
+  if (res.timedOut) {
+    return { ok: false, harness: adapter.id, command: adapter.command, version: null, error: 'probe timed out' };
+  }
+  if (res.exitCode !== 0) {
+    const errText = (res.stderr || res.stdout || '').trim().split(/\r?\n/)[0] || `exit ${res.exitCode}`;
+    return { ok: false, harness: adapter.id, command: adapter.command, version: null, error: errText };
+  }
+
+  const version = (res.stdout || res.stderr || '').trim().split(/\r?\n/)[0] || 'available';
+  return { ok: true, harness: adapter.id, command: adapter.command, version, error: null };
+}
+
+/**
+ * Synchronous harness probe for `asdlc doctor`.
+ */
+export function probeHarnessSync(name, { timeoutMs = 5000, adapterOverride = null } = {}) {
+  const adapter = adapterOverride || getHarnessAdapter(name);
+  const useShell = process.platform === 'win32' && !path.isAbsolute(adapter.command) && adapter.command !== 'agy';
+  const probeArgs = adapter.probeArgs || ['--version'];
+  const cmd = useShell ? formatShellCommand(adapter.command, probeArgs) : adapter.command;
+  const args = useShell ? [] : probeArgs;
+  const res = spawnSync(cmd, args, {
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    shell: useShell,
+    windowsHide: true,
+  });
+
+  if (res.error || res.status !== 0) {
+    const errText = res.error?.message || (res.stderr || res.stdout || '').trim().split(/\r?\n/)[0] || `exit ${res.status}`;
+    return { ok: false, harness: adapter.id, command: adapter.command, version: null, error: errText };
+  }
+
+  const version = (res.stdout || res.stderr || '').trim().split(/\r?\n/)[0] || 'available';
+  return { ok: true, harness: adapter.id, command: adapter.command, version, error: null };
+}
+
+/**
+ * Invoke a configured harness non-interactively, capturing redacted diagnostics to logPath.
+ * Fails closed on non-zero exit, timeout, or abort (never silently switches harness/model).
+ */
+export async function invokeHarness({
+  harness,
+  role = 'impl',
+  model = null,
+  prompt,
+  cwd,
+  env = {},
+  timeoutMs = 300000,
+  signal = null,
+  logPath = null,
+  allowAutoApprove = true,
+  adapterOverride = null,
+}) {
+  const adapter = adapterOverride || getHarnessAdapter(harness);
+  const safeModel = validateModelName(model);
+  const args = adapter.buildArgs({ prompt, model: safeModel, role, allowAutoApprove });
+  const input = adapter.useStdin ? prompt : null;
+  const useShell = process.platform === 'win32' && !path.isAbsolute(adapter.command) && adapter.command !== 'agy';
+
+  const res = await spawnSupervised(adapter.command, args, {
+    cwd,
+    env,
+    timeoutMs,
+    signal,
+    input,
+    shell: useShell,
+  });
+
+  const parsed = adapter.parseOutput ? adapter.parseOutput(res.stdout) : parseJsonOutput(res.stdout);
+
+  if (logPath) {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    const logContent = [
+      `harness: ${adapter.id}`,
+      `role: ${role}`,
+      `model: ${safeModel || '(default)'}`,
+      `exitCode: ${res.exitCode}`,
+      `timedOut: ${res.timedOut}`,
+      `aborted: ${res.aborted}`,
+      `durationMs: ${res.durationMs}`,
+      `sessionId: ${parsed.sessionId || 'none'}`,
+      '--- STDOUT ---',
+      redactSecrets(res.stdout),
+      '--- STDERR ---',
+      redactSecrets(res.stderr),
+    ].join('\n');
+    fs.writeFileSync(logPath, `${logContent}\n`, 'utf8');
+  }
+
+  if (res.aborted) {
+    fail(`Harness '${adapter.id}' aborted`, { code: 'ABORTED' });
+  }
+  if (res.timedOut) {
+    fail(`Harness '${adapter.id}' timed out after ${timeoutMs}ms`, { code: 'HARNESS_TIMEOUT' });
+  }
+  if (res.exitCode !== 0) {
+    const snippet = redactSecrets(res.stderr || res.stdout).trim().slice(0, 300);
+    fail(`Harness '${adapter.id}' exited with code ${res.exitCode}${snippet ? `: ${snippet}` : ''}`, {
+      code: 'HARNESS_FAILED',
+      hint: logPath ? `Inspect diagnostic log at ${logPath}` : undefined,
+    });
+  }
+
+  return {
+    harness: adapter.id,
+    role,
+    model: safeModel,
+    sessionId: parsed.sessionId,
+    text: parsed.text,
+    json: parsed.json,
+    durationMs: res.durationMs,
+  };
+}
+
+export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], dependencySummary = [] }) {
+  const lines = [
+    `You are executing task ${task.id} for OpenSpec change '${slug}' inside isolated worktree: ${worktreePath}.`,
+    `Title: ${task.title}`,
+    `Acceptance Criteria: ${(task.ac || []).join(', ')}`,
+    `Allowed Scope (strictly enforced): ${(task.scope || []).join(', ')}`,
+  ];
+
+  if (specSlice.length > 0) {
+    lines.push('', 'Locked Spec Slice:');
+    for (const s of specSlice) lines.push(`- ${s}`);
+  }
+  if (dependencySummary.length > 0) {
+    lines.push('', 'Completed Dependencies:');
+    for (const d of dependencySummary) lines.push(`- ${d}`);
+  }
+
+  lines.push(
+    '',
+    'Instructions:',
+    '1. Only modify files matching the Allowed Scope above.',
+    '2. Follow TDD: commit failing test first (red), then commit minimal implementation (green) without modifying test files in the green commit.',
+    '3. Do NOT edit openspec/changes/*/proposal.md, specs/**, or tasks.yaml.'
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Create a `runChangeDag`-compatible executor backed by a CLI harness adapter.
+ * Runs the trusted test command after harness execution and binds all M2 digests.
+ */
+export function createHarnessExecutor({
+  harness,
+  model = null,
+  repoRoot,
+  slug,
+  runId = null,
+  testCommandOverride = null,
+  allowAutoApprove = null,
+  requireRedCommit = null,
+  adapterOverride = null,
+}) {
+  return async ({
+    task,
+    worktreePath,
+    baseSha,
+    baseRef = 'HEAD',
+    runId: activeRunId,
+    specSlice = [],
+    dependencySummary = [],
+    testSlotCapacity = 1,
+    env,
+    signal,
+  }) => {
+    const effectiveRunId = activeRunId || runId || 'run';
+    const pol = loadPolicy(repoRoot, { baseRef });
+    const autoApprove = allowAutoApprove ?? (pol?.runner?.allow_auto_approve !== false);
+    const logPath = path.join(sddRunDir(repoRoot, slug, effectiveRunId), `${task.id}.log`);
+    const prompt = buildTaskPrompt({ slug, task, worktreePath, specSlice, dependencySummary });
+
+    const out = await invokeHarness({
+      harness,
+      role: 'impl',
+      model,
+      prompt,
+      cwd: worktreePath,
+      env,
+      timeoutMs: task.timeoutMs ?? 300000,
+      signal,
+      logPath,
+      allowAutoApprove: autoApprove,
+      adapterOverride,
+    });
+
+    const revListRaw = git(['rev-list', '--reverse', `${baseSha}..HEAD`], worktreePath, { allowFail: true }) || '';
+    const commits = revListRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (commits.length === 0) {
+      return { blocked: true, reason: 'harness_produced_no_commits' };
+    }
+
+    if (!isWorktreeClean(worktreePath)) {
+      return { blocked: true, reason: 'dirty_worktree_before_test' };
+    }
+
+    const greenCommit = commits[commits.length - 1];
+    const redCommit = commits.length >= 2 ? commits[0] : null;
+    const mustHaveRed = requireRedCommit ?? Boolean(pol?.runner?.require_red_commit);
+    if (mustHaveRed && !redCommit) {
+      return { blocked: true, reason: 'missing_red_commit (policy runner.require_red_commit=true requires separate Red and Green commits)' };
+    }
+    let redReportDigest = null;
+
+    if (redCommit) {
+      const redWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${effectiveRunId}-red-${task.id}`);
+      if (fs.existsSync(redWtPath)) {
+        git(['worktree', 'remove', '--force', redWtPath], repoRoot, { allowFail: true });
+        fs.rmSync(redWtPath, { recursive: true, force: true });
+      }
+      fs.mkdirSync(path.dirname(redWtPath), { recursive: true });
+      try {
+        const wtOut = git(['worktree', 'add', '--detach', redWtPath, redCommit], repoRoot, { allowFail: true });
+        if (wtOut === null || !fs.existsSync(redWtPath)) {
+          return { blocked: true, reason: `red_worktree_creation_failed:${redCommit}` };
+        }
+        const redRun = await runTrustedTestInWorktree({
+          repoRoot,
+          worktreePath: redWtPath,
+          baseRef,
+          taskId: `${task.id}-red`,
+          runId: effectiveRunId,
+          testSlotCapacity,
+          signal,
+          commandOverride: testCommandOverride,
+          requireClean: true,
+        });
+        if (!redRun.report.isValidRed) {
+          return {
+            blocked: true,
+            reason: `invalid_red_report:${redRun.report.errorKind || 'not_assertion_failure'}`,
+          };
+        }
+        redReportDigest = redRun.report.reportDigest;
+      } finally {
+        if (fs.existsSync(redWtPath)) {
+          git(['worktree', 'remove', '--force', redWtPath], repoRoot, { allowFail: true });
+          fs.rmSync(redWtPath, { recursive: true, force: true });
+        }
+      }
+    }
+
+    // M2: Runner executes the trusted test command on a clean committed tree and binds digests
+    const testRun = await runTrustedTestInWorktree({
+      repoRoot,
+      worktreePath,
+      baseRef,
+      taskId: task.id,
+      runId: effectiveRunId,
+      testSlotCapacity,
+      signal,
+      commandOverride: testCommandOverride,
+      requireClean: true,
+    });
+
+    if (!testRun.report.passed) {
+      const kind = testRun.report.errorKind || `exit_${testRun.exitCode}`;
+      const hint = kind === 'missing_structured_report'
+        ? ' (configure test.runner to emit TAP/JUnit/JSON/node:test spec output)'
+        : '';
+      return {
+        blocked: true,
+        reason: `trusted_test_failed:${kind}${hint}`,
+      };
+    }
+
+    return {
+      redCommit,
+      redReportDigest,
+      greenCommit,
+      reportDigest: testRun.report.reportDigest,
+      testCmdHash: testRun.commandHash,
+      testFileTreeHash: testRun.testFileTreeHash,
+      sessionId: out.sessionId,
+    };
+  };
+}
+
+/**
+ * Parse review verdict strictly: accepts explicit `json.verdict` or an anchored
+ * standalone line (`verdict: APPROVE` / `APPROVE`). Rejects zero or conflicting matches.
+ */
+export function parseReviewVerdict(out) {
+  if (out?.json?.verdict !== undefined && out.json.verdict !== null) {
+    const v = String(out.json.verdict).toUpperCase().trim();
+    return (v === 'APPROVE' || v === 'REQUEST_CHANGES') ? v : null;
+  }
+
+  const found = new Set();
+  for (const line of String(out?.text ?? '').split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:verdict\s*:\s*)?(APPROVE|REQUEST_CHANGES)\s*$/i);
+    if (m) {
+      found.add(m[1].toUpperCase());
+    }
+  }
+  return found.size === 1 ? [...found][0] : null;
+}
+
+function readChangeSpecSha(repoRoot, slug, baseRef) {
+  const metaPath = path.join(changeDir(repoRoot, slug), '.openspec.yaml');
+  if (fs.existsSync(metaPath)) {
+    const m = fs.readFileSync(metaPath, 'utf8').match(/^\s*specSha:\s*['"]?([^\s'"]+)['"]?\s*$/m);
+    if (m) return m[1];
+  }
+  return lastCommitTouching(repoRoot, baseRef, changeLockedPaths(slug)) || null;
+}
+
+function readPlanHash(repoRoot, slug, existingState) {
+  if (existingState?.planHash) return existingState.planHash;
+  const p = resolveTasksYamlPath(repoRoot, slug);
+  if (fs.existsSync(p)) {
+    return `sha256:${crypto.createHash('sha256').update(fs.readFileSync(p, 'utf8'), 'utf8').digest('hex')}`;
+  }
+  return null;
+}
+
+/**
+ * Run an isolated, read-only independent review session (`Player != Referee`) in a
+ * temporary worktree checked out to `integrationBranch`, and record the bound credential.
+ */
+export async function invokeReviewSession({
+  harness,
+  model = null,
+  repoRoot,
+  slug,
+  runId,
+  integrationBranch,
+  baseRef = 'HEAD',
+  timeoutMs = 300000,
+  signal = null,
+  adapterOverride = null,
+}) {
+  const headSha = (git(['rev-parse', integrationBranch], repoRoot, { allowFail: true }) || '').trim();
+  const diffText = git(['diff', `${baseRef}..${integrationBranch}`], repoRoot, { allowFail: true }) || '';
+  const diffDigest = `sha256:${crypto.createHash('sha256').update(diffText, 'utf8').digest('hex')}`;
+
+  const existing = deriveState(loadLedger(repoRoot, slug));
+  if (existing.review && existing.review.headSha === headSha && existing.review.diffDigest === diffDigest) {
+    return { skipped: true, ...existing.review };
+  }
+
+  const specSha = readChangeSpecSha(repoRoot, slug, baseRef);
+  const planHash = readPlanHash(repoRoot, slug, existing);
+
+  const prompt = [
+    `You are an independent code reviewer (Player != Referee) for change '${slug}'.`,
+    `Review the full diff below for spec conformance, correctness, security, and test fidelity.`,
+    `End your response with a single JSON object {"verdict": "APPROVE"} or {"verdict": "REQUEST_CHANGES"}, or a standalone final line 'verdict: APPROVE' / 'verdict: REQUEST_CHANGES'.`,
+    '',
+    '```diff',
+    diffText,
+    '```',
+  ].join('\n');
+
+  const logPath = path.join(sddRunDir(repoRoot, slug, runId || 'review'), 'independent-review.log');
+  const reviewWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${runId || 'review'}-review-${Date.now().toString(36)}`);
+  fs.mkdirSync(path.dirname(reviewWtPath), { recursive: true });
+  let out;
+  try {
+    git(['worktree', 'add', '--detach', reviewWtPath, integrationBranch], repoRoot, { allowFail: true });
+    if (!fs.existsSync(reviewWtPath)) {
+      fail(`Failed to create isolated review worktree for '${integrationBranch}'`, {
+        code: 'REVIEW_WORKTREE_FAILED',
+      });
+    }
+    out = await invokeHarness({
+      harness,
+      role: 'review',
+      model,
+      prompt,
+      cwd: reviewWtPath,
+      timeoutMs,
+      signal,
+      logPath,
+      allowAutoApprove: false,
+      adapterOverride,
+    });
+  } finally {
+    if (fs.existsSync(reviewWtPath)) {
+      git(['worktree', 'remove', '--force', reviewWtPath], repoRoot, { allowFail: true });
+      fs.rmSync(reviewWtPath, { recursive: true, force: true });
+    }
+  }
+
+  const verdict = parseReviewVerdict(out);
+  if (!verdict) {
+    fail(`Independent review harness '${harness}' returned unparseable or conflicting verdict`, {
+      code: 'REVIEW_UNPARSEABLE',
+      hint: `Inspect diagnostic log at ${logPath}`,
+    });
+  }
+
+  appendEvent(repoRoot, slug, {
+    runId: runId || 'review',
+    type: 'review.recorded',
+    payload: {
+      headSha,
+      specSha,
+      planHash,
+      diffDigest,
+      harness,
+      model: model || null,
+      sessionId: out.sessionId || null,
+      verdict,
+    },
+  });
+
+  return {
+    skipped: false,
+    headSha,
+    specSha,
+    planHash,
+    diffDigest,
+    harness,
+    model: model || null,
+    sessionId: out.sessionId || null,
+    verdict,
+    text: out.text,
+  };
+}
+
+function deriveFixScope(reviewText, tasksDoc) {
+  const tasks = tasksDoc?.tasks || [];
+  const unionScope = [...new Set(tasks.flatMap((t) => t.scope || []))];
+  const flaggedPaths = String(reviewText ?? '').match(/\b(?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+\b/g) || [];
+  if (flaggedPaths.length === 0) return unionScope;
+
+  const matchedScopes = new Set();
+  for (const t of tasks) {
+    for (const fp of flaggedPaths) {
+      if (isScopeWithinEnvelope(fp, t.scope || [])) {
+        for (const s of t.scope || []) matchedScopes.add(s);
+      }
+    }
+  }
+  return matchedScopes.size > 0 ? [...matchedScopes] : unionScope;
+}
+
+/**
+ * M3 Review Fix Loop: runs independent review, and on REQUEST_CHANGES runs up to
+ * `maxFixRounds` (default 2) scoped fix rounds via the impl harness, runs trusted
+ * tests before merging, records events, and re-reviews.
+ */
+export async function runReviewFixLoop({
+  implHarness,
+  implModel = null,
+  reviewHarness,
+  reviewModel = null,
+  repoRoot,
+  slug,
+  runId,
+  integrationBranch,
+  baseRef = 'HEAD',
+  maxFixRounds = 2,
+  tasksDoc = null,
+  testCommandOverride = null,
+  signal = null,
+  implAdapterOverride = null,
+  reviewAdapterOverride = null,
+}) {
+  let review = await invokeReviewSession({
+    harness: reviewHarness,
+    model: reviewModel,
+    repoRoot,
+    slug,
+    runId,
+    integrationBranch,
+    baseRef,
+    signal,
+    adapterOverride: reviewAdapterOverride,
+  });
+
+  if (review.verdict === 'APPROVE') {
+    return { ok: true, rounds: 0, review };
+  }
+
+  for (let round = 1; round <= maxFixRounds; round += 1) {
+    if (signal?.aborted) {
+      fail('Aborted during review fix loop', { code: 'ABORTED' });
+    }
+    const fixTaskId = `review-fix-${round}`;
+    const fixScope = deriveFixScope(review.text, tasksDoc);
+    const wt = createTaskWorktree(repoRoot, slug, runId || 'review', fixTaskId, { fromRef: integrationBranch, attempt: round });
+    let intWtPath = null;
+    try {
+      appendEvent(repoRoot, slug, {
+        runId: runId || 'review',
+        type: 'plan.evolved',
+        taskId: fixTaskId,
+        payload: { reason: 'review_fix_round', round, scope: fixScope },
+      });
+
+      const fixPrompt = [
+        `Fix the issues raised by the independent review for change '${slug}' (round ${round}/${maxFixRounds}).`,
+        `Allowed Scope (strictly enforced): ${fixScope.length ? fixScope.join(', ') : '(inherited)'}`,
+        'Do NOT introduce new Spec ACs or modify proposal.md / specs/** / tasks.yaml.',
+        'Commit your fix to the current branch in this worktree.',
+        '',
+        'Review feedback:',
+        String(review.text || 'REQUEST_CHANGES').slice(0, 4000),
+      ].join('\n');
+
+      const logPath = path.join(sddRunDir(repoRoot, slug, runId || 'review'), `${fixTaskId}.log`);
+      await invokeHarness({
+        harness: implHarness,
+        role: 'impl',
+        model: implModel,
+        prompt: fixPrompt,
+        cwd: wt.worktreePath,
+        signal,
+        logPath,
+        adapterOverride: implAdapterOverride,
+      });
+
+      if (fixScope.length > 0) {
+        const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, fixScope);
+        if (!scopeCheck.ok) {
+          return { ok: false, rounds: round, reason: `fix_scope_violation:${scopeCheck.violations.join(',')}`, review };
+        }
+      }
+
+      if (!isWorktreeClean(wt.worktreePath)) {
+        return { ok: false, rounds: round, reason: 'fix_dirty_worktree_before_test', review };
+      }
+
+      const testRun = await runTrustedTestInWorktree({
+        repoRoot,
+        worktreePath: wt.worktreePath,
+        baseRef,
+        taskId: fixTaskId,
+        runId: runId || 'review',
+        signal,
+        commandOverride: testCommandOverride,
+        requireClean: true,
+      });
+      if (!testRun.report.passed) {
+        return { ok: false, rounds: round, reason: `fix_test_failed:exit_${testRun.exitCode}`, review };
+      }
+
+      intWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${runId || 'review'}-fix-int-${round}`);
+      git(['worktree', 'add', intWtPath, integrationBranch], repoRoot, { allowFail: true });
+      const merged = mergeTaskNoFf(intWtPath, wt.branch, fixTaskId);
+      if (!merged.ok) {
+        return { ok: false, rounds: round, reason: merged.conflict ? 'fix_merge_conflict' : 'fix_produced_no_changes', review };
+      }
+
+      appendEvent(repoRoot, slug, {
+        runId: runId || 'review',
+        type: 'merged',
+        taskId: fixTaskId,
+        payload: { mergeCommit: merged.mergeCommit, taskBranch: wt.branch, reportDigest: testRun.report.reportDigest },
+      });
+    } finally {
+      if (intWtPath && fs.existsSync(intWtPath)) {
+        git(['worktree', 'remove', '--force', intWtPath], repoRoot, { allowFail: true });
+        fs.rmSync(intWtPath, { recursive: true, force: true });
+      }
+      removeTaskWorktree(repoRoot, wt.worktreePath, wt.branch);
+    }
+
+    review = await invokeReviewSession({
+      harness: reviewHarness,
+      model: reviewModel,
+      repoRoot,
+      slug,
+      runId,
+      integrationBranch,
+      baseRef,
+      signal,
+      adapterOverride: reviewAdapterOverride,
+    });
+
+    if (review.verdict === 'APPROVE') {
+      return { ok: true, rounds: round, review };
+    }
+  }
+
+  return { ok: false, rounds: maxFixRounds, reason: `review_not_converged_after_${maxFixRounds}_rounds`, review };
+}

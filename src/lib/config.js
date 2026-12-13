@@ -13,6 +13,94 @@ export const DEFAULT_WORKFLOW_MODE = 'supervised';
 
 export const VALID_RUNNER_MODES = ['goal', 'guided'];
 export const DEFAULT_RUNNER_MODE = 'guided';
+export const VALID_HARNESSES = ['agy', 'claude', 'codex', 'opencode'];
+export const DEFAULT_HARNESS = 'opencode';
+
+export function validateHarness(name) {
+  const norm = String(name ?? '').toLowerCase().trim();
+  if (!VALID_HARNESSES.includes(norm)) {
+    fail(`Invalid harness '${name}'. Supported harnesses: ${VALID_HARNESSES.join(', ')}`, {
+      code: 'INVALID_HARNESS',
+      hint: `Choose one of: ${VALID_HARNESSES.join(', ')}.`,
+    });
+  }
+  return norm;
+}
+
+/**
+ * Resolves harness & role models across:
+ * CLI > Env > Repo (.sdlc/policy.yaml) > Global (~/.asdlc/config.yaml) > Default ('opencode').
+ *
+ * Fallback rules:
+ * - `runner.harness` defaults to 'opencode'.
+ * - `runner.review.harness` falls back to resolved `runner.harness` when unset.
+ * - `runner.model` (or `runner.impl_model`) defaults to null (harness default).
+ * - `runner.review.model` (or `runner.review_model`) falls back to resolved `implModel` when unset.
+ */
+export function resolveHarnessConfig({
+  cliHarness = null,
+  cliReviewHarness = null,
+  cliImplModel = null,
+  cliReviewModel = null,
+  repoPolicy = null,
+  repoRoot = null,
+  globalConfig = null,
+  baseRef = null,
+  customGlobalPath = null,
+} = {}) {
+  let pol = repoPolicy;
+  if (!pol && repoRoot) {
+    try {
+      pol = loadPolicy(repoRoot, { baseRef });
+    } catch { /* ignore */ }
+  }
+  const globalCfg = globalConfig || loadGlobalConfig(customGlobalPath || GLOBAL_CONFIG_FILE);
+
+  const explicitHarness =
+    cliHarness ||
+    process.env.ASDLC_HARNESS ||
+    pol?.runner?.harness ||
+    globalCfg?.runner?.harness ||
+    null;
+
+  const harnessExplicit = Boolean(explicitHarness);
+  const harness = explicitHarness ? validateHarness(explicitHarness) : DEFAULT_HARNESS;
+
+  const rawReviewHarness =
+    cliReviewHarness ||
+    process.env.ASDLC_REVIEW_HARNESS ||
+    pol?.runner?.review?.harness ||
+    globalCfg?.runner?.review?.harness ||
+    null;
+  const reviewHarness = rawReviewHarness ? validateHarness(rawReviewHarness) : harness;
+
+  const implModel =
+    cliImplModel ||
+    process.env.ASDLC_IMPL_MODEL ||
+    process.env.ASDLC_MODEL ||
+    pol?.runner?.model ||
+    pol?.runner?.impl_model ||
+    globalCfg?.runner?.model ||
+    globalCfg?.runner?.impl_model ||
+    null;
+
+  const reviewModel =
+    cliReviewModel ||
+    process.env.ASDLC_REVIEW_MODEL ||
+    pol?.runner?.review?.model ||
+    pol?.runner?.review_model ||
+    globalCfg?.runner?.review?.model ||
+    globalCfg?.runner?.review_model ||
+    implModel;
+
+  return {
+    harness,
+    harnessExplicit,
+    reviewHarness,
+    implModel,
+    reviewModel,
+  };
+}
 
 export function validateRunnerMode(mode) {
   if (!mode) return DEFAULT_RUNNER_MODE;

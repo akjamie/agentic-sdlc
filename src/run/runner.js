@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { changeDir } from '../lib/paths.js';
+import { changeDir, resolveTasksYamlPath } from '../lib/paths.js';
 import { exists, readText, writeText, walkFiles } from '../lib/fs.js';
 import { fail } from '../lib/errors.js';
 import { git } from '../lib/git.js';
@@ -19,12 +19,14 @@ import {
   parseTasksYaml,
   validateTasksDag,
   renderTasksMdProjection,
+  syncNativeTasksMdCheckboxes,
 } from './tasks-schema.js';
 import {
   loadLedger,
   appendEvent,
   deriveState,
   reconcileWithGit,
+  writeDagStateSnapshot,
 } from './ledger.js';
 import {
   ensureIntegrationWorktree,
@@ -35,6 +37,7 @@ import {
   mergeTaskNoFf,
 } from './worktree.js';
 import { selectReadyTasks } from './scheduler.js';
+import { checkGreenNoTestEdits, runTrustedTestInWorktree } from './testing.js';
 
 function sha256Text(text) {
   return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
@@ -67,6 +70,9 @@ export async function runChangeDag(changeId, opts = {}) {
     defaultTimeoutMs = 300000,
     lockDir = null,
     slotWaitTimeoutMs = 60000,
+    integrationTestEvery = null,
+    testSlotCapacity = null,
+    testCommandOverride = null,
     signal = null,
     keepWorktrees = false,
     onEvent = null,
@@ -83,7 +89,7 @@ export async function runChangeDag(changeId, opts = {}) {
 
   const slug = String(changeId).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
   const cdir = changeDir(repoRoot, slug);
-  const tasksYamlPath = path.join(cdir, 'tasks.yaml');
+  const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
   if (!exists(tasksYamlPath)) {
     fail(`'${slug}' missing tasks.yaml`, { code: 'TASKS_YAML_MISSING' });
   }
@@ -127,7 +133,9 @@ export async function runChangeDag(changeId, opts = {}) {
     if (!impact.found || impact.error) {
       fail(`Impact envelope invalid for '${slug}': ${impact.error || 'missing Impact YAML paths block'}`, { code: 'IMPACT_INVALID' });
     }
-    const policy = loadPolicy(repoRoot);
+    const policy = loadPolicy(repoRoot, { baseRef: baseRef || 'HEAD' });
+    const effectiveIntegrationEvery = integrationTestEvery ?? policy?.runner?.integration_every ?? 0;
+    const effectiveTestSlots = testSlotCapacity ?? policy?.runner?.test_slots ?? 1;
     const envCheck = validateImpactEnvelope(impact.paths, {
       repoRoot,
       policy,
@@ -192,12 +200,26 @@ export async function runChangeDag(changeId, opts = {}) {
       }
     }
     for (const tid of requeuedSet) {
-      emit(appendEvent(repoRoot, slug, {
-        runId,
-        type: 'task.requeued',
-        taskId: tid,
-        payload: { reason: state.tasks[tid]?.reason || 'recovered_from_previous_run' },
-      }));
+      const prevTask = state.tasks[tid];
+      const prevReason = prevTask?.reason || 'recovered_from_previous_run';
+      const taskDef = tasksDoc.tasks.find((x) => x.id === tid);
+      const iterLimit = taskDef?.maxIterations ?? maxIterations;
+      const countsAgainstBudget = /^(?:integration_test_failed|timeout_)/.test(prevReason);
+      if (countsAgainstBudget && (prevTask?.iterations || 0) >= iterLimit) {
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'blocked',
+          taskId: tid,
+          payload: { reason: `max_iterations_exhausted:${prevTask.iterations} (${prevReason})` },
+        }));
+      } else {
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'task.requeued',
+          taskId: tid,
+          payload: { reason: prevReason },
+        }));
+      }
     }
 
     // 4. Async DAG scheduling loop
@@ -205,6 +227,7 @@ export async function runChangeDag(changeId, opts = {}) {
     const retryCounts = new Map();
     const tasksById = new Map(tasksDoc.tasks.map((t) => [t.id, t]));
     let pauseReason = null;
+    let mergedCount = 0;
 
     const launchTask = async (task) => {
       let workerSlot = null;
@@ -245,6 +268,15 @@ export async function runChangeDag(changeId, opts = {}) {
         }));
         started = true;
 
+        const specSlice = specAcs
+          .filter((a) => (task.ac || []).includes(a.id))
+          .map((a) => `${a.id}: ${a.text}${a.testPath ? ` (test: ${a.testPath})` : ''}`);
+        const latestBeforeStart = deriveState(loadLedger(repoRoot, slug), tasksDoc);
+        const dependencySummary = (task.dependsOn || []).map((depId) => {
+          const dt = latestBeforeStart.tasks[depId];
+          return `${depId} (${dt?.title || depId}): merged=${dt?.mergeCommit?.slice(0, 8) || 'none'}`;
+        });
+
         const execPromise = Promise.resolve(executor({
           task,
           slug,
@@ -253,6 +285,10 @@ export async function runChangeDag(changeId, opts = {}) {
           worktreePath: wt.worktreePath,
           taskBranch: wt.branch,
           baseSha: wt.baseSha,
+          baseRef: effectiveBaseRef,
+          specSlice,
+          dependencySummary,
+          testSlotCapacity: effectiveTestSlots,
           env: { ASDLC_TASK_ID: task.id },
           signal: taskAbort.signal,
         }));
@@ -344,6 +380,29 @@ export async function runChangeDag(changeId, opts = {}) {
           return;
         }
 
+        if (result?.redReport && !result.redReport.isValidRed) {
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason: `invalid_red_report:${result.redReport.errorKind || 'not_assertion_failure'}` },
+          }));
+          return;
+        }
+
+        if (result?.redCommit && result?.greenCommit && result.redCommit !== result.greenCommit) {
+          const greenGuard = checkGreenNoTestEdits(wt.worktreePath, result.redCommit);
+          if (!greenGuard.ok) {
+            emit(appendEvent(repoRoot, slug, {
+              runId,
+              type: 'blocked',
+              taskId: task.id,
+              payload: { reason: `green_modified_test_files: ${greenGuard.modifiedTests.join(', ')}` },
+            }));
+            return;
+          }
+        }
+
         emit(appendEvent(repoRoot, slug, {
           runId,
           type: 'green.recorded',
@@ -358,7 +417,7 @@ export async function runChangeDag(changeId, opts = {}) {
 
         // Serialized merge queue (merge --no-ff only)
         await new Promise((resolveMerge, rejectMerge) => {
-          mergeQueue = mergeQueue.then(() => {
+          mergeQueue = mergeQueue.then(async () => {
             if (leaseLost) {
               emit(appendEvent(repoRoot, slug, {
                 runId,
@@ -380,6 +439,49 @@ export async function runChangeDag(changeId, opts = {}) {
                   taskBranch: wt.branch,
                 },
               }));
+              mergedCount += 1;
+              if (effectiveIntegrationEvery > 0 && mergedCount % effectiveIntegrationEvery === 0) {
+                const intTest = await runTrustedTestInWorktree({
+                  repoRoot,
+                  worktreePath: intWt.worktreePath,
+                  baseRef: effectiveBaseRef,
+                  taskId: `${task.id}-integration`,
+                  runId,
+                  lockDir,
+                  testSlotCapacity: effectiveTestSlots,
+                  signal,
+                  commandOverride: testCommandOverride,
+                });
+                if (!intTest.report.passed) {
+                  // Revert the failing merge on the integration branch (no rebase) and verify revert succeeded
+                  const revertOut = git(['revert', '-m', '1', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
+                  if (revertOut === null) {
+                    git(['revert', '--abort'], intWt.worktreePath, { allowFail: true });
+                    emit(appendEvent(repoRoot, slug, {
+                      runId,
+                      type: 'blocked',
+                      taskId: task.id,
+                      payload: {
+                        reason: `integration_test_failed_and_revert_failed:exit_${intTest.exitCode}`,
+                        mergeCommit: merged.mergeCommit,
+                      },
+                    }));
+                  } else {
+                    const revertCommit = (git(['rev-parse', 'HEAD'], intWt.worktreePath, { allowFail: true }) || '').trim();
+                    emit(appendEvent(repoRoot, slug, {
+                      runId,
+                      type: 'task.interrupted',
+                      taskId: task.id,
+                      payload: {
+                        reason: `integration_test_failed:exit_${intTest.exitCode}`,
+                        revertedMerge: merged.mergeCommit,
+                        revertCommit: revertCommit || null,
+                      },
+                    }));
+                    pauseReason = 'integration_test_failed';
+                  }
+                }
+              }
               resolveMerge();
               return;
             }
@@ -513,10 +615,41 @@ export async function runChangeDag(changeId, opts = {}) {
       await Promise.race(inFlight.values());
     }
 
+    const preFinalEvents = loadLedger(repoRoot, slug);
+    const preFinalState = deriveState(preFinalEvents, tasksDoc);
+    const preAllDone = Object.values(preFinalState.tasks).every((t) => t.status === 'done' || t.status === 'skipped');
+    let isPaused = Boolean(signal?.aborted || pauseReason);
+    let integrationFailed = false;
+    const lastRunTerminal = [...preFinalEvents].reverse().find((e) => e.type === 'run.paused' || e.type === 'run.finished');
+    const prevRunFailedFinalInt = lastRunTerminal?.type === 'run.paused' && lastRunTerminal?.payload?.reason === 'final_integration_test_failed';
+
+    if (!isPaused && preAllDone && effectiveIntegrationEvery > 0 && ((mergedCount > 0 && mergedCount % effectiveIntegrationEvery !== 0) || prevRunFailedFinalInt)) {
+      const finalIntTest = await runTrustedTestInWorktree({
+        repoRoot,
+        worktreePath: intWt.worktreePath,
+        baseRef: effectiveBaseRef,
+        taskId: 'final-integration',
+        runId,
+        lockDir,
+        testSlotCapacity: effectiveTestSlots,
+        signal,
+        commandOverride: testCommandOverride,
+        requireClean: true,
+      });
+      if (!finalIntTest.report.passed) {
+        integrationFailed = true;
+        isPaused = true;
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'run.paused',
+          payload: { reason: 'final_integration_test_failed', exitCode: finalIntTest.exitCode },
+        }));
+      }
+    }
+
     const finalEvents = loadLedger(repoRoot, slug);
     const finalState = deriveState(finalEvents, tasksDoc);
-    const allDone = Object.values(finalState.tasks).every((t) => t.status === 'done' || t.status === 'skipped');
-    const isPaused = Boolean(signal?.aborted || pauseReason);
+    const allDone = !integrationFailed && Object.values(finalState.tasks).every((t) => t.status === 'done' || t.status === 'skipped');
     const finalStatus = isPaused ? 'paused' : (allDone ? 'completed' : 'blocked');
 
     if (!isPaused) {
@@ -531,9 +664,21 @@ export async function runChangeDag(changeId, opts = {}) {
       }));
     }
 
-    // Update read-only tasks.md projection
+    // Sync native OpenSpec tasks.md checkboxes in-place (preserving native format),
+    // or generate projection if tasks.md does not exist, and write .sdd/ dag-state.json.
     const refreshedState = deriveState(loadLedger(repoRoot, slug), tasksDoc);
-    writeText(path.join(cdir, 'tasks.md'), renderTasksMdProjection(slug, tasksDoc, refreshedState));
+    const nativeTasksMdPath = path.join(cdir, 'tasks.md');
+    if (exists(nativeTasksMdPath)) {
+      const existingMd = readText(nativeTasksMdPath);
+      if (!existingMd.includes('[READ-ONLY PROJECTION]')) {
+        writeText(nativeTasksMdPath, syncNativeTasksMdCheckboxes(existingMd, tasksDoc, refreshedState));
+      } else {
+        writeText(nativeTasksMdPath, renderTasksMdProjection(slug, tasksDoc, refreshedState));
+      }
+    } else {
+      writeText(nativeTasksMdPath, renderTasksMdProjection(slug, tasksDoc, refreshedState));
+    }
+    writeDagStateSnapshot(repoRoot, slug, refreshedState);
 
     return {
       runId,

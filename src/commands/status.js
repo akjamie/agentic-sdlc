@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { exists, readText, writeText, walkFiles, listDir } from '../lib/fs.js';
-import { changeDir, openspecDir, CHANGES_DIR } from '../lib/paths.js';
+import { changeDir, openspecDir, CHANGES_DIR, resolveTasksYamlPath } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { lastCommitTouching, resolveDefaultBranch } from '../lib/git.js';
 import { verdictOf } from './lint.js';
@@ -100,8 +100,9 @@ export function statusChange(changeId, opts = {}) {
       payload.mode = 'single-pr';
       payload.approvalTrack = 'colocated';
     }
-    if (has('tasks.yaml')) {
-      const parsed = parseTasksYaml(readText(path.join(cdir, 'tasks.yaml')));
+    const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
+    if (exists(tasksYamlPath)) {
+      const parsed = parseTasksYaml(readText(tasksYamlPath));
       if (parsed.ok) {
         try {
           const events = loadLedger(repoRoot, slug);
