@@ -53,9 +53,15 @@ paths:
     });
     assert.equal(okRes.ok, true);
 
-    const broadRes = validateImpactEnvelope(['src/**', 'test/**'], { repoRoot: tmp });
-    assert.equal(broadRes.ok, false);
-    assert.match(broadRes.errors.join('; '), /too broad/);
+    for (const broad of ['src/**', 'src/**/', 'src/*', 'src/**/*', 'src/*/**', 'test/**']) {
+      const broadRes = validateImpactEnvelope([broad], { repoRoot: tmp });
+      assert.equal(broadRes.ok, false, `Expected '${broad}' to be rejected as too broad`);
+      assert.match(broadRes.errors.join('; '), /too broad/);
+    }
+
+    const braceRes = validateImpactEnvelope(['{src,test}/**'], { repoRoot: tmp });
+    assert.equal(braceRes.ok, false);
+    assert.match(braceRes.errors.join('; '), /brace expansion/);
 
     const missingParentRes = validateImpactEnvelope(['nonexistent_dir/sub/**'], { repoRoot: tmp });
     assert.equal(missingParentRes.ok, false);
@@ -217,6 +223,10 @@ test('M4 Config: resolveRunnerMode enforces L0/L1 vs L2/L3/low-confidence matrix
   );
   assert.throws(
     () => resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L1', confidence: 'low' }),
+    (err) => err.code === 'ILLEGAL_RUNNER_MODE'
+  );
+  assert.throws(
+    () => resolveRunnerMode({ cliMode: 'goal', riskLevel: null }),
     (err) => err.code === 'ILLEGAL_RUNNER_MODE'
   );
   assert.throws(

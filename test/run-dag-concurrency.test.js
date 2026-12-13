@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { runChangeDag } from '../src/run/runner.js';
-import { loadLedger, deriveState } from '../src/run/ledger.js';
+import { appendEvent, loadLedger, deriveState } from '../src/run/ledger.js';
+import { tryAcquireSlot, releaseLock } from '../src/run/locks.js';
 import { runLint } from '../src/commands/lint.js';
 import { statusChange } from '../src/commands/status.js';
 
@@ -184,35 +185,46 @@ test('M1 DAG Runner: failure blocks only dependent subtree while independent bra
   }
 });
 
-test('M1 DAG Runner: resumes from ledger without re-running completed tasks', async () => {
-  const repo = makeTmpRepo('asdlc-dag-resume-');
-  const executed = [];
+test('M1 DAG Runner (B1 S1/S3): resumes after mid-task Ctrl-C abort without passing baseRef', async () => {
+  const repo = makeTmpRepo('asdlc-dag-s1-');
   try {
     const ac = new AbortController();
     const res1 = await runChangeDag('dag-demo', {
       repoRoot: repo,
       concurrency: 1,
       signal: ac.signal,
-      executor: async ({ task, worktreePath }) => {
-        executed.push(task.id);
-        const target = task.id === 'T1' ? 'src/a/one.js' : 'src/b/two.js';
-        const sha = commitInWorktree(worktreePath, target, `export const ${task.id} = true;\n`, `feat: ${task.id}`);
+      executor: async ({ task, worktreePath, signal }) => {
         if (task.id === 'T1') {
-          ac.abort();
+          const sha = commitInWorktree(worktreePath, 'src/a/one.js', 'export const T1 = true;\n', 'feat: T1');
+          return { greenCommit: sha };
         }
-        return { greenCommit: sha };
+        // T2 is interrupted mid-execution
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, 5000);
+          signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(Object.assign(new Error('Aborted'), { code: 'ABORTED' }));
+          }, { once: true });
+          setTimeout(() => ac.abort(), 30);
+        });
+        return {};
       },
     });
     assert.equal(res1.status, 'paused');
+    assert.equal(res1.state.tasks.T1.status, 'done');
+    assert.equal(res1.state.tasks.T2.status, 'interrupted');
 
-    // Resume on same repo without signal
+    // Resume WITHOUT passing baseRef: must inherit res1.integrationBranch and re-run T2..T4
     const executedOnResume = [];
     const res2 = await runChangeDag('dag-demo', {
       repoRoot: repo,
       concurrency: 2,
-      baseRef: res1.integrationBranch,
       executor: async ({ task, worktreePath }) => {
         executedOnResume.push(task.id);
+        if (task.id === 'T4') {
+          // Verify T1's file from run 1 is present in T4's worktree
+          assert.equal(fs.existsSync(path.join(worktreePath, 'src', 'a', 'one.js')), true);
+        }
         const target = task.id === 'T2' ? 'src/b/two.js'
           : task.id === 'T3' ? 'src/a/three.js'
             : 'src/c/four.js';
@@ -222,14 +234,92 @@ test('M1 DAG Runner: resumes from ledger without re-running completed tasks', as
     });
 
     assert.equal(res2.status, 'completed');
-    assert.equal(executedOnResume.includes('T1'), false, 'T1 must not be re-executed on resume');
-    assert.ok(executedOnResume.includes('T2'));
-    assert.ok(executedOnResume.includes('T3'));
-    assert.ok(executedOnResume.includes('T4'));
+    assert.equal(executedOnResume.includes('T1'), false, 'T1 must not be re-run');
+    assert.deepEqual(executedOnResume.sort(), ['T2', 'T3', 'T4']);
 
-    const ledger = loadLedger(repo, 'dag-demo');
-    const derived = deriveState(ledger);
-    assert.ok(derived.eventCount > 0);
+    const logOut = execFileSync('git', ['log', '--oneline', res2.integrationBranch], { cwd: repo, encoding: 'utf8' });
+    assert.match(logOut, /asdlc: merge task T1/);
+    assert.match(logOut, /asdlc: merge task T2/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('M1 DAG Runner (B1 S2): recovers and re-runs task stuck in running state from crashed run', async () => {
+  const repo = makeTmpRepo('asdlc-dag-s2-');
+  try {
+    // Simulate a crashed run where T1 was started but never finished
+    appendEvent(repo, 'dag-demo', { runId: 'crashed-run', type: 'run.started', payload: { concurrency: 1 } });
+    appendEvent(repo, 'dag-demo', { runId: 'crashed-run', type: 'task.started', taskId: 'T1', payload: { workerId: 'worker-0' } });
+
+    const ran = [];
+    const res = await runChangeDag('dag-demo', {
+      repoRoot: repo,
+      concurrency: 2,
+      executor: async ({ task, worktreePath }) => {
+        ran.push(task.id);
+        const target = task.id === 'T1' ? 'src/a/one.js'
+          : task.id === 'T2' ? 'src/b/two.js'
+            : task.id === 'T3' ? 'src/a/three.js'
+              : 'src/c/four.js';
+        const sha = commitInWorktree(worktreePath, target, `export const ${task.id} = true;\n`, `feat: ${task.id}`);
+        return { greenCommit: sha };
+      },
+    });
+
+    assert.equal(res.status, 'completed');
+    assert.ok(ran.includes('T1'), 'crashed T1 must be re-run');
+    const events = loadLedger(repo, 'dag-demo');
+    assert.ok(events.some((e) => e.type === 'task.requeued' && e.taskId === 'T1'));
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('M1 DAG Runner (B2 S10): Ctrl-C while waiting for contended worker slot pauses cleanly', async () => {
+  const repo = makeTmpRepo('asdlc-dag-s10-');
+  const heldSlot = tryAcquireSlot(repo, 'worker', { capacity: 1, runId: 'other-change' });
+  assert.equal(heldSlot.acquired, true);
+  try {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 80);
+
+    const res = await runChangeDag('dag-demo', {
+      repoRoot: repo,
+      concurrency: 1,
+      workerPoolCapacity: 1,
+      signal: ac.signal,
+      executor: async () => ({}),
+    });
+
+    assert.equal(res.status, 'paused');
+    const events = loadLedger(repo, 'dag-demo');
+    assert.ok(events.some((e) => e.type === 'run.paused'));
+  } finally {
+    releaseLock(heldSlot.handle);
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('M1 DAG Runner (Major 1 & 6): rejects empty executor result and missing Impact envelope', async () => {
+  const repo = makeTmpRepo('asdlc-dag-maj1-');
+  try {
+    // Major 1: empty {} result must NOT mark task done
+    const res = await runChangeDag('dag-demo', {
+      repoRoot: repo,
+      concurrency: 1,
+      executor: async () => ({}),
+    });
+    assert.equal(res.status, 'blocked');
+    assert.equal(res.state.tasks.T1.status, 'blocked');
+    assert.equal(res.state.tasks.T1.reason, 'missing_green_commit');
+
+    // Major 6a: missing ## Impact fails closed with IMPACT_INVALID
+    fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'dag-demo', 'proposal.md'), '# Proposal\nNo impact section.\n', 'utf8');
+    await assert.rejects(
+      () => runChangeDag('dag-demo', { repoRoot: repo, executor: async () => ({}) }),
+      (err) => err.code === 'IMPACT_INVALID'
+    );
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

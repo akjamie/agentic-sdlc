@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { changeDir } from '../lib/paths.js';
 import { exists, readText, writeText, walkFiles } from '../lib/fs.js';
 import { fail } from '../lib/errors.js';
+import { git } from '../lib/git.js';
 import { loadPolicy } from '../lib/policy.js';
 import { parseSpecAcceptanceCriteria } from '../lib/tasks-gen.js';
 import {
@@ -60,7 +61,7 @@ export async function runChangeDag(changeId, opts = {}) {
     repoRoot,
     concurrency = 1,
     workerPoolCapacity = Math.max(concurrency, 2),
-    baseRef = 'HEAD',
+    baseRef = null,
     mode = 'guided',
     maxIterations = 2,
     defaultTimeoutMs = 300000,
@@ -91,8 +92,15 @@ export async function runChangeDag(changeId, opts = {}) {
 
   // 1. Acquire single-writer Change lease (fast-fails with RUN_ALREADY_ACTIVE if held)
   const leaseHandle = acquireChangeLease(repoRoot, slug, { runId, lockDir });
+  let missedHeartbeats = 0;
+  let leaseLost = false;
   const heartbeatTimer = setInterval(() => {
-    renewLock(leaseHandle);
+    if (renewLock(leaseHandle)) {
+      missedHeartbeats = 0;
+    } else {
+      missedHeartbeats += 1;
+      if (missedHeartbeats >= 3) leaseLost = true;
+    }
   }, 5000);
   if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
 
@@ -111,34 +119,44 @@ export async function runChangeDag(changeId, opts = {}) {
 
     const specAcs = loadSpecAcsForChange(cdir);
     const proposalPath = path.join(cdir, 'proposal.md');
-    let impactPaths = [];
-    if (exists(proposalPath)) {
-      const impact = parseImpactPaths(readText(proposalPath));
-      if (impact.found && !impact.error) {
-        const policy = loadPolicy(repoRoot);
-        const envCheck = validateImpactEnvelope(impact.paths, {
-          repoRoot,
-          policy,
-          specTestPaths: specAcs.map((a) => a.testPath).filter(Boolean),
-        });
-        if (!envCheck.ok) {
-          fail(`Impact envelope invalid for '${slug}': ${envCheck.errors.join('; ')}`, { code: 'IMPACT_INVALID' });
-        }
-        impactPaths = impact.paths;
-      }
+    if (!exists(proposalPath)) {
+      fail(`'${slug}' missing proposal.md with ## Impact envelope`, { code: 'IMPACT_INVALID' });
     }
+    const impact = parseImpactPaths(readText(proposalPath));
+    if (!impact.found || impact.error) {
+      fail(`Impact envelope invalid for '${slug}': ${impact.error || 'missing Impact YAML paths block'}`, { code: 'IMPACT_INVALID' });
+    }
+    const policy = loadPolicy(repoRoot);
+    const envCheck = validateImpactEnvelope(impact.paths, {
+      repoRoot,
+      policy,
+      specTestPaths: specAcs.map((a) => a.testPath).filter(Boolean),
+    });
+    if (!envCheck.ok) {
+      fail(`Impact envelope invalid for '${slug}': ${envCheck.errors.join('; ')}`, { code: 'IMPACT_INVALID' });
+    }
+    const impactPaths = impact.paths;
 
     const dagCheck = validateTasksDag(tasksDoc, { specAcs, impactPaths });
     if (!dagCheck.ok) {
       fail(`tasks.yaml DAG validation failed for '${slug}': ${dagCheck.errors.join('; ')}`, { code: 'DAG_INVALID' });
     }
 
-    // 3. Load ledger & reconcile with Git
+    // 3. Load ledger, reconcile with Git, and requeue interrupted/crashed tasks
     const existingEvents = loadLedger(repoRoot, slug);
-    let state = deriveState(existingEvents, tasksDoc);
-    reconcileWithGit(state, repoRoot);
+    const state = deriveState(existingEvents, tasksDoc);
+    const rec = reconcileWithGit(state, repoRoot);
 
-    const intWt = ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef });
+    let effectiveBaseRef = baseRef;
+    if (!effectiveBaseRef && state.run.integrationBranch) {
+      const prevExists = git(['show-ref', '--verify', '--quiet', `refs/heads/${state.run.integrationBranch}`], repoRoot, { allowFail: true }) !== null;
+      if (prevExists) {
+        effectiveBaseRef = state.run.integrationBranch;
+      }
+    }
+    if (!effectiveBaseRef) effectiveBaseRef = 'HEAD';
+
+    const intWt = ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef: effectiveBaseRef });
 
     const emit = (ev) => {
       if (onEvent) onEvent(ev);
@@ -163,20 +181,34 @@ export async function runChangeDag(changeId, opts = {}) {
       }));
     }
 
+    // Persist recovery requeues into the ledger so scheduler and status --json agree
+    const requeuedSet = new Set(rec.downgraded);
+    for (const t of Object.values(state.tasks)) {
+      if (t.status === 'interrupted') {
+        requeuedSet.add(t.id);
+      } else if (t.status === 'blocked' && (t.reason === 'aborted' || /^timeout_/.test(t.reason || ''))) {
+        requeuedSet.add(t.id);
+      }
+    }
+    for (const tid of requeuedSet) {
+      emit(appendEvent(repoRoot, slug, {
+        runId,
+        type: 'task.requeued',
+        taskId: tid,
+        payload: { reason: state.tasks[tid]?.reason || 'recovered_from_previous_run' },
+      }));
+    }
+
     // 4. Async DAG scheduling loop
     const inFlight = new Map();
     const retryCounts = new Map();
     const tasksById = new Map(tasksDoc.tasks.map((t) => [t.id, t]));
 
     const launchTask = async (task) => {
-      const workerSlot = await acquireSlot(repoRoot, 'worker', {
-        capacity: workerPoolCapacity,
-        runId,
-        lockDir,
-        signal,
-      });
-
+      let workerSlot = null;
       let wt = null;
+      let started = false;
+      let preserveTaskBranch = false;
       const taskAbort = new AbortController();
       const onParentAbort = () => taskAbort.abort();
       if (signal) signal.addEventListener('abort', onParentAbort, { once: true });
@@ -186,6 +218,13 @@ export async function runChangeDag(changeId, opts = {}) {
       let timedOut = false;
 
       try {
+        workerSlot = await acquireSlot(repoRoot, 'worker', {
+          capacity: workerPoolCapacity,
+          runId,
+          lockDir,
+          signal,
+        });
+
         wt = createTaskWorktree(repoRoot, slug, runId, task.id, { fromRef: intWt.branch });
         const workerId = `worker-${workerSlot.target}`;
 
@@ -200,6 +239,7 @@ export async function runChangeDag(changeId, opts = {}) {
             baseSha: wt.baseSha,
           },
         }));
+        started = true;
 
         const execPromise = Promise.resolve(executor({
           task,
@@ -275,19 +315,42 @@ export async function runChangeDag(changeId, opts = {}) {
           }));
         }
 
-        if (result?.greenCommit) {
+        if (!result?.greenCommit) {
           emit(appendEvent(repoRoot, slug, {
             runId,
-            type: 'green.recorded',
+            type: 'blocked',
             taskId: task.id,
-            payload: {
-              commitSha: result.greenCommit,
-              reportDigest: result.greenReportDigest || result.reportDigest || null,
-              testCmdHash: result.testCmdHash || null,
-              testFileTreeHash: result.testFileTreeHash || null,
-            },
+            payload: { reason: 'missing_green_commit' },
           }));
+          return;
         }
+
+        const greenOnBranch = git(
+          ['merge-base', '--is-ancestor', result.greenCommit, wt.branch],
+          wt.worktreePath,
+          { allowFail: true }
+        ) !== null;
+        if (!greenOnBranch) {
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason: `green_commit_not_on_branch:${result.greenCommit}` },
+          }));
+          return;
+        }
+
+        emit(appendEvent(repoRoot, slug, {
+          runId,
+          type: 'green.recorded',
+          taskId: task.id,
+          payload: {
+            commitSha: result.greenCommit,
+            reportDigest: result.greenReportDigest || result.reportDigest || null,
+            testCmdHash: result.testCmdHash || null,
+            testFileTreeHash: result.testFileTreeHash || null,
+          },
+        }));
 
         // Serialized merge queue (merge --no-ff only)
         await new Promise((resolveMerge, rejectMerge) => {
@@ -307,7 +370,19 @@ export async function runChangeDag(changeId, opts = {}) {
               return;
             }
 
-            // Merge conflict: do not rewrite evidence; allow re-dispatch up to maxIterations
+            if (merged.noChanges) {
+              emit(appendEvent(repoRoot, slug, {
+                runId,
+                type: 'blocked',
+                taskId: task.id,
+                payload: { reason: 'no_changes_to_merge' },
+              }));
+              resolveMerge();
+              return;
+            }
+
+            // Merge conflict: preserve task branch so red/green evidence SHAs remain reachable
+            preserveTaskBranch = true;
             const attempts = (retryCounts.get(task.id) || 0) + 1;
             retryCounts.set(task.id, attempts);
             const limit = task.maxIterations ?? maxIterations;
@@ -323,24 +398,42 @@ export async function runChangeDag(changeId, opts = {}) {
           }).catch(rejectMerge);
         });
       } catch (err) {
-        const reason = timedOut
-          ? `timeout_${timeoutMs}ms`
-          : (err?.code === 'ABORTED' || signal?.aborted ? 'aborted' : (err?.message || 'task_failed'));
-        emit(appendEvent(repoRoot, slug, {
-          runId,
-          type: 'blocked',
-          taskId: task.id,
-          payload: { reason },
-        }));
+        const isAborted = err?.code === 'ABORTED' || signal?.aborted;
+        if (isAborted) {
+          if (started) {
+            emit(appendEvent(repoRoot, slug, {
+              runId,
+              type: 'task.interrupted',
+              taskId: task.id,
+              payload: { reason: 'aborted' },
+            }));
+          }
+        } else {
+          const reason = timedOut
+            ? `timeout_${timeoutMs}ms`
+            : (err?.message || 'task_failed');
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason },
+          }));
+        }
       } finally {
         if (timer) clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onParentAbort);
-        if (wt) removeTaskWorktree(repoRoot, wt.worktreePath, wt.branch);
-        releaseLock(workerSlot);
+        if (wt) removeTaskWorktree(repoRoot, wt.worktreePath, preserveTaskBranch ? null : wt.branch);
+        if (workerSlot) releaseLock(workerSlot);
       }
     };
 
     while (true) {
+      if (leaseLost) {
+        if (inFlight.size > 0) {
+          await Promise.allSettled(inFlight.values());
+        }
+        fail(`lost Change lease for '${slug}' after consecutive heartbeat failures`, { code: 'LEASE_LOST' });
+      }
       if (signal?.aborted) {
         if (inFlight.size > 0) {
           await Promise.allSettled(inFlight.values());
@@ -354,21 +447,21 @@ export async function runChangeDag(changeId, opts = {}) {
       }
 
       const events = loadLedger(repoRoot, slug);
-      state = deriveState(events, tasksDoc);
+      const loopState = deriveState(events, tasksDoc);
       // Preserve pending status for tasks awaiting retry after merge conflict
       for (const [tid, count] of retryCounts.entries()) {
-        if (state.tasks[tid]?.status === 'running' && count > 0) {
-          state.tasks[tid].status = 'pending';
+        if (loopState.tasks[tid]?.status === 'running' && count > 0) {
+          loopState.tasks[tid].status = 'pending';
         }
       }
 
-      const { selected, downstreamBlocked } = selectReadyTasks(tasksDoc, state, {
+      const { selected, downstreamBlocked } = selectReadyTasks(tasksDoc, loopState, {
         concurrency,
         runningTaskIds: [...inFlight.keys()],
       });
 
       for (const blockedId of downstreamBlocked) {
-        if (state.tasks[blockedId]?.status === 'pending') {
+        if (loopState.tasks[blockedId]?.status === 'pending') {
           emit(appendEvent(repoRoot, slug, {
             runId,
             type: 'blocked',
@@ -392,6 +485,7 @@ export async function runChangeDag(changeId, opts = {}) {
       }
 
       if (inFlight.size === 0) {
+        if (signal?.aborted) continue;
         break;
       }
 

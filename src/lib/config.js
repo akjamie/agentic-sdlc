@@ -68,6 +68,7 @@ export function resolveRunnerMode({
   const lvl = riskLevel ? String(riskLevel).toUpperCase() : null;
   const conf = confidence ? String(confidence).toLowerCase() : null;
   const goalForbidden =
+    !lvl ||
     lvl === 'L2' ||
     lvl === 'L3' ||
     conf === 'low' ||
@@ -75,6 +76,7 @@ export function resolveRunnerMode({
 
   if (requested === 'goal' && goalForbidden) {
     const reasons = [];
+    if (!lvl) reasons.push('risk=unknown');
     if (lvl === 'L2' || lvl === 'L3') reasons.push(`risk=${lvl}`);
     if (conf === 'low') reasons.push('confidence=low');
     if (mandatoryHumanReview) reasons.push('mandatory_human_review=true');

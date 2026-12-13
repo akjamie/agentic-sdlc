@@ -103,17 +103,23 @@ export function statusChange(changeId, opts = {}) {
     if (has('tasks.yaml')) {
       const parsed = parseTasksYaml(readText(path.join(cdir, 'tasks.yaml')));
       if (parsed.ok) {
-        let events = [];
-        try { events = loadLedger(repoRoot, slug); } catch { /* ignore */ }
-        const dagState = deriveState(events, parsed.doc);
-        const { ready, downstreamBlocked } = computeReadySet(dagState, parsed.doc);
-        payload.dag = {
-          run: dagState.run,
-          planHash: dagState.planHash,
-          ready,
-          downstreamBlocked,
-          tasks: Object.values(dagState.tasks),
-        };
+        try {
+          const events = loadLedger(repoRoot, slug);
+          const dagState = deriveState(events, parsed.doc);
+          const { ready, downstreamBlocked } = computeReadySet(dagState, parsed.doc);
+          payload.dag = {
+            run: dagState.run,
+            planHash: dagState.planHash,
+            ready,
+            downstreamBlocked,
+            tasks: Object.values(dagState.tasks),
+          };
+        } catch (err) {
+          payload.dag = {
+            error: err?.code || 'LEDGER_ERROR',
+            message: err?.message || 'failed to load runner ledger',
+          };
+        }
       }
     }
     jsonOut(payload);

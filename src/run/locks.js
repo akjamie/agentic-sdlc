@@ -6,11 +6,10 @@ import { fail } from '../lib/errors.js';
 
 const RETRYABLE_WIN_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
 
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
 function sleepSync(ms) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    // short bounded busy-wait for synchronous file retry
-  }
+  Atomics.wait(SLEEP_BUF, 0, 0, ms);
 }
 
 export function withWindowsRetry(fn, { maxRetries = 8, baseDelayMs = 10 } = {}) {

@@ -128,6 +128,7 @@ export function checkWorktreeScope(worktreePath, baseSha, taskScope = []) {
  * Never uses rebase, preserving all evidence commit SHAs.
  */
 export function mergeTaskNoFf(integrationWorktreePath, taskBranch, taskId) {
+  const beforeHead = runGitChecked(['rev-parse', 'HEAD'], integrationWorktreePath, 'read pre-merge HEAD');
   const res = git(
     ['merge', '--no-ff', '--no-edit', '-m', `asdlc: merge task ${taskId}`, taskBranch],
     integrationWorktreePath,
@@ -136,9 +137,13 @@ export function mergeTaskNoFf(integrationWorktreePath, taskBranch, taskId) {
 
   if (res === null) {
     git(['merge', '--abort'], integrationWorktreePath, { allowFail: true });
-    return { ok: false, conflict: true, mergeCommit: null };
+    return { ok: false, conflict: true, noChanges: false, mergeCommit: null };
   }
 
   const mergeCommit = runGitChecked(['rev-parse', 'HEAD'], integrationWorktreePath, 'read merge commit');
-  return { ok: true, conflict: false, mergeCommit };
+  if (mergeCommit === beforeHead) {
+    return { ok: false, conflict: false, noChanges: true, mergeCommit: null };
+  }
+
+  return { ok: true, conflict: false, noChanges: false, mergeCommit };
 }

@@ -11,14 +11,16 @@ export const GENESIS_HASH = 'sha256:GENESIS';
 export const EVENT_TYPES = new Set([
   'run.started',
   'plan.snapshot',
-  'plan.evolved',
+  'plan.evolved', // M2-M4 placeholder: controlled plan evolution
   'task.started',
+  'task.interrupted',
+  'task.requeued',
   'red.recorded',
   'green.recorded',
   'merged',
   'blocked',
   'spec_gap',
-  'skipped',
+  'skipped', // M2-M4 placeholder: conditional task skip
   'review.recorded',
   'run.paused',
   'run.finished',
@@ -201,6 +203,21 @@ export function deriveState(events = [], tasksDoc = null) {
           t.worktreePath = p.worktreePath ?? t.worktreePath;
           t.taskBranch = p.taskBranch ?? t.taskBranch;
           t.reason = null;
+        }
+        break;
+      case 'task.interrupted':
+        if (t) {
+          t.status = 'interrupted';
+          t.reason = p.reason || 'aborted';
+        }
+        break;
+      case 'task.requeued':
+        if (t) {
+          t.status = 'pending';
+          t.workerId = null;
+          t.worktreePath = null;
+          t.taskBranch = null;
+          t.reason = p.reason || 'requeued';
         }
         break;
       case 'red.recorded':

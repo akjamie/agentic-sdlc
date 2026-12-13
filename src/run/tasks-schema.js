@@ -3,11 +3,21 @@ import path from 'node:path';
 import { parseYaml } from '../lib/yaml.js';
 import { matchesAny } from '../lib/policy.js';
 
-const BROAD_GLOBS = new Set(['**', '*', '**/*', './**', './*', 'src/**', 'test/**', 'tests/**', 'lib/**']);
 const AC_ID_RE = /^AC\d+$/;
 
 export function normalizeRepoRelPath(p) {
-  return String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  return String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+function hasBracePattern(p) {
+  return /[{}]/.test(p);
+}
+
+function isBroadWildcard(p) {
+  if (!/[*?[]/.test(p)) return false;
+  const staticPrefix = globStaticPrefix(p);
+  const segments = staticPrefix ? staticPrefix.split('/').filter(Boolean) : [];
+  return segments.length < 2;
 }
 
 /**
@@ -77,8 +87,12 @@ export function validateImpactEnvelope(paths, { repoRoot = null, policy = null, 
       errors.push(`Impact path '${p}' must be repo-relative without '..' or drive prefix`);
       continue;
     }
-    if (BROAD_GLOBS.has(p) && !allowedBroad.has(p)) {
-      errors.push(`Impact path '${p}' is too broad and forbidden by default (specify a narrower subdirectory or allow in policy)`);
+    if (hasBracePattern(p)) {
+      errors.push(`Impact path '${p}' contains brace expansion '{...}' which is not supported`);
+      continue;
+    }
+    if (isBroadWildcard(p) && !allowedBroad.has(p)) {
+      errors.push(`Impact path '${p}' is too broad and forbidden by default (specify at least two path segments like 'src/module/**' or allow in policy)`);
       continue;
     }
 
@@ -250,6 +264,12 @@ export function validateTasksDag(tasksDoc, { specAcs = [], impactPaths = [] } = 
     }
     if (!Array.isArray(t.scope) || t.scope.length === 0) {
       errors.push(`Task '${t.id}' must declare a non-empty \`scope\` list`);
+    } else {
+      for (const s of t.scope) {
+        if (hasBracePattern(s)) {
+          errors.push(`Task '${t.id}' scope '${s}' contains brace expansion '{...}' which is not supported`);
+        }
+      }
     }
     if (!Array.isArray(t.ac) || t.ac.length === 0) {
       errors.push(`Task '${t.id}' must reference at least one AC (e.g. AC1)`);

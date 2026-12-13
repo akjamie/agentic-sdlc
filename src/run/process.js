@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import os from 'node:os';
 
 /**
  * Kill a process and its entire descendant tree.
@@ -113,8 +114,17 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
       if (settled) return;
       settled = true;
       cleanup();
+      let resolvedCode = exitCode;
+      if (resolvedCode === null || resolvedCode === undefined) {
+        if (exitSignal) {
+          const sigNum = os.constants?.signals?.[exitSignal];
+          resolvedCode = Number.isInteger(sigNum) ? 128 + sigNum : 1;
+        } else {
+          resolvedCode = timedOut || aborted ? 1 : 0;
+        }
+      }
       resolve({
-        exitCode: exitCode ?? (timedOut || aborted ? 1 : 0),
+        exitCode: resolvedCode,
         stdout,
         stderr,
         timedOut,
