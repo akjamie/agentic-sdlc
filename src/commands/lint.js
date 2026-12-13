@@ -223,6 +223,12 @@ export function runLint(changeId, opts = {}) {
       };
       metaText = upsertKey(metaText, 'level', effectiveLevel);
       metaText = upsertKey(metaText, 'workflowMode', assessment.governance.workflow_mode);
+      const topEvidence = assessment.vectors?.v2_security?.evidence?.[0]?.summary
+        || assessment.vectors?.v3_topology?.evidence?.[0]?.summary
+        || assessment.vectors?.v1_intent?.evidence?.[0]?.summary;
+      if (topEvidence) {
+        metaText = upsertKey(metaText, 'levelReason', topEvidence.replace(/"/g, "'"));
+      }
       writeText(metaPath, metaText);
     }
     add('governance level', 'pass', `${effectiveLevel} (${assessment.governance.workflow_mode})`);

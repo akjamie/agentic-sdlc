@@ -26,3 +26,4 @@ Provide a PR URL, PR number, or local `<CHANGE_ID>` inside your AI Agent session
    - Include `<!-- asdlc:review-round:<N> -->` at the top of PR comments.
    - Submit formal GitHub PR Review (`gh api repos/$REPO/pulls/$PR/reviews`) or `gh pr comment` + `asdlc/impl-ai-review` commit status (`success` or `failure`).
    - Escalate with `asdlc:needs-human-arbitration` if unresolved after Round 3.
+   - **Default English (`en`)**: Write all PR reviews and comments in English regardless of chat prompt language, switching to `zh-CN` only when `.sdlc/policy.yaml` (`language: zh-CN`) or `ASDLC_LANG=zh-CN` explicitly sets it.

@@ -24,3 +24,4 @@ Provide a PR URL, PR number, or local `<CHANGE_ID>` inside your AI Agent session
    - Include `<!-- asdlc:review-round:<N> -->` at the top of PR comments for deterministic round tracking.
    - In **PR Mode**, post the review comment directly via `gh pr comment` and set the `asdlc/spec-ai-review` commit status (`success` or `failure`).
    - In **Local Mode**, print the formatted review report directly without posting to GitHub.
+   - **Default English (`en`)**: Write all PR reviews and comments in English regardless of chat prompt language, switching to `zh-CN` only when `.sdlc/policy.yaml` (`language: zh-CN`) or `ASDLC_LANG=zh-CN` explicitly sets it.

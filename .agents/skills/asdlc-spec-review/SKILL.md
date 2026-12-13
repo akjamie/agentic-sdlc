@@ -21,6 +21,10 @@ It applies the **Player ≠ Referee** principle: the reviewing agent MUST NOT be
 > **Output Routing Contract (PR vs. Local)**:
 > - **PR Mode** (invoked with a PR URL, PR number, or via CI PR trigger): **Post the review comment directly to the PR** via `gh pr comment` — **NEVER pause to ask the user whether to post comments**.
 > - **Local Mode** (invoked with `<CHANGE_ID>` only, no PR context): **Print the formatted review report directly** in your response; do NOT run `gh pr comment`.
+>
+> **Output Language Contract (Default English)**:
+> - Regardless of the language used in the triggering chat prompt, **ALL spec reviews and comments posted to GitHub/GitLab PRs MUST be written in English (`en`) by default**.
+> - Switch to Chinese (`zh-CN`) **ONLY** when the target repository's `.sdlc/policy.yaml` explicitly declares `language: zh-CN` or `ASDLC_LANG=zh-CN` is set.
 
 ---
 

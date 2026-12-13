@@ -136,3 +136,29 @@ test('asdlc-apply: defaults to local-only implementation and enforces explicit d
   assert.match(content, /asdlc apply <CHANGE_ID> \[--auto-pr\]/);
 });
 
+test('asdlc-impl-review and asdlc-spec-review: enforce Default English output language contract across .agents and assets', () => {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const files = [
+    path.join(root, 'assets', 'skills', 'asdlc-impl-review', 'SKILL.md'),
+    path.join(root, '.agents', 'skills', 'asdlc-impl-review', 'SKILL.md'),
+    path.join(root, 'assets', 'skills', 'asdlc-spec-review', 'SKILL.md'),
+    path.join(root, '.agents', 'skills', 'asdlc-spec-review', 'SKILL.md'),
+  ];
+  for (const fp of files) {
+    const text = fs.readFileSync(fp, 'utf8');
+    assert.match(text, /Output Language Contract \(Default English\)/);
+    assert.match(text, /MUST be written in English \(`en`\) by default/);
+    assert.match(text, /ASDLC_LANG=zh-CN/);
+  }
+  assert.equal(
+    fs.readFileSync(files[0], 'utf8'),
+    fs.readFileSync(files[1], 'utf8'),
+    'asdlc-impl-review SKILL.md must be identical between assets/ and .agents/',
+  );
+  assert.equal(
+    fs.readFileSync(files[2], 'utf8'),
+    fs.readFileSync(files[3], 'utf8'),
+    'asdlc-spec-review SKILL.md must be identical between assets/ and .agents/',
+  );
+});
+

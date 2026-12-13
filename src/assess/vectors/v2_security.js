@@ -5,7 +5,7 @@ import { HARD_RULES, isTestOrDocFile, CANONICAL_DESTRUCTIVE_PATTERN } from '../r
 import { scanDiffForSecrets } from '../secrets.js';
 import { analyzeFileSemantics, batchAnalyzeFileSemantics } from '../semantics.js';
 
-export function evaluateV2Security({ requirement = '', changedFiles = [], repoRoot = null, baseRef = null, diffText = null, fileSemantics = null } = {}) {
+export function evaluateV2Security({ requirement = '', changedFiles = [], repoRoot = null, baseRef = null, diffText = null, fileSemantics = null, isPlannedOnly = false } = {}) {
   const req = String(requirement || '').toLowerCase();
   const evidence = [];
   const unresolved = [];
@@ -16,19 +16,21 @@ export function evaluateV2Security({ requirement = '', changedFiles = [], repoRo
 
   const semanticsMap = fileSemantics || batchAnalyzeFileSemantics(changedFiles, { repoRoot, baseRef });
 
-  // 1a. Scan diff or changed files for plaintext secrets
+  // 1a. Scan diff or changed files for plaintext secrets (skip untouched base files when evaluating spec-stage planned paths)
   let secretFindings = [];
-  if (diffText) {
-    secretFindings = scanDiffForSecrets(diffText);
-  } else if (repoRoot) {
-    for (const f of changedFiles) {
-      const fullPath = path.isAbsolute(f) ? f : path.join(repoRoot, f);
-      if (exists(fullPath)) {
-        try {
-          const content = readText(fullPath);
-          const sf = scanDiffForSecrets(content);
-          if (sf.length > 0) secretFindings.push(...sf.map((s) => ({ ...s, file: f })));
-        } catch { /* ignore binary / unreadable */ }
+  if (!isPlannedOnly) {
+    if (diffText) {
+      secretFindings = scanDiffForSecrets(diffText);
+    } else if (repoRoot) {
+      for (const f of changedFiles) {
+        const fullPath = path.isAbsolute(f) ? f : path.join(repoRoot, f);
+        if (exists(fullPath)) {
+          try {
+            const content = readText(fullPath);
+            const sf = scanDiffForSecrets(content);
+            if (sf.length > 0) secretFindings.push(...sf.map((s) => ({ ...s, file: f })));
+          } catch { /* ignore binary / unreadable */ }
+        }
       }
     }
   }
@@ -47,8 +49,8 @@ export function evaluateV2Security({ requirement = '', changedFiles = [], repoRo
     });
   }
 
-  // 1b. Check for deleted sensitive files (fallback to baseRef)
-  if (repoRoot && baseRef) {
+  // 1b. Check for deleted sensitive files (fallback to baseRef; skip for uncreated planned files at spec stage)
+  if (repoRoot && baseRef && !isPlannedOnly) {
     for (const f of changedFiles) {
       const fullPath = path.isAbsolute(f) ? f : path.join(repoRoot, f);
       const norm = f.replace(/\\/g, '/');
