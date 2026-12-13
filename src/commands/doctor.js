@@ -10,7 +10,7 @@ import { git } from '../lib/git.js';
 import { log, dim } from '../lib/log.js';
 import { detectTools, checkToolHealth, installSkills, installCommands } from '../lib/tools.js';
 import { resolveHarnessConfig } from '../lib/config.js';
-import { probeHarnessSync } from '../run/harness.js';
+import { probeHarnessSync, probeHarnessRoundTrip } from '../run/harness.js';
 import { jsonOut } from '../lib/cliutil.js';
 
 // Environment + setup health. Exit non-zero only on a critical failure
@@ -204,15 +204,63 @@ function compare(a, b) {
 
 function openNav(repoRoot) { return openspecVersion(repoRoot); }
 
+/**
+ * M3/M4 deep harness contract probe (SDD §6 / §10): non-interactive round-trip probe
+ * beyond `--version` — verifies JSON output parsing, session-ID parsing, and timeout handling.
+ */
+export async function doctorHarnessProbe(name, opts = {}) {
+  const repoRoot = opts.global ? null : resolveRepoRoot(opts);
+  const hCfg = name && String(name).trim()
+    ? { harness: String(name).trim() }
+    : resolveHarnessConfig({ repoRoot });
+  const probe = await probeHarnessRoundTrip(hCfg.harness, {
+    adapterOverride: opts.probeAdapterOverride,
+    cwd: repoRoot || process.cwd(),
+    timeoutMs: opts.probeTimeoutMs ? Number(opts.probeTimeoutMs) : 20000,
+  });
+
+  if (opts.json) {
+    jsonOut({
+      ok: probe.ok,
+      harness: probe.harness,
+      command: probe.command,
+      version: probe.version,
+      stage: probe.stage,
+      jsonRoundTrip: probe.jsonRoundTrip,
+      sessionIdParsed: probe.sessionIdParsed,
+      timeoutHandled: probe.timeoutHandled,
+      timeoutCleanly: probe.timeoutCleanly,
+      sessionId: probe.sessionId,
+      error: probe.error || null,
+    });
+  } else {
+    log.info('');
+    log.info(`Harness contract probe: ${probe.harness} (${probe.command})`);
+    const badge = (ok) => (ok ? 'PASS' : 'FAIL');
+    log.plain(`  [${badge(probe.ok)}] binary + version            ${probe.version || probe.error || 'n/a'}`);
+    log.plain(`  [${badge(probe.jsonRoundTrip)}] JSON round-trip output  ${probe.jsonRoundTrip ? 'ok' : probe.error || 'n/a'}`);
+    log.plain(`  [${badge(probe.sessionIdParsed)}] session-ID parsing       ${probe.sessionId ? `parsed (${probe.sessionId})` : 'adapter exposes session IDs'}`);
+    log.plain(`  [${badge(probe.timeoutHandled)}] timeout handling         ${probe.timeoutCleanly ? 'clean HARNESS_TIMEOUT' : 'completed within window'}${probe.error && probe.jsonRoundTrip ? ` (${probe.error})` : ''}`);
+    log.info('');
+    log.plain(probe.ok ? `harness probe: ok (${probe.harness})` : `harness probe: FAILED (${probe.harness})`);
+  }
+  return probe.ok ? 0 : 1;
+}
+
 export function register(program) {
   program
     .command('doctor')
     .description('check the environment + repo setup health (with optional --fix)')
     .option('-g, --global', 'check global toolchain and agent skills only (for CI/headless environments)')
     .option('--fix', 'automatically remediate fixable environment and configuration drift')
+    .option('--probe-harness [name]', 'run a non-interactive harness contract round-trip probe (JSON output, session-ID parsing, timeout handling)')
     .option('--json', 'output machine-readable JSON')
     .option('--repo-root <path>')
-    .action((opts) => {
+    .action(async (opts) => {
+      if (opts.probeHarness !== undefined && opts.probeHarness !== false) {
+        process.exitCode = await doctorHarnessProbe(opts.probeHarness === true ? null : opts.probeHarness, opts);
+        return;
+      }
       process.exitCode = doctor(opts);
     });
 }

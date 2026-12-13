@@ -77,6 +77,10 @@ export async function runChangeDag(changeId, opts = {}) {
     keepWorktrees = false,
     onEvent = null,
     executor = null,
+    guidedCheckpoints = false,
+    preReviewCheckpoint = false,
+    checkpointEvery = 1,
+    onRiskCheck = null,
   } = opts;
 
   if (!repoRoot) fail('runChangeDag requires repoRoot', { code: 'INVALID_ARGS' });
@@ -228,6 +232,8 @@ export async function runChangeDag(changeId, opts = {}) {
     const tasksById = new Map(tasksDoc.tasks.map((t) => [t.id, t]));
     let pauseReason = null;
     let mergedCount = 0;
+    let wavesSinceCheckpoint = 0;
+    let currentWave = new Set();
 
     const launchTask = async (task) => {
       let workerSlot = null;
@@ -594,22 +600,71 @@ export async function runChangeDag(changeId, opts = {}) {
         }
       }
 
-      for (const taskId of selected) {
-        const task = tasksById.get(taskId);
-        if (!task) continue;
-        const p = launchTask(task).finally(() => {
-          inFlight.delete(taskId);
-        });
-        inFlight.set(taskId, p);
+      // M4 wave boundary: the previously launched wave has fully settled and a fresh
+      // wave is ready to start. Evaluate guided checkpoints / runtime risk escalation
+      // BEFORE launching, so a pause leaves the next wave untouched. A task counts as
+      // still running only while the ledger says so (merge events can land a tick
+      // before its promise settles).
+      const ledgerRunning = [...inFlight.keys()].filter((tid) => {
+        const st = loopState.tasks[tid]?.status;
+        return st === 'running' || st === 'pending';
+      });
+      const waveSettled = ledgerRunning.length === 0 && currentWave.size > 0;
+      if (waveSettled && selected.length > 0) {
+        wavesSinceCheckpoint += 1;
+        if (guidedCheckpoints && mergedCount > 0 && checkpointEvery > 0 && wavesSinceCheckpoint % checkpointEvery === 0) {
+          pauseReason = 'checkpoint_wave_completed';
+        }
+        // M4 runtime risk escalation (goal -> guided): a mid-run diff/risk assessment may
+        // force an immediate pause into guided mode (SDD §6 legality matrix).
+        if (mode === 'goal' && typeof onRiskCheck === 'function' && !pauseReason) {
+          let risk = null;
+          try {
+            risk = await onRiskCheck({ slug, repoRoot, mergedCount });
+          } catch {
+            risk = null; // advisory check: deterministic gates still protect the run
+          }
+          if (risk?.escalate) {
+            pauseReason = risk.reason || 'risk_escalated_to_guided';
+          }
+        }
+        if (pauseReason) continue; // top of loop records the pause and exits
+      }
+
+      if (selected.length === 0 && ledgerRunning.length === 0) {
+        if (signal?.aborted || pauseReason) continue;
+
+        // Final risk assessment for goal mode: nothing else will run this session.
+        if (mode === 'goal' && typeof onRiskCheck === 'function') {
+          let risk = null;
+          try {
+            risk = await onRiskCheck({ slug, repoRoot, mergedCount });
+          } catch {
+            risk = null;
+          }
+          if (risk?.escalate) {
+            pauseReason = risk.reason || 'risk_escalated_to_guided';
+            continue;
+          }
+        }
+
+        break;
+      }
+
+      if (selected.length > 0) {
+        currentWave = new Set(selected);
+        for (const taskId of selected) {
+          const task = tasksById.get(taskId);
+          if (!task) continue;
+          const p = launchTask(task).finally(() => {
+            inFlight.delete(taskId);
+          });
+          inFlight.set(taskId, p);
+        }
       }
 
       if (inFlight.size > maxObservedConcurrency) {
         maxObservedConcurrency = inFlight.size;
-      }
-
-      if (inFlight.size === 0) {
-        if (signal?.aborted || pauseReason) continue;
-        break;
       }
 
       await Promise.race(inFlight.values());
@@ -650,6 +705,19 @@ export async function runChangeDag(changeId, opts = {}) {
     const finalEvents = loadLedger(repoRoot, slug);
     const finalState = deriveState(finalEvents, tasksDoc);
     const allDone = !integrationFailed && Object.values(finalState.tasks).every((t) => t.status === 'done' || t.status === 'skipped');
+
+    // M4 guided pre-review checkpoint: pause once per completed run so a human can
+    // review the integration branch before the independent review session runs.
+    if (!isPaused && allDone && preReviewCheckpoint && mergedCount > 0) {
+      isPaused = true;
+      pauseReason = 'checkpoint_pre_review';
+      emit(appendEvent(repoRoot, slug, {
+        runId,
+        type: 'run.paused',
+        payload: { reason: pauseReason },
+      }));
+    }
+
     const finalStatus = isPaused ? 'paused' : (allDone ? 'completed' : 'blocked');
 
     if (!isPaused) {
@@ -684,6 +752,7 @@ export async function runChangeDag(changeId, opts = {}) {
       runId,
       slug,
       status: finalStatus,
+      pausedReason: pauseReason || null,
       maxObservedConcurrency,
       integrationBranch: intWt.branch,
       state: refreshedState,

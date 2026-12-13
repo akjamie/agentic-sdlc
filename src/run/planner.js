@@ -1,0 +1,283 @@
+import path from 'node:path';
+import readline from 'node:readline';
+import { exists, readText, writeText, ensureDir, walkFiles } from '../lib/fs.js';
+import { changeDir, sddChangeDir, sddRunDir, resolveTasksYamlPath } from '../lib/paths.js';
+import { resolveHarnessConfig } from '../lib/config.js';
+import { loadPolicy } from '../lib/policy.js';
+import { fail } from '../lib/errors.js';
+import { log } from '../lib/log.js';
+import { runLint } from '../commands/lint.js';
+import { parseSpecAcceptanceCriteria, generateTasksFromSpecs } from '../lib/tasks-gen.js';
+import { parseImpactPaths, validateTasksDag } from './tasks-schema.js';
+import { probeHarness, invokeHarness } from './harness.js';
+import { stringifyYaml } from '../lib/yaml.js';
+
+/**
+ * Extract `- [OPEN] <question>` lines from clarifications.md.
+ * These are the material forks the planning harness wants the human author to settle.
+ */
+export function extractOpenQuestions(clarText) {
+  return String(clarText ?? '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /\[OPEN\]/i.test(l))
+    .map((l) => l.replace(/\[OPEN\]/i, '').replace(/^\s*[-*]\s*/, '').trim());
+}
+
+/**
+ * Build the planning-harness prompt for one authoring round.
+ * The harness is told where each artifact lives, the exact output contract, and the
+ * `- [OPEN] ...` clarifications format so the CLI can drive an interactive round.
+ */
+export function buildSpecAuthoringPrompt({ slug, requirement, round = 1, intakeNote = '', designSeeded = false, answered = [] } = {}) {
+  const lines = [
+    `You are the spec-planning engineer for OpenSpec change '${slug}' in this repository (cwd is the repo root).`,
+    `Requirement: "${requirement}"`,
+    '',
+    'Author or finalize the spec artifacts for this change. Respect existing files: do NOT delete',
+    'explore.md or clarifications.md; rewrite/refine them as needed.',
+    '',
+    'Artifacts to author (all paths relative to cwd):',
+    '- `openspec/changes/' + slug + '/proposal.md` — MUST contain a `## Impact` section with a fenced ```yaml paths:``` block listing repo-relative paths (no root-level `**`).',
+    '- `openspec/changes/' + slug + '/specs/**/*.md` — OpenSpec capability delta with `### Requirement:` groups and BDD `#### Scenario:` blocks.',
+    '- Acceptance criteria as `- [ ] AC<n>: <description> (test: <path>)` lines under each Requirement.',
+    '- `openspec/changes/' + slug + '/design.md` — technical design' + (designSeeded ? ' (template already seeded — fill it in)' : ' (only if the requirement involves UI/API/security/NFR complexity)') + '.',
+    '- `openspec/changes/' + slug + '/tasks.md` — native OpenSpec task checklist (one `- [ ]` item per TDD step).',
+    '- `.sdd/changes/' + slug + '/tasks.yaml` — the execution DAG: `version: 1`, `tasks:` with `id`, `title`, `ac: [ACn]`, `scope: [repo-relative globs within the Impact envelope]`, and optional `dependsOn` edges between tasks.',
+    '',
+    'Clarifications contract:',
+    '- If a material design fork genuinely requires the human author, record it in',
+    '  `openspec/changes/' + slug + '/clarifications.md` under `## Open questions` as ONE line per fork: `- [OPEN] <question> (recommended: <default>)`.',
+    '- Do NOT raise questions you can answer from the codebase, explore.md, or the requirement.',
+    '- If there are no open questions, settle the `## Open questions` section (leave it as `<!-- none -->`) and finalize every artifact above.',
+    '',
+    'Do NOT create git commits. Do NOT modify files outside the change directory and .sdd/ for this change.',
+  ];
+  if (answered.length > 0) {
+    lines.push('', 'Human answers to your previously raised questions:');
+    for (const a of answered) lines.push(`- ${a}`);
+    lines.push('', 'Fold these answers into the settled decisions and finalize the artifacts.');
+  }
+  if (intakeNote) {
+    lines.push('', 'Intake context:', intakeNote);
+  }
+  lines.push('', `Round: ${round}. End your response with a JSON object {"ok": true, "round": ${round}, "changeId": "${slug}"}.`);
+  return lines.join('\n');
+}
+
+/**
+ * Deterministically compile `.sdd/changes/<slug>/tasks.yaml` from spec ACs + the
+ * Impact envelope when the harness did not (or a user wants a safe default DAG).
+ * One task per Requirement group, scoped to the Impact envelope (safe serial default).
+ * Idempotent: never overwrites an existing tasks.yaml.
+ */
+export function generateTasksYamlFromSpecs(repoRoot, slug) {
+  const cdir = changeDir(repoRoot, slug);
+  const target = resolveTasksYamlPath(repoRoot, slug);
+  if (exists(target) && readText(target).trim().length > 0) {
+    return { generated: false, reason: 'already_exists', path: target };
+  }
+
+  const specsDir = path.join(cdir, 'specs');
+  if (!exists(specsDir)) {
+    return { generated: false, reason: 'no_specs', path: target };
+  }
+  const specFiles = walkFiles(specsDir).filter((f) => f.endsWith('spec.md'));
+  const allAcs = specFiles.flatMap((rel) => parseSpecAcceptanceCriteria(readText(path.join(specsDir, rel))));
+  if (allAcs.length === 0) {
+    return { generated: false, reason: 'no_acs', path: target };
+  }
+
+  const proposalPath = path.join(cdir, 'proposal.md');
+  const impact = exists(proposalPath)
+    ? parseImpactPaths(readText(proposalPath))
+    : { found: false, paths: [], error: 'proposal.md missing' };
+  const envelope = impact.found && !impact.error ? impact.paths : [];
+
+  const groups = new Map();
+  for (const ac of allAcs) {
+    const key = ac.requirement || 'General';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(ac);
+  }
+
+  const tasks = [];
+  let idx = 1;
+  for (const [req, acs] of groups) {
+    const scope = [...(envelope.length ? envelope : [])];
+    tasks.push({
+      id: `T${idx}`,
+      title: req,
+      ac: acs.map((a) => a.id),
+      scope,
+    });
+    idx += 1;
+  }
+
+  const doc = { version: 1, tasks };
+  const dagCheck = validateTasksDag(doc, { specAcs: allAcs, impactPaths: envelope });
+  if (!dagCheck.ok) {
+    return { generated: false, reason: 'dag_invalid', errors: dagCheck.errors, path: target };
+  }
+
+  ensureDir(sddChangeDir(repoRoot, slug));
+  writeText(target, stringifyYaml(doc));
+  return { generated: true, path: target, taskCount: tasks.length, acCount: allAcs.length };
+}
+
+/**
+ * Move answered `- [OPEN]` lines out of `## Open questions` into `## Settled decisions`
+ * with the human answers appended. Returns how many questions were settled.
+ */
+export function settleClarifications(cdir, answers = []) {
+  const clarPath = path.join(cdir, 'clarifications.md');
+  if (!exists(clarPath)) return 0;
+  const text = readText(clarPath);
+  const lines = text.split(/\r?\n/);
+  const settled = [];
+  const out = [];
+  let inOpen = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^##\s*Open questions/i.test(trimmed)) inOpen = true;
+    else if (/^##\s/i.test(trimmed)) inOpen = false;
+
+    if (/\[OPEN\]/i.test(line)) {
+      const q = line.replace(/\[OPEN\]/i, '').replace(/^\s*[-*]\s*/, '').trim();
+      const answer = answers.length > 0 ? answers.shift() : null;
+      settled.push(`- ${q} -> ${answer ?? '(declined to answer)'}`);
+      if (inOpen) continue; // drop the marker from the Open questions section
+    }
+    out.push(line);
+  }
+
+  if (settled.length === 0) return 0;
+  const settledBlock = `\n${settled.join('\n')}\n`;
+  const outText = out.join('\n');
+  let final;
+  if (/##\s*Settled decisions/i.test(outText)) {
+    final = outText.replace(/(##\s*Settled decisions[^\n]*\n)/i, `$1${settledBlock}`);
+  } else {
+    final = `${outText.trimEnd()}\n\n## Settled decisions\n${settledBlock}`;
+  }
+  writeText(clarPath, final);
+  return settled.length;
+}
+
+function askViaStdin(questions) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const answers = [];
+  const ask = (i) => new Promise((resolve) => {
+    if (i >= questions.length) return resolve();
+    rl.question(`\n[asdlc] ${questions[i]}\n> `, (a) => {
+      answers.push(a.trim() || '(declined to answer)');
+      resolve(ask(i + 1));
+    });
+  });
+  return ask(0).then(() => { rl.close(); return answers; });
+}
+
+/**
+ * Standalone (no IDE agent) `asdlc new` driver:
+ * scaffold is done by `newChange`; this drives the configured planning harness to author
+ * proposal.md / specs / design.md / tasks.md / tasks.yaml, collects human answers to
+ * `- [OPEN]` clarifications interactively (or via `opts.answers` in non-interactive runs),
+ * ensures a valid tasks.yaml exists, then runs `asdlc lint`.
+ */
+export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {} }) {
+  const hCfg = resolveHarnessConfig({
+    cliHarness: opts.harness,
+    cliImplModel: opts.model,
+    repoRoot,
+  });
+  const pol = loadPolicy(repoRoot);
+  const allowAutoApprove = pol?.runner?.allow_auto_approve !== false;
+
+  const probe = await probeHarness(hCfg.harness, { adapterOverride: opts.adapterOverride });
+  if (!probe.ok) {
+    fail(`Harness '${hCfg.harness}' is not available for standalone spec authoring`, {
+      code: 'HARNESS_UNAVAILABLE',
+      hint: `Install/authenticate '${probe.command}' or run \`asdlc new --scaffold-only\` and author the spec inside an AI agent session.`,
+    });
+  }
+
+  const cdir = changeDir(repoRoot, slug);
+  const maxRounds = Number(opts.planRounds) || 3;
+  // Unconsumed injected answers (FIFO) vs. accumulated "question -> answer" history
+  // handed back to the harness. Keeping them separate prevents round-1 history strings
+  // from being consumed as answers to round-2 questions.
+  const answers = Array.isArray(opts.answers) ? [...opts.answers] : [];
+  const settledHistory = [];
+  const intakeNote = '';
+  const designSeeded = exists(path.join(cdir, 'design.md'));
+
+  log.info(`[standalone] Driving planning harness '${hCfg.harness}'${hCfg.implModel ? ` (${hCfg.implModel})` : ''} to author the spec for '${slug}'...`);
+
+  for (let round = 1; round <= maxRounds; round += 1) {
+    const prompt = buildSpecAuthoringPrompt({
+      slug,
+      requirement,
+      round,
+      intakeNote,
+      designSeeded,
+      answered: settledHistory,
+    });
+    await invokeHarness({
+      harness: hCfg.harness,
+      role: 'impl',
+      model: hCfg.implModel,
+      prompt,
+      cwd: repoRoot,
+      timeoutMs: Number(opts.planTimeoutMs) || 600000,
+      allowAutoApprove,
+      logPath: path.join(sddRunDir(repoRoot, slug, 'plan'), `round-${round}.log`),
+      adapterOverride: opts.adapterOverride,
+    });
+
+    const clarPath = path.join(cdir, 'clarifications.md');
+    const open = exists(clarPath) ? extractOpenQuestions(readText(clarPath)) : [];
+    if (open.length === 0) {
+      log.ok(`[standalone] planning round ${round}: no open clarifications — spec authoring settled.`);
+      break;
+    }
+    log.info(`[standalone] planning round ${round}: ${open.length} material question(s) need the author.`);
+    if (!opts.json) {
+      for (const q of open) log.plain(`  ? ${q}`);
+    }
+    let collected = [];
+    if (answers.length > 0) {
+      collected = answers.splice(0, open.length);
+    } else if (process.stdin.isTTY) {
+      collected = await askViaStdin(open);
+    } else {
+      // Non-interactive with no injected answers: give the harness another round to
+      // self-settle (recording context-inferred decisions); unresolved questions are
+      // surfaced by lint and remain in clarifications.md.
+      log.warn(`[standalone] non-interactive stdin: no answers for ${open.length} question(s); letting the planning harness settle them itself.`);
+      continue;
+    }
+    if (collected.length > 0) {
+      // Build the history entries BEFORE settling: settleClarifications consumes the
+      // answers array it is given.
+      const historyEntries = collected.map((a, i) => `${open[i]} -> ${a}`);
+      const n = settleClarifications(cdir, [...collected]);
+      log.ok(`[standalone] recorded ${n} settled decision(s); re-invoking planning harness...`);
+      settledHistory.push(...historyEntries);
+    }
+  }
+
+  // Ensure native tasks.md + execution DAG exist
+  const native = generateTasksFromSpecs(repoRoot, slug);
+  if (native.generated) log.ok(`generated native tasks.md (${native.taskCount} TDD task(s))`);
+  const dag = generateTasksYamlFromSpecs(repoRoot, slug);
+  if (dag.generated) {
+    log.ok(`generated .sdd/changes/${slug}/tasks.yaml (${dag.taskCount} DAG task(s), ${dag.acCount} AC(s))`);
+  } else if (dag.reason !== 'already_exists') {
+    log.warn(`tasks.yaml not generated: ${dag.reason}${dag.errors ? ` (${dag.errors.join('; ')})` : ''}`);
+  }
+
+  log.info(`[standalone] running \`asdlc lint ${slug}\`...`);
+  const lintCode = runLint(slug, { repoRoot });
+  return lintCode;
+}

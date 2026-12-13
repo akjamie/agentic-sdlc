@@ -1,6 +1,6 @@
 # V2 Local DAG Runner Guide (`v2.0.0-alpha.2`)
 
-This guide covers the **M0–M3** capabilities of the V2 Local DAG Runner on the `v2` branch. All existing V1 workflows remain fully backward-compatible when `tasks.yaml` is not present.
+This guide covers the **M0–M4** capabilities of the V2 Local DAG Runner plus the standalone `asdlc new` planning flow on the `v2` branch. All existing V1 workflows remain fully backward-compatible when `tasks.yaml` is not present.
 
 ---
 
@@ -9,8 +9,8 @@ This guide covers the **M0–M3** capabilities of the V2 Local DAG Runner on the
 ### Execution Pace (`runner.mode`)
 `runner.mode` controls execution pace (`guided` vs `goal`) independently of `workflow_mode` (`supervised` | `spec-first` | `auto`):
 
-- **`guided`** *(default)*: Enforced for `L2`/`L3`, low confidence, and `mandatory_human_review`; `runner.mode` is recorded in the ledger and validated against the risk matrix (checkpoint pause hooks are scheduled for M4).
-- **`goal`**: Allowed **only** on `L0`/`L1` changes with non-low confidence and no `mandatory_human_review`.
+- **`guided`** *(default)*: Enforced for `L2`/`L3`, low confidence, and `mandatory_human_review`; `runner.mode` is recorded in the ledger and validated against the risk matrix. In guided mode the runner pauses at wave boundaries and before independent review (see §5).
+- **`goal`**: Allowed **only** on `L0`/`L1` changes with non-low confidence and no `mandatory_human_review`. A mid-run risk/diff assessment can escalate a goal run into a guided pause (see §5).
 
 Set globally in `~/.asdlc/config.yaml`:
 
@@ -109,3 +109,80 @@ The core DAG execution engine (`runChangeDag`) can also be driven directly with 
 - Runs non-overlapping ready tasks concurrently up to `concurrency`, runs trusted tests and enforces Green-no-test-edits
 - Merges completed tasks via `git merge --no-ff` (preserving commit SHAs; never rebases)
 - Persists SHA-256 hash-chained events in `.sdd/changes/<ID>/runner-events.jsonl` and resumes cleanly after Ctrl-C (`task.interrupted` → `task.requeued`) or crashes (`running` → `task.requeued`)
+
+---
+
+## 5. M4 Guided Checkpoints & Runtime Escalation
+
+Guided mode is a **human-in-the-loop** pace, not a different execution engine.
+
+### Wave checkpoints (`runner.checkpoint_every`, default `1`)
+Each *wave* is the set of tasks launched together after the previous wave settled. In `guided` mode the runner pauses **before launching the next wave** and returns `status: "paused"` with `pausedReason: "checkpoint_wave_completed"`.
+
+Resume with the same command; finished tasks are never re-run:
+
+```bash
+asdlc apply <ID> --runner-mode guided
+# ... paused: checkpoint_wave_completed
+asdlc apply <ID> --runner-mode guided
+```
+
+### Pre-review checkpoint
+After the final wave completes (and the final integration test passes), guided mode pauses **once** before the independent review session runs (`pausedReason: "checkpoint_pre_review"`). The integration branch is left intact for a human look.
+
+### Runtime risk escalation (`goal` → `guided`)
+While a `goal` run is executing, the runner re-assesses mid-run risk (effective level ≥ `L2`, low confidence, `mandatory_human_review`, or a diff larger than `runner.diff_escalation_lines`, default `1000`). If it escalates, the run pauses with `pausedReason: "risk_escalated_to_guided:<reason>"` instead of continuing unattended.
+
+A paused checkpoint is **not a failure**: `asdlc apply` exits `0` and prints the resume command. Only real gate failures (tests, scope, merge conflicts) exit non-zero.
+
+### Run metrics
+```bash
+asdlc status --metrics          # team governance metrics + Runner DAG Metrics section
+asdlc status <ID> --json        # per-change payload includes dag.planDrift
+```
+Runner metrics are computed locally from `.sdd/changes/*/runner-events.jsonl` and report max observed concurrency, the overlap ratio vs a serial baseline, resume success rate, max review-fix rounds, and a tally of BLOCKED reasons.
+
+### Plan evolution & drift (Track B advisory)
+When the DAG is revised mid-change (split / add / deps / scope / skip), the runner re-validates AC coverage and the Impact envelope, records a `plan.evolved` ledger event with the new `planHash`, and `status --json` reports `dag.planDrift` (`DIFFERS` once the plan has evolved after the baseline snapshot). Drift is **advisory only** — it never blocks `apply` or `verify`.
+
+---
+
+## 6. Standalone `asdlc new` (V2)
+
+`asdlc new "<intent>"` no longer requires an agent session. Outside an agent runtime (and without `--scaffold-only`) it:
+
+1. Scaffolds `openspec/changes/<ID>/` (explore, proposal skeleton, clarifications, governance level).
+2. Probes and drives the configured **planning harness** (`runner.harness`, or `--harness` / `--model`) to author `proposal.md`, `specs/**`, `clarifications.md`, and `tasks.md`.
+3. Runs a bounded clarification loop: open `- [OPEN] ...` items in `clarifications.md` are asked back to the author (up to `--plan-rounds`, default `3`), and answers are recorded as settled decisions before re-invoking the harness.
+4. Generates a deterministic `.sdd/changes/<ID>/tasks.yaml` fallback (one task per Requirement, scoped to the Impact envelope) when the harness did not author one.
+5. Runs `asdlc lint <ID>` and reports the result.
+
+```bash
+asdlc new "add rate limiting to the payments API"
+asdlc new "add rate limiting to the payments API" --harness claude --plan-rounds 2
+asdlc new "scaffold only please" --scaffold-only
+```
+
+Notes:
+- In an agent runtime (or with `--scaffold-only`) behaviour is unchanged: the change is scaffolded and the agent drives the rest.
+- Non-interactive stdin without injected answers lets the harness self-settle; unresolved questions remain in `clarifications.md` and are surfaced by `asdlc lint`.
+- `apply` remains the single implementation entry point.
+
+### Deep harness probe
+```bash
+asdlc doctor --probe-harness              # probe the configured runner harness
+asdlc doctor --probe-harness claude       # probe a specific adapter
+asdlc doctor --probe-harness --json       # machine-readable stage-by-stage result
+```
+The probe checks the binary + `--version`, a deterministic JSON round-trip (including session-ID parsing), and clean timeout handling. Any failure is reported per stage; the probe never switches harness/model silently.
+
+---
+
+## 7. Multi-Change Concurrency
+
+Two Changes can be implemented at the same time in one repository, each in its own process:
+
+- **Change lease**: single writer per Change (`RUN_ALREADY_ACTIVE` on conflict); different Changes run in parallel.
+- **Shared worker & test slots**: `.sdd/locks/` slots are shared repo-wide, so total concurrent task workers/tests stay within capacity regardless of how many Changes are running.
+- **Isolated checkouts**: every run uses its own integration branch (`asdlc/int/<slug>/<runId>`) and per-task worktrees; your main checkout is never switched or dirtied, and task worktrees are cleaned up after each run.
+

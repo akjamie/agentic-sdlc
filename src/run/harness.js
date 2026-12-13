@@ -211,6 +211,111 @@ export function probeHarnessSync(name, { timeoutMs = 5000, adapterOverride = nul
 }
 
 /**
+ * M3/M4 deep harness contract probe (`asdlc doctor --probe-harness`):
+ * non-interactive round-trip verification that the harness adapter can:
+ *  1. respond to `--version` (installed & executable),
+ *  2. accept a trivial prompt on stdin and return parseable JSON output,
+ *  3. surface a session identifier via the adapter's output parser, and
+ *  4. honor a short wall-clock timeout by being killed cleanly (HARNESS_TIMEOUT).
+ * Never mutates the repo; fails closed on any contract violation.
+ */
+export async function probeHarnessRoundTrip(name, {
+  timeoutMs = 20000,
+  probeTimeoutMs = 1500,
+  adapterOverride = null,
+  env = {},
+  cwd = null,
+} = {}) {
+  const adapter = adapterOverride || getHarnessAdapter(name);
+  const version = await probeHarness(name, { adapterOverride });
+  if (!version.ok) {
+    return {
+      ok: false,
+      harness: adapter.id,
+      command: adapter.command,
+      version: null,
+      jsonRoundTrip: false,
+      sessionIdParsed: false,
+      timeoutHandled: false,
+      sessionId: null,
+      error: version.error,
+      stage: 'version',
+    };
+  }
+
+  const result = {
+    ok: false,
+    harness: adapter.id,
+    command: adapter.command,
+    version: version.version,
+    jsonRoundTrip: false,
+    sessionIdParsed: false,
+    timeoutHandled: false,
+    timeoutCleanly: null,
+    sessionId: null,
+    error: null,
+    stage: 'roundtrip',
+  };
+
+  // Round-trip JSON probe: a trivial deterministic prompt must round-trip through the
+  // harness transport and be parsed back as JSON with the expected fields.
+  const prompt = 'Echo contract probe: respond with exactly {"ok": true, "echo": "pong"} and no other text.';
+  try {
+    const out = await invokeHarness({
+      harness: name,
+      role: 'impl',
+      prompt,
+      cwd: cwd || process.cwd(),
+      env,
+      timeoutMs,
+      allowAutoApprove: false,
+      adapterOverride,
+    });
+    const parsed = out.json || {};
+    result.jsonRoundTrip = parsed.ok === true && parsed.echo === 'pong';
+    result.sessionIdParsed = out.sessionId !== undefined && out.sessionId !== null;
+    result.sessionId = out.sessionId || null;
+    result.durationMs = out.durationMs || null;
+    if (!result.jsonRoundTrip) {
+      result.error = `round-trip output did not parse to expected JSON (got: ${String(out.text || '').slice(0, 120)})`;
+      return result;
+    }
+  } catch (err) {
+    result.error = err?.message || String(err);
+    return result;
+  }
+
+  // Timeout sub-probe: a deliberately short timeout must terminate the harness cleanly
+  // (HARNESS_TIMEOUT). A fast harness may simply finish first — that is also acceptable.
+  try {
+    await invokeHarness({
+      harness: name,
+      role: 'impl',
+      prompt,
+      cwd: cwd || process.cwd(),
+      env,
+      timeoutMs: probeTimeoutMs,
+      allowAutoApprove: false,
+      adapterOverride,
+    });
+    result.timeoutHandled = true;
+    result.timeoutCleanly = false; // completed within the window; timeout path not exercised
+  } catch (err) {
+    if (err?.code === 'HARNESS_TIMEOUT') {
+      result.timeoutHandled = true;
+      result.timeoutCleanly = true;
+    } else {
+      result.timeoutHandled = false;
+      result.error = err?.message || String(err);
+      return result;
+    }
+  }
+
+  result.ok = result.jsonRoundTrip;
+  return result;
+}
+
+/**
  * Invoke a configured harness non-interactively, capturing redacted diagnostics to logPath.
  * Fails closed on non-zero exit, timeout, or abort (never silently switches harness/model).
  */

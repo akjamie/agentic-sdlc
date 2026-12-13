@@ -46,10 +46,8 @@ function runCli(args, envOverrides = {}) {
 
 test('isAgentRuntime & requireAgentRuntime: blocks bare interactive terminal and allows agent/CI/piped/bypass contexts', () => {
   assert.equal(isAgentRuntime({ env: {}, stdinIsTTY: true, stdoutIsTTY: true }), false);
-  assert.throws(
-    () => requireAgentRuntime('new', { env: {}, stdinIsTTY: true, stdoutIsTTY: true }),
-    (err) => err?.code === 'AGENT_RUNTIME_REQUIRED' && /cannot complete standalone in a bare terminal/.test(err.message)
-  );
+  // V2: `asdlc new` runs standalone (drives the planning harness), so only agent-only
+  // commands such as `apply` are gated on an agent runtime.
   assert.throws(
     () => requireAgentRuntime('apply', { env: {}, stdinIsTTY: true, stdoutIsTTY: true }),
     (err) => err?.code === 'AGENT_RUNTIME_REQUIRED' && /cannot complete standalone in a bare terminal/.test(err.message)
@@ -68,21 +66,24 @@ test('isAgentRuntime & requireAgentRuntime: blocks bare interactive terminal and
   assert.equal(isAgentRuntime({ env: {}, stdinIsTTY: true, stdoutIsTTY: true, guardOnly: true }), true);
   assert.equal(isAgentRuntime({ env: {}, stdinIsTTY: true, stdoutIsTTY: true, agent: true }), true);
 
-  assert.doesNotThrow(() => requireAgentRuntime('new', { env: { OPENCODE: '1' }, stdinIsTTY: true, stdoutIsTTY: true }));
+  assert.doesNotThrow(() => requireAgentRuntime('apply', { env: { OPENCODE: '1' }, stdinIsTTY: true, stdoutIsTTY: true }));
 });
 
-test('CLI subprocess: hard-blocks `asdlc new` and `asdlc apply` in bare terminal unless bypass or agent runtime is set', () => {
-  const blockedNew = runCli(['new', 'test feature'], { ASDLC_FORCE_INTERACTIVE_TERMINAL: '1' });
-  assert.equal(blockedNew.status, 1);
-  assert.match(blockedNew.stderr, /'asdlc new' cannot complete standalone in a bare terminal/);
-  assert.match(blockedNew.stdout, /hint: Run '\/asdlc-new/);
+test('CLI subprocess: `asdlc new` runs standalone in a bare terminal while `asdlc apply` stays agent-gated', () => {
+  // V2 standalone `new`: no terminal guard — outside a repo it fails on repo resolution.
+  const newRes = runCli(['new', 'test feature', '--repo-root', 'Z:\\nonexistent-asdlc-test-path'], {
+    ASDLC_FORCE_INTERACTIVE_TERMINAL: '1',
+  });
+  assert.equal(newRes.status, 1);
+  assert.doesNotMatch(newRes.stderr, /cannot complete standalone in a bare terminal/);
+  assert.match(newRes.stderr, /no OpenSpec project found at/);
 
   const blockedApply = runCli(['apply', 'some-id'], { ASDLC_FORCE_INTERACTIVE_TERMINAL: '1' });
   assert.equal(blockedApply.status, 1);
   assert.match(blockedApply.stderr, /'asdlc apply' cannot complete standalone in a bare terminal/);
   assert.match(blockedApply.stdout, /hint: Run '\/asdlc-apply/);
 
-  // Explicit --scaffold-only / --guard-only / --agent bypasses the terminal block (fails later on non-repo, not AGENT_RUNTIME_REQUIRED)
+  // Explicit --scaffold-only / --guard-only bypass remaining guards (fails later on non-repo, not AGENT_RUNTIME_REQUIRED)
   const scaffoldRes = runCli(['new', 'test feature', '--scaffold-only', '--repo-root', 'Z:\\nonexistent-asdlc-test-path'], {
     ASDLC_FORCE_INTERACTIVE_TERMINAL: '1',
   });

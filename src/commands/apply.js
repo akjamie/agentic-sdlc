@@ -6,12 +6,14 @@ import { requireRepo, toChangeSlug, requireAgentRuntime, jsonOut } from '../lib/
 import { lastCommitTouching, git, resolveDefaultBranch, headSha } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
-import { isSinglePrLevel, readEffectiveLevel } from '../lib/level.js';
+import { isSinglePrLevel, readEffectiveLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
 import { createHarnessExecutor, runReviewFixLoop, probeHarness } from '../run/harness.js';
 import { parseTasksYaml } from '../run/tasks-schema.js';
+import { loadLedger, deriveState } from '../run/ledger.js';
+import { computePlanDrift, renderPlanDriftSummary } from '../run/plan-evolution.js';
 import { assess, loadLatestAssessment } from '../assess/index.js';
 import {
   triagePullRequest,
@@ -48,6 +50,59 @@ function printTriageThreads(triage, prRef) {
   if (triage.unaddressedCount > 0) {
     log.info(`  -> After fixing & committing with '(ref: #<threadId>)', resolve via: asdlc apply <ID> --from-pr ${prRef} --resolve-thread <threadId>`);
   }
+}
+
+/**
+ * M4 runtime risk escalation check (goal -> guided): re-assesses the change's risk tier
+ * and accumulated integration diff at each wave boundary. Returns { escalate, reason }
+ * when the change has reached a risk tier (or diff size) that forbids `goal` mode.
+ * Advisory: any internal failure is treated as no-escalation; deterministic gates still
+ * protect the run (SDD §6 legality matrix).
+ */
+function createMidRunRiskCheck(repoRoot, slug, baseBranch) {
+  return async ({ mergedCount }) => {
+    try {
+      const levelInfo = readEffectiveLevel(repoRoot, slug, { baseRef: baseBranch });
+      const level = levelInfo?.effectiveLevel || null;
+      let confidence = null;
+      let mhr = false;
+      try {
+        const latest = loadLatestAssessment(repoRoot, slug);
+        if (latest) {
+          confidence = latest.risk?.confidence || null;
+          mhr = Boolean(latest.governance?.mandatory_human_review);
+        }
+      } catch { /* ignore */ }
+
+      const rank = { L0: 0, L1: 1, L2: 2, L3: 3 };
+      const forbidden = !level || (rank[level] ?? 9) >= 2 || confidence === 'low' || mhr;
+      if (forbidden) {
+        return { escalate: true, reason: `risk_escalated_to_guided:level=${level || 'unknown'}` };
+      }
+
+      // Diff-size escalation signal: accumulated integration diff beyond policy threshold
+      if (mergedCount > 0) {
+        const events = loadLedger(repoRoot, slug);
+        const state = deriveState(events);
+        const intBranch = state.run.integrationBranch;
+        if (intBranch) {
+          const stat = git(['diff', '--numstat', `${baseBranch}..${intBranch}`], repoRoot, { allowFail: true }) || '';
+          const totalLines = stat.split(/\r?\n/).filter(Boolean).reduce((acc, l) => {
+            const m = l.split(/\t/);
+            return acc + (Number(m[0]) || 0) + (Number(m[1]) || 0);
+          }, 0);
+          const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
+          const limit = pol?.runner?.diff_escalation_lines ?? 1000;
+          if (totalLines > limit) {
+            return { escalate: true, reason: `risk_escalated_to_guided:diff_lines_${totalLines}` };
+          }
+        }
+      }
+      return { escalate: false };
+    } catch {
+      return { escalate: false };
+    }
+  };
 }
 
 // Guard before implementing: the spec must be APPROVED on the target branch
@@ -476,6 +531,10 @@ export function register(program) {
               concurrency: opts.concurrency,
               baseRef: baseBranch,
               mode: runnerMode,
+              guidedCheckpoints: runnerMode === 'guided',
+              preReviewCheckpoint: runnerMode === 'guided',
+              checkpointEvery: pol?.runner?.checkpoint_every ?? 1,
+              onRiskCheck: runnerMode === 'goal' ? createMidRunRiskCheck(repoRoot, slug, baseBranch) : null,
               integrationTestEvery: integrationEvery,
               testSlotCapacity: testSlots,
               signal: ac.signal,
@@ -491,6 +550,22 @@ export function register(program) {
                 slug,
               }),
             });
+
+            // M4 guided checkpoints: an intentional pause (wave completed / pre-review /
+            // risk escalated) is not a failure — print how to resume and return cleanly.
+            if (res.status === 'paused') {
+              const reason = res.pausedReason || 'checkpoint';
+              if (opts.json) {
+                jsonOut({ changeId: slug, status: 'paused', pausedReason: reason, runId: res.runId, integrationBranch: res.integrationBranch });
+              } else {
+                log.info(`[${slug}] Runner paused at checkpoint (${reason}).`);
+                log.info(`  -> Review progress with \`asdlc status ${slug} --json\`.`);
+                log.info(`  -> Resume the run with \`asdlc apply ${slug}\` (the integration branch and ledger are preserved).`);
+              }
+              process.exitCode = 0;
+              return;
+            }
+
             if (res.status === 'completed' && !ac.signal.aborted) {
               if (!opts.json) {
                 log.info(`[${slug}] Running independent review via ${hCfg.reviewHarness}${hCfg.reviewModel ? ` (${hCfg.reviewModel})` : ''}...`);
@@ -521,6 +596,20 @@ export function register(program) {
             jsonOut(res);
           } else {
             log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}${reviewLoopResult ? `, review=${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})` : ''}`);
+            // Track B advisory: surface plan drift for the final PR human review (SDD §3/§7)
+            if (res.status === 'completed') {
+              const topo = resolveTopology({ repoRoot, slug, baseRef: baseBranch, cliMode: opts.mode });
+              if (topo.isSinglePr) {
+                const drift = computePlanDrift(repoRoot, slug);
+                if (drift.tracked) {
+                  if (drift.drifted) {
+                    log.warn(renderPlanDriftSummary(drift));
+                  } else {
+                    log.info('Track B advisory: tasks.yaml matches the plan snapshot (no drift).');
+                  }
+                }
+              }
+            }
           }
           const reviewOk = !reviewLoopResult || reviewLoopResult.ok;
           process.exitCode = res.status === 'completed' && reviewOk ? 0 : 1;

@@ -181,8 +181,8 @@ export function parseTasksYaml(yamlText) {
       dependsOn: dependsOn || [],
       ac: acList,
       scope,
-      timeoutMs: t.timeoutMs !== undefined ? Number(t.timeoutMs) : null,
-      maxIterations: t.maxIterations !== undefined ? Number(t.maxIterations) : null,
+      timeoutMs: t.timeoutMs === undefined || t.timeoutMs === null ? null : Number(t.timeoutMs),
+      maxIterations: t.maxIterations === undefined || t.maxIterations === null ? null : Number(t.maxIterations),
     };
   }).filter(Boolean);
 
@@ -256,10 +256,10 @@ export function validateTasksDag(tasksDoc, { specAcs = [], impactPaths = [] } = 
     }
     seenIds.add(t.id);
 
-    if (t.timeoutMs !== null && (!Number.isFinite(t.timeoutMs) || t.timeoutMs <= 0)) {
+    if (t.timeoutMs != null && (!Number.isFinite(t.timeoutMs) || t.timeoutMs <= 0)) {
       errors.push(`Task '${t.id}' has invalid timeoutMs`);
     }
-    if (t.maxIterations !== null && (!Number.isInteger(t.maxIterations) || t.maxIterations <= 0)) {
+    if (t.maxIterations != null && (!Number.isInteger(t.maxIterations) || t.maxIterations <= 0)) {
       errors.push(`Task '${t.id}' has invalid maxIterations`);
     }
     if (!Array.isArray(t.scope) || t.scope.length === 0) {
