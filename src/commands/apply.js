@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { Option } from 'commander';
 import { exists, readText, writeText } from '../lib/fs.js';
-import { changeDir } from '../lib/paths.js';
+import { changeDir, resolveTasksYamlPath } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, requireAgentRuntime, jsonOut } from '../lib/cliutil.js';
 import { lastCommitTouching, git, resolveDefaultBranch, headSha } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
@@ -10,7 +10,7 @@ import { isSinglePrLevel, readEffectiveLevel } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
-import { createHarnessExecutor, probeHarness } from '../run/harness.js';
+import { createHarnessExecutor, invokeReviewSession, probeHarness } from '../run/harness.js';
 import { assess, loadLatestAssessment } from '../assess/index.js';
 import {
   triagePullRequest,
@@ -399,7 +399,7 @@ export function register(program) {
     .action(async (changeId, opts) => {
       const repoRoot = requireRepo(opts);
       const slug = toChangeSlug(changeId);
-      const tasksYamlPath = path.join(changeDir(repoRoot, slug), 'tasks.yaml');
+      const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
       const hCfg = resolveHarnessConfig({
         cliHarness: opts.harness,
         cliReviewHarness: opts.reviewHarness,
@@ -415,6 +415,15 @@ export function register(program) {
             code: 'HARNESS_UNAVAILABLE',
             hint: `Ensure '${probe.command}' is installed and authenticated, or run \`asdlc doctor\`.`,
           });
+        }
+        if (hCfg.reviewHarness && hCfg.reviewHarness !== hCfg.harness) {
+          const revProbe = await probeHarness(hCfg.reviewHarness);
+          if (!revProbe.ok) {
+            fail(`Review harness '${hCfg.reviewHarness}' is not available: ${revProbe.error}`, {
+              code: 'HARNESS_UNAVAILABLE',
+              hint: `Ensure '${revProbe.command}' is installed and authenticated, or run \`asdlc doctor\`.`,
+            });
+          }
         }
         const guardCode = applyGuard(changeId, opts);
         if (guardCode !== 0) {
@@ -443,12 +452,28 @@ export function register(program) {
             slug,
           }),
         });
+        let reviewResult = null;
+        if (res.status === 'completed') {
+          if (!opts.json) {
+            log.info(`[${slug}] Running independent review via ${hCfg.reviewHarness}${hCfg.reviewModel ? ` (${hCfg.reviewModel})` : ''}...`);
+          }
+          reviewResult = await invokeReviewSession({
+            harness: hCfg.reviewHarness,
+            model: hCfg.reviewModel,
+            repoRoot,
+            slug,
+            runId: res.runId,
+            integrationBranch: res.integrationBranch,
+          });
+          res.review = reviewResult;
+        }
         if (opts.json) {
           jsonOut(res);
         } else {
-          log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}`);
+          log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}${reviewResult ? `, review=${reviewResult.verdict}` : ''}`);
         }
-        process.exitCode = res.status === 'completed' ? 0 : 1;
+        const reviewOk = !reviewResult || reviewResult.verdict === 'APPROVE';
+        process.exitCode = res.status === 'completed' && reviewOk ? 0 : 1;
         return;
       }
 

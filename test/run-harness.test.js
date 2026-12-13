@@ -4,13 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { sddChangeDir, changeDir } from '../src/lib/paths.js';
+import { sddChangeDir, changeDir, resolveTasksYamlPath } from '../src/lib/paths.js';
 import { ledgerPath, dagStatePath } from '../src/run/ledger.js';
 import { resolveHarnessConfig, validateHarness } from '../src/lib/config.js';
 import {
   getHarnessAdapter,
   invokeHarness,
   createHarnessExecutor,
+  invokeReviewSession,
   probeHarnessSync,
   VALID_HARNESSES,
 } from '../src/run/harness.js';
@@ -137,16 +138,20 @@ test('Harness Executor + DAG Runner: executes task via harness in worktree and w
     fs.mkdirSync(path.join(repo, 'src', 'pay'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'openspec', 'changes', 'h-demo', 'specs', 'pay'), { recursive: true });
+    fs.mkdirSync(sddChangeDir(repo, 'h-demo'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'src', 'pay', 'init.js'), 'export const init = 1;\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'test', 'pay.test.js'), '// test\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'h-demo', 'proposal.md'), '# P\n## Impact\n```yaml\npaths:\n  - src/pay/**\n  - test/pay.test.js\n```\n', 'utf8');
     fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'h-demo', 'specs', 'pay', 'spec.md'), '## Purpose\nPay\n## ADDED Requirements\n### Requirement: Pay\nSHALL pay.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: pay works (test: test/pay.test.js)\n## Test Strategy\nUnit\n', 'utf8');
-    fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'h-demo', 'tasks.yaml'), 'version: 1\ntasks:\n  - id: T1\n    title: Impl pay\n    ac: [AC1]\n    scope: [src/pay/**]\n', 'utf8');
+    const nativeTasksMd = '# Tasks: h-demo\n\n## 1. Pay (`specs/pay/spec.md`)\n- [ ] 1.1 [IMPL] Implement pay (AC1)\n';
+    fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'h-demo', 'tasks.md'), nativeTasksMd, 'utf8');
+    fs.writeFileSync(path.join(sddChangeDir(repo, 'h-demo'), 'tasks.yaml'), 'version: 1\ntasks:\n  - id: T1\n    title: Impl pay\n    ac: [AC1]\n    scope: [src/pay/**]\n', 'utf8');
+    assert.equal(resolveTasksYamlPath(repo, 'h-demo'), path.join(sddChangeDir(repo, 'h-demo'), 'tasks.yaml'));
     execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
 
     const mockCommitAdapter = {
-      id: 'mock-agy',
+      id: 'mock-opencode',
       command: process.execPath,
       useStdin: true,
       buildArgs: () => [
@@ -155,7 +160,7 @@ test('Harness Executor + DAG Runner: executes task via harness in worktree and w
          fs.writeFileSync('src/pay/done.js', 'export const ok = true;\\n');
          execFileSync('git', ['add', 'src/pay/done.js']);
          execFileSync('git', ['commit', '-m', 'feat: T1 via harness']);
-         console.log(JSON.stringify({ sessionId: 'agy-sess-1' }));`,
+         console.log(JSON.stringify({ sessionId: 'oc-sess-1' }));`,
       ],
     };
 
@@ -163,7 +168,7 @@ test('Harness Executor + DAG Runner: executes task via harness in worktree and w
       repoRoot: repo,
       concurrency: 1,
       executor: createHarnessExecutor({
-        harness: 'agy',
+        harness: 'opencode',
         repoRoot: repo,
         slug: 'h-demo',
         adapterOverride: mockCommitAdapter,
@@ -174,8 +179,41 @@ test('Harness Executor + DAG Runner: executes task via harness in worktree and w
     assert.equal(res.state.tasks.T1.status, 'done');
     assert.equal(fs.existsSync(ledgerPath(repo, 'h-demo')), true);
     assert.equal(fs.existsSync(dagStatePath(repo, 'h-demo')), true);
-    // Verify openspec/changes/h-demo/runner-events.jsonl was NOT created
-    assert.equal(fs.existsSync(path.join(changeDir(repo, 'h-demo'), 'runner-events.jsonl')), false);
+    // Verify openspec/changes/h-demo/tasks.md preserved native OpenSpec format & checked [x]
+    const updatedTasksMd = fs.readFileSync(path.join(repo, 'openspec', 'changes', 'h-demo', 'tasks.md'), 'utf8');
+    assert.match(updatedTasksMd, /## 1\. Pay/);
+    assert.match(updatedTasksMd, /- \[x\] 1\.1 \[IMPL\] Implement pay \(AC1\)/);
+    assert.doesNotMatch(updatedTasksMd, /READ-ONLY PROJECTION/);
+
+    // Verify independent review session records credential and deduplicates same headSha
+    const mockReviewAdapter = {
+      id: 'mock-agy',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => ['-e', 'console.log(JSON.stringify({ sessionId: "agy-rev-1", verdict: "APPROVE" }))'],
+    };
+    const rev1 = await invokeReviewSession({
+      harness: 'agy',
+      model: 'gemini-4-hydrogen',
+      repoRoot: repo,
+      slug: 'h-demo',
+      runId: res.runId,
+      integrationBranch: res.integrationBranch,
+      adapterOverride: mockReviewAdapter,
+    });
+    assert.equal(rev1.skipped, false);
+    assert.equal(rev1.verdict, 'APPROVE');
+
+    const rev2 = await invokeReviewSession({
+      harness: 'agy',
+      model: 'gemini-4-hydrogen',
+      repoRoot: repo,
+      slug: 'h-demo',
+      runId: res.runId,
+      integrationBranch: res.integrationBranch,
+      adapterOverride: mockReviewAdapter,
+    });
+    assert.equal(rev2.skipped, true);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

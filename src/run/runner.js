@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { changeDir } from '../lib/paths.js';
+import { changeDir, resolveTasksYamlPath } from '../lib/paths.js';
 import { exists, readText, writeText, walkFiles } from '../lib/fs.js';
 import { fail } from '../lib/errors.js';
 import { git } from '../lib/git.js';
@@ -19,6 +19,7 @@ import {
   parseTasksYaml,
   validateTasksDag,
   renderTasksMdProjection,
+  syncNativeTasksMdCheckboxes,
 } from './tasks-schema.js';
 import {
   loadLedger,
@@ -84,7 +85,7 @@ export async function runChangeDag(changeId, opts = {}) {
 
   const slug = String(changeId).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
   const cdir = changeDir(repoRoot, slug);
-  const tasksYamlPath = path.join(cdir, 'tasks.yaml');
+  const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
   if (!exists(tasksYamlPath)) {
     fail(`'${slug}' missing tasks.yaml`, { code: 'TASKS_YAML_MISSING' });
   }
@@ -532,9 +533,20 @@ export async function runChangeDag(changeId, opts = {}) {
       }));
     }
 
-    // Update read-only tasks.md projection in openspec/ and progress snapshot in .sdd/
+    // Sync native OpenSpec tasks.md checkboxes in-place (preserving native format),
+    // or generate projection if tasks.md does not exist, and write .sdd/ dag-state.json.
     const refreshedState = deriveState(loadLedger(repoRoot, slug), tasksDoc);
-    writeText(path.join(cdir, 'tasks.md'), renderTasksMdProjection(slug, tasksDoc, refreshedState));
+    const nativeTasksMdPath = path.join(cdir, 'tasks.md');
+    if (exists(nativeTasksMdPath)) {
+      const existingMd = readText(nativeTasksMdPath);
+      if (!existingMd.includes('[READ-ONLY PROJECTION]')) {
+        writeText(nativeTasksMdPath, syncNativeTasksMdCheckboxes(existingMd, tasksDoc, refreshedState));
+      } else {
+        writeText(nativeTasksMdPath, renderTasksMdProjection(slug, tasksDoc, refreshedState));
+      }
+    } else {
+      writeText(nativeTasksMdPath, renderTasksMdProjection(slug, tasksDoc, refreshedState));
+    }
     writeDagStateSnapshot(repoRoot, slug, refreshedState);
 
     return {

@@ -51,8 +51,8 @@ paths:
 ```
 ```
 
-### `tasks.yaml` DAG
-Create `openspec/changes/<ID>/tasks.yaml`:
+### `tasks.yaml` DAG (under `.sdd/changes/<ID>/`)
+Keep `openspec/changes/<ID>/tasks.md` in its native OpenSpec format. Place the execution DAG in `.sdd/changes/<ID>/tasks.yaml`:
 
 ```yaml
 version: 1
@@ -72,7 +72,7 @@ tasks:
     scope: [src/payments/checkout.js, test/payments/checkout.test.js]
 ```
 
-> **Note:** Do not specify `tokenBudget` in `tasks.yaml` (rejected by schema validation; token budgets belong to the harness). `tasks.md` is generated as a read-only projection from `tasks.yaml` and `runner-events.jsonl`.
+> **Note:** Do not specify `tokenBudget` in `tasks.yaml` (rejected by schema validation; token budgets belong to the harness). Native `openspec/changes/<ID>/tasks.md` keeps its OpenSpec format and has matching `- [ ]` items checked off in-place; execution state lives under `.sdd/changes/<ID>/`.
 
 ---
 

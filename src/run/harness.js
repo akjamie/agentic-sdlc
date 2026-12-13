@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { sddRunDir } from '../lib/paths.js';
 import { git } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
 import { spawnSupervised } from './process.js';
+import { appendEvent, loadLedger, deriveState } from './ledger.js';
 
 function redactSecrets(text) {
   return String(text ?? '')
@@ -276,5 +278,93 @@ export function createHarnessExecutor({
       greenCommit,
       sessionId: out.sessionId,
     };
+  };
+}
+
+function parseReviewVerdict(out) {
+  if (out?.json?.verdict) {
+    const v = String(out.json.verdict).toUpperCase().trim();
+    if (v === 'APPROVE' || v === 'REQUEST_CHANGES') return v;
+  }
+  const m = String(out?.text ?? '').match(/\b(APPROVE|REQUEST_CHANGES)\b/i);
+  return m ? m[1].toUpperCase() : null;
+}
+
+/**
+ * Run an isolated independent review session (`Player != Referee`) over the
+ * integrated branch diff and record the bound credential in `.sdd/` ledger.
+ * Skips re-running if a valid credential already exists for the same headSha + diffDigest.
+ */
+export async function invokeReviewSession({
+  harness,
+  model = null,
+  repoRoot,
+  slug,
+  runId,
+  integrationBranch,
+  baseRef = 'HEAD',
+  timeoutMs = 300000,
+  adapterOverride = null,
+}) {
+  const headSha = (git(['rev-parse', integrationBranch], repoRoot, { allowFail: true }) || '').trim();
+  const diffText = git(['diff', `${baseRef}..${integrationBranch}`], repoRoot, { allowFail: true }) || '';
+  const diffDigest = `sha256:${crypto.createHash('sha256').update(diffText, 'utf8').digest('hex')}`;
+
+  const existing = deriveState(loadLedger(repoRoot, slug));
+  if (existing.review && existing.review.headSha === headSha && existing.review.diffDigest === diffDigest) {
+    return { skipped: true, ...existing.review };
+  }
+
+  const prompt = [
+    `You are an independent code reviewer (Player != Referee) for change '${slug}'.`,
+    `Review the full diff below for spec conformance, correctness, security, and test fidelity.`,
+    `Respond with JSON or text containing verdict: APPROVE or REQUEST_CHANGES.`,
+    '',
+    '```diff',
+    diffText,
+    '```',
+  ].join('\n');
+
+  const logPath = path.join(sddRunDir(repoRoot, slug, runId || 'review'), 'independent-review.log');
+  const out = await invokeHarness({
+    harness,
+    role: 'review',
+    model,
+    prompt,
+    cwd: repoRoot,
+    timeoutMs,
+    logPath,
+    adapterOverride,
+  });
+
+  const verdict = parseReviewVerdict(out);
+  if (!verdict) {
+    fail(`Independent review harness '${harness}' returned unparseable verdict`, {
+      code: 'REVIEW_UNPARSEABLE',
+      hint: `Inspect diagnostic log at ${logPath}`,
+    });
+  }
+
+  appendEvent(repoRoot, slug, {
+    runId: runId || 'review',
+    type: 'review.recorded',
+    payload: {
+      headSha,
+      diffDigest,
+      harness,
+      model: model || null,
+      sessionId: out.sessionId || null,
+      verdict,
+    },
+  });
+
+  return {
+    skipped: false,
+    headSha,
+    diffDigest,
+    harness,
+    model: model || null,
+    sessionId: out.sessionId || null,
+    verdict,
   };
 }
