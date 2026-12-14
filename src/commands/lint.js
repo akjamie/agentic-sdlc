@@ -285,6 +285,8 @@ export function runLint(changeId, opts = {}) {
         add('tasks.yaml DAG', dagCheck.ok ? 'pass' : 'fail', dagCheck.ok ? `${parsedTasks.doc.tasks.length} task(s)` : dagCheck.errors.join('; '));
       }
     }
+  } else if (impact.sectionFound) {
+    add('Impact envelope', 'warn', '## Impact has no fenced ```yaml paths: block (V1 legacy mode; V2 DAG runner requires yaml paths:)');
   }
 
   if (opts.genTasks && blockers === 0) {

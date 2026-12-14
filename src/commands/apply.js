@@ -433,7 +433,7 @@ export function applyGuard(changeId, opts = {}) {
  * Compiles it deterministically from approved `specs/**` ACs + `proposal.md` `## Impact`
  * when absent; returns `{ ready: false, reason }` for legacy V1 changes without Impact/ACs.
  */
-export function ensureTasksYamlForApply(repoRoot, slug) {
+export function ensureTasksYamlForApply(repoRoot, slug, { requireV2 = false } = {}) {
   const existing = resolveTasksYamlPath(repoRoot, slug);
   if (exists(existing)) {
     return { ready: true, generated: false, path: existing, message: null };
@@ -442,6 +442,12 @@ export function ensureTasksYamlForApply(repoRoot, slug) {
   const proposalText = exists(proposalPath) ? readText(proposalPath) : '';
   const impact = parseImpactPaths(proposalText);
   if (!impact.found) {
+    if (requireV2) {
+      fail(`Invalid ## Impact envelope for '${slug}': ${impact.error || 'missing ```yaml paths block'}`, {
+        code: 'TASKS_YAML_INVALID',
+        hint: 'Add a fenced ```yaml paths: block under ## Impact in proposal.md, or omit --runner-mode for V1.',
+      });
+    }
     return { ready: false, reason: 'no_impact_paths' };
   }
   if (impact.error) {
@@ -499,8 +505,9 @@ export function register(program) {
         const proposalPath = hasChange ? path.join(changeDir(maybeRoot, slug), 'proposal.md') : null;
         const hasImpact = proposalPath && exists(proposalPath) && parseImpactPaths(readText(proposalPath)).found;
         const hasTasksYaml = hasChange && exists(resolveTasksYamlPath(maybeRoot, slug));
+        const requireV2 = Boolean(opts.runnerMode);
 
-        if (!hasProject || !hasChange || (!hasImpact && !hasTasksYaml) || opts.guardOnly || opts.fromPr || opts.resolveThread) {
+        if (!hasProject || !hasChange || (!hasImpact && !hasTasksYaml && !requireV2) || opts.guardOnly || opts.fromPr || opts.resolveThread) {
           requireAgentRuntime('apply', opts);
           process.exitCode = applyGuard(changeId, opts);
           return;
@@ -513,7 +520,13 @@ export function register(program) {
           return;
         }
 
-        const dagPrep = ensureTasksYamlForApply(repoRoot, slug);
+        const dagPrep = ensureTasksYamlForApply(repoRoot, slug, { requireV2 });
+        if (!dagPrep.ready || !dagPrep.path) {
+          fail(`Cannot start V2 DAG runner for '${slug}': ${dagPrep.reason || 'tasks.yaml unavailable'}`, {
+            code: 'TASKS_YAML_INVALID',
+            hint: 'Ensure proposal.md has a valid ## Impact YAML paths block and spec ACs, or pass --guard-only for V1.',
+          });
+        }
         if (dagPrep.message && !opts.json) {
           log.ok(dagPrep.message);
         }

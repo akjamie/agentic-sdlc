@@ -289,6 +289,19 @@ test('ensureTasksYamlForApply: legacy V1 change without ## Impact falls back cle
       () => ensureTasksYamlForApply(repo, 'bad-impact'),
       (err) => err?.code === 'TASKS_YAML_INVALID'
     );
+
+    // 3. ## Impact heading present WITHOUT fenced yaml block:
+    //    falls back in default V1 mode, but fails loudly when V2 is explicitly required
+    const noFenceDir = path.join(repo, 'openspec', 'changes', 'no-fence-impact');
+    fs.mkdirSync(path.join(noFenceDir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(noFenceDir, 'proposal.md'), '# Proposal\n\n## Impact\n\n- src/core/app.js\n');
+    fs.writeFileSync(path.join(noFenceDir, 'specs', 'core', 'spec.md'), '## Purpose\nNo fence.\n## ADDED Requirements\n### Requirement: NoFence\nThe system SHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/bad.test.js)\n');
+    const noFenceV1 = ensureTasksYamlForApply(repo, 'no-fence-impact');
+    assert.equal(noFenceV1.ready, false);
+    assert.throws(
+      () => ensureTasksYamlForApply(repo, 'no-fence-impact', { requireV2: true }),
+      (err) => err?.code === 'TASKS_YAML_INVALID'
+    );
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
@@ -297,6 +310,21 @@ test('ensureTasksYamlForApply: legacy V1 change without ## Impact falls back cle
 test('runLint: validates ## Impact envelope at spec stage even when tasks.yaml does not exist yet', () => {
   const repo = tmpRepo();
   try {
+    const captureLintJson = (s) => {
+      let out = '';
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (chunk, ...rest) => {
+        out += String(chunk);
+        return true;
+      };
+      try {
+        const code = runLint(s, { repoRoot: repo, json: true });
+        return { code, payload: JSON.parse(out) };
+      } finally {
+        process.stdout.write = origWrite;
+      }
+    };
+
     const slug = newChange('validate impact envelope early', {
       repoRoot: repo,
       openspec: false,
@@ -310,9 +338,20 @@ test('runLint: validates ## Impact envelope at spec stage even when tasks.yaml d
     fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\nValidates impact envelope even before tasks.yaml exists.\n## ADDED Requirements\n### Requirement: Impact\nThe system SHALL validate impact.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/impact/app.test.js)\n## Test Strategy\nUnit\n');
     fs.writeFileSync(path.join(cdir, 'tasks.md'), '# Tasks\n\n- [ ] T1 [IMPL] work\n');
 
-    // Broad glob `src/**` must fail Impact envelope lint even though tasks.yaml does not exist
-    const code = runLint(slug, { repoRoot: repo, json: true });
-    assert.equal(code, 1, 'broad glob src/** in ## Impact must fail lint before apply');
+    // Broad glob `src/**` must fail the specific Impact envelope check before apply
+    const broad = captureLintJson(slug);
+    assert.equal(broad.code, 1, 'broad glob src/** in ## Impact must fail lint before apply');
+    const envRow = broad.payload.results.find((r) => r.name === 'Impact envelope');
+    assert.ok(envRow && envRow.status === 'fail', 'Impact envelope check must fail');
+    assert.match(envRow.detail, /src\/\*\*/);
+
+    // Sibling case: ## Impact heading present WITHOUT a fenced yaml block surfaces a warning on Impact envelope (V1 compat)
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n\n## Impact\n\n- src/impact/app.js\n');
+    const noFence = captureLintJson(slug);
+    assert.equal(noFence.code, 0, 'V1 ## Impact without yaml fence remains backward-compatible');
+    const noFenceRow = noFence.payload.results.find((r) => r.name === 'Impact envelope');
+    assert.ok(noFenceRow && noFenceRow.status === 'warn', 'Impact envelope check must warn when yaml fence is missing');
+    assert.match(noFenceRow.detail, /yaml/i);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
