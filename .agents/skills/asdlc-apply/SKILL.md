@@ -25,7 +25,7 @@ This skill executes **Stage 5 (Apply)** of the Agentic SDLC. It enforces strict 
   ```powershell
   asdlc apply <CHANGE_ID> [--auto-pr] [--runner-mode guided|goal] [--concurrency <N>] [--target-branch <ref>]
   ```
-  `asdlc apply` verifies the apply guard (`approvedSha`, `specSha`, tamper defense), compiles `.sdd/changes/<CHANGE_ID>/tasks.yaml` automatically if absent, and executes the worktree-isolated DAG + TDD + independent review loop (`runner.harness` / `runner.review.harness`).
+  `asdlc apply` verifies the apply guard (`approvedSha`, `specSha`, tamper defense), compiles `.sdd/changes/<CHANGE_ID>/tasks.yaml` automatically if absent, and executes the worktree-isolated DAG + TDD + independent review loop (`runner.harness` / `runner.review.harness`). (V2 omits `--agent` because the CLI drives the runner directly without `requireAgentRuntime`.)
   - If `asdlc apply` exits `0` at a `guided` checkpoint (`checkpoint_wave_completed`, `checkpoint_pre_review`, or `risk_escalated_to_guided:*`), summarize the checkpoint state and resume with the same command when ready — **do NOT** start a duplicate manual TDD loop.
 
 - **V1 Guard-Only / In-Session TDD or PR Triage (`--guard-only` / `--from-pr`):**

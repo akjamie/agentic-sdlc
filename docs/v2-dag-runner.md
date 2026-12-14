@@ -154,8 +154,7 @@ When the DAG is revised mid-change (split / add / deps / scope / skip), the runn
 1. Scaffolds `openspec/changes/<ID>/` (explore, proposal skeleton, clarifications, governance level).
 2. Probes and drives the configured **planning harness** (`runner.harness`, or `--harness` / `--model`) to author `proposal.md`, `specs/**`, `clarifications.md`, and `tasks.md`.
 3. Runs a bounded clarification loop: open `- [OPEN] ...` items in `clarifications.md` are asked back to the author (up to `--plan-rounds`, default `3`), and answers are recorded as settled decisions before re-invoking the harness.
-4. Generates a deterministic `.sdd/changes/<ID>/tasks.yaml` fallback (one task per Requirement, scoped to the Impact envelope) when the harness did not author one.
-5. Runs `asdlc lint <ID>` and reports the result.
+4. Runs `asdlc lint <ID>` (validating the `## Impact` envelope, BDD scenarios, and ACs) and reports the result. `.sdd/changes/<ID>/tasks.yaml` is **not** created during `new` — it is deterministically compiled from the approved `specs/**` ACs and `## Impact` at `asdlc apply <ID>` start when absent (and can be refined mid-run via controlled plan evolution).
 
 ```bash
 asdlc new "add rate limiting to the payments API"

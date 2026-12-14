@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { newChange } from '../src/commands/new.js';
 import { driveSpecAuthoring, settleClarifications, extractOpenQuestions, generateTasksYamlFromSpecs } from '../src/run/planner.js';
 import { ensureTasksYamlForApply } from '../src/commands/apply.js';
+import { runLint } from '../src/commands/lint.js';
 import { parseTasksYaml, validateTasksDag } from '../src/run/tasks-schema.js';
 import { parseJsonOutput } from '../src/run/harness.js';
 
@@ -262,6 +263,56 @@ test('driveSpecAuthoring: non-interactive without answers leaves open questions 
     assert.equal(lintCode, 0);
     const clar = fs.readFileSync(path.join(repo, 'openspec', 'changes', slug, 'clarifications.md'), 'utf8');
     assert.doesNotMatch(clar, /\[OPEN\]/); // round 2 settled it
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('ensureTasksYamlForApply: legacy V1 change without ## Impact falls back cleanly; malformed ## Impact throws TASKS_YAML_INVALID', () => {
+  const repo = tmpRepo();
+  try {
+    // 1. Legacy V1 change (ACs present, no ## Impact YAML block)
+    const legacyDir = path.join(repo, 'openspec', 'changes', 'legacy-v1');
+    fs.mkdirSync(path.join(legacyDir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'proposal.md'), '# Proposal\n\n## Why\nLegacy change.\n');
+    fs.writeFileSync(path.join(legacyDir, 'specs', 'core', 'spec.md'), '## Purpose\nLegacy.\n## ADDED Requirements\n### Requirement: Legacy\nThe system SHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/legacy.test.js)\n');
+    const legacyRes = ensureTasksYamlForApply(repo, 'legacy-v1');
+    assert.equal(legacyRes.ready, false);
+    assert.equal(legacyRes.reason, 'no_impact_paths');
+
+    // 2. V2 change with ## Impact present but empty/malformed -> must fail loudly, never silent V1 fallback
+    const badDir = path.join(repo, 'openspec', 'changes', 'bad-impact');
+    fs.mkdirSync(path.join(badDir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(badDir, 'proposal.md'), '# Proposal\n\n## Impact\n\n```yaml\npaths: []\n```\n');
+    fs.writeFileSync(path.join(badDir, 'specs', 'core', 'spec.md'), '## Purpose\nBad impact.\n## ADDED Requirements\n### Requirement: Bad\nThe system SHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/bad.test.js)\n');
+    assert.throws(
+      () => ensureTasksYamlForApply(repo, 'bad-impact'),
+      (err) => err?.code === 'TASKS_YAML_INVALID'
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('runLint: validates ## Impact envelope at spec stage even when tasks.yaml does not exist yet', () => {
+  const repo = tmpRepo();
+  try {
+    const slug = newChange('validate impact envelope early', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'impact-lint',
+      standaloneDrive: true,
+    });
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, 'clarifications.md'), '# Clarifications\n\n## Settled decisions\n- ok\n\n## Open questions\n<!-- none -->\n');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n\n## Impact\n\n```yaml\npaths:\n  - src/**\n```\n');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\nValidates impact envelope even before tasks.yaml exists.\n## ADDED Requirements\n### Requirement: Impact\nThe system SHALL validate impact.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/impact/app.test.js)\n## Test Strategy\nUnit\n');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '# Tasks\n\n- [ ] T1 [IMPL] work\n');
+
+    // Broad glob `src/**` must fail Impact envelope lint even though tasks.yaml does not exist
+    const code = runLint(slug, { repoRoot: repo, json: true });
+    assert.equal(code, 1, 'broad glob src/** in ## Impact must fail lint before apply');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

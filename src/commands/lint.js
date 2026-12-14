@@ -255,11 +255,12 @@ export function runLint(changeId, opts = {}) {
   add('BDD + acceptance criteria', blockers === 0 ? 'pass' : 'fail', bddDetail);
 
   const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
-  if (exists(tasksYamlPath)) {
+  const hasTasksYaml = exists(tasksYamlPath);
+  const impact = parseImpactPaths(proposalText);
+  if (hasTasksYaml || impact.found) {
     const specAcs = specFiles.flatMap((file) =>
       parseSpecAcceptanceCriteria(readText(path.join(cdir, 'specs', file)))
     );
-    const impact = parseImpactPaths(proposalText);
     const policy = loadPolicy(repoRoot);
     if (!impact.found || impact.error) {
       add('Impact envelope', 'fail', impact.error || 'missing Impact YAML paths block');
@@ -272,15 +273,17 @@ export function runLint(changeId, opts = {}) {
       add('Impact envelope', envCheck.ok ? 'pass' : 'fail', envCheck.ok ? `${impact.paths.length} path(s)` : envCheck.errors.join('; '));
     }
 
-    const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
-    if (!parsedTasks.ok) {
-      add('tasks.yaml DAG', 'fail', parsedTasks.errors.join('; '));
-    } else {
-      const dagCheck = validateTasksDag(parsedTasks.doc, {
-        specAcs,
-        impactPaths: impact.found && !impact.error ? impact.paths : [],
-      });
-      add('tasks.yaml DAG', dagCheck.ok ? 'pass' : 'fail', dagCheck.ok ? `${parsedTasks.doc.tasks.length} task(s)` : dagCheck.errors.join('; '));
+    if (hasTasksYaml) {
+      const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
+      if (!parsedTasks.ok) {
+        add('tasks.yaml DAG', 'fail', parsedTasks.errors.join('; '));
+      } else {
+        const dagCheck = validateTasksDag(parsedTasks.doc, {
+          specAcs,
+          impactPaths: impact.found && !impact.error ? impact.paths : [],
+        });
+        add('tasks.yaml DAG', dagCheck.ok ? 'pass' : 'fail', dagCheck.ok ? `${parsedTasks.doc.tasks.length} task(s)` : dagCheck.errors.join('; '));
+      }
     }
   }
 
