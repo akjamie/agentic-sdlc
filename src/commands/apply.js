@@ -14,6 +14,7 @@ import { createHarnessExecutor, runReviewFixLoop, probeHarness } from '../run/ha
 import { parseTasksYaml } from '../run/tasks-schema.js';
 import { loadLedger, deriveState } from '../run/ledger.js';
 import { computePlanDrift, renderPlanDriftSummary } from '../run/plan-evolution.js';
+import { generateTasksYamlFromSpecs } from '../run/planner.js';
 import { assess, loadLatestAssessment } from '../assess/index.js';
 import {
   triagePullRequest,
@@ -427,6 +428,30 @@ export function applyGuard(changeId, opts = {}) {
   return 0;
 }
 
+/**
+ * Ensure `.sdd/changes/<slug>/tasks.yaml` exists at `apply` start.
+ * Compiles it deterministically from approved `specs/**` ACs + `proposal.md` `## Impact`
+ * when absent; returns `{ ready: false, reason }` for legacy V1 changes without Impact/ACs.
+ */
+export function ensureTasksYamlForApply(repoRoot, slug) {
+  const existing = resolveTasksYamlPath(repoRoot, slug);
+  if (exists(existing)) {
+    return { ready: true, generated: false, path: existing };
+  }
+  const dag = generateTasksYamlFromSpecs(repoRoot, slug);
+  if (dag.generated) {
+    log.ok(`generated .sdd/changes/${slug}/tasks.yaml (${dag.taskCount} DAG task(s), ${dag.acCount} AC(s))`);
+    return { ready: true, generated: true, path: dag.path };
+  }
+  if (dag.reason === 'invalid_dag') {
+    fail(`Failed to compile tasks.yaml for '${slug}': ${(dag.errors || []).join('; ')}`, {
+      code: 'TASKS_YAML_INVALID',
+      hint: 'Check proposal.md ## Impact paths and spec ACs with `asdlc lint`.',
+    });
+  }
+  return { ready: false, reason: dag.reason || 'not_v2_ready' };
+}
+
 export function register(program) {
   program
     .command('apply <changeId>')
@@ -457,15 +482,29 @@ export function register(program) {
         const maybeRoot = resolveRepoRoot(opts);
         const slug = toChangeSlug(changeId);
         const hasProject = exists(openspecDir(maybeRoot));
-        const tasksYamlPath = hasProject ? resolveTasksYamlPath(maybeRoot, slug) : null;
+        const hasChange = hasProject && exists(changeDir(maybeRoot, slug));
 
-        if (!hasProject || !exists(tasksYamlPath) || opts.guardOnly || opts.fromPr || opts.resolveThread) {
+        if (!hasProject || !hasChange || opts.guardOnly || opts.fromPr || opts.resolveThread) {
           requireAgentRuntime('apply', opts);
           process.exitCode = applyGuard(changeId, opts);
           return;
         }
 
         const repoRoot = requireRepo(opts);
+        const guardCode = applyGuard(changeId, opts);
+        if (guardCode !== 0) {
+          process.exitCode = guardCode;
+          return;
+        }
+
+        const dagPrep = ensureTasksYamlForApply(repoRoot, slug);
+        if (!dagPrep.ready) {
+          log.info(`[${slug}] Skipping V2 DAG runner (${dagPrep.reason}); V1 guard-only complete.`);
+          requireAgentRuntime('apply', opts);
+          process.exitCode = guardCode;
+          return;
+        }
+
         const baseBranch = opts.targetBranch ?? opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
         const hCfg = resolveHarnessConfig({
           cliHarness: opts.harness,
@@ -477,11 +516,6 @@ export function register(program) {
         });
 
         {
-          const guardCode = applyGuard(changeId, opts);
-          if (guardCode !== 0) {
-            process.exitCode = guardCode;
-            return;
-          }
 
           const probe = await probeHarness(hCfg.harness);
           if (!probe.ok) {

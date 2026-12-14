@@ -27,6 +27,7 @@ Parse and display:
    - `clarifications.md`: settled / open
    - `review.md`: verdict (`APPROVE` / `NEEDS_REVISION`)
    - `tasks.md`: checked / unchecked count
+   - `dag` (V2, when `.sdd/changes/<CHANGE_ID>/tasks.yaml` exists): run state, `planHash`, ready/blocked tasks, and `planDrift` (`--json`)
 3. **Next Recommended Command**: Exact command to unblock or advance the change (e.g. `asdlc lint <ID>`, `asdlc approve <ID>`, or `asdlc verify <ID>`).
 
 ---
@@ -62,3 +63,4 @@ Displays the **ASDLC Harness Observability** dashboard:
 2. **Autonomous PR Convergence (3-Round Cap)**: Round 1/2/3 pass rates and human escalations derived from Git archive history and `(ref: #PRRT_...)` commit trailers.
 3. **Stage Lead Time (P50 / P90)**: Spec phase (`new -> approve`) and TDD phase (`apply -> verify`) durations via Git provenance.
 4. **Risk Tier Breakdown**: Count of `L0`–`L3` changes tracked over the selected window.
+5. **Runner DAG Metrics (V2)**: Max observed concurrency, overlap ratio vs. serial baseline, resume success rate, max review-fix rounds, and BLOCKED reasons from `.sdd/changes/*/runner-events.jsonl`.

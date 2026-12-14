@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { newChange } from '../src/commands/new.js';
 import { driveSpecAuthoring, settleClarifications, extractOpenQuestions, generateTasksYamlFromSpecs } from '../src/run/planner.js';
+import { ensureTasksYamlForApply } from '../src/commands/apply.js';
 import { parseTasksYaml, validateTasksDag } from '../src/run/tasks-schema.js';
 import { parseJsonOutput } from '../src/run/harness.js';
 
@@ -144,13 +145,23 @@ test('driveSpecAuthoring: standalone CLI drives planning harness, collects answe
     const proposal = fs.readFileSync(path.join(cdir, 'proposal.md'), 'utf8');
     assert.match(proposal, /## Impact/);
 
-    // Native tasks.md + .sdd tasks.yaml both exist
+    // `new` focuses on Spec + Impact + native tasks.md; `.sdd/<slug>/tasks.yaml` is compiled at `apply` start.
     assert.equal(fs.existsSync(path.join(cdir, 'tasks.md')), true);
     const tasksYamlPath = path.join(repo, '.sdd', 'changes', slug, 'tasks.yaml');
+    assert.equal(fs.existsSync(tasksYamlPath), false, 'tasks.yaml must not be generated during `new`');
+
+    const prep = ensureTasksYamlForApply(repo, slug);
+    assert.equal(prep.ready, true);
+    assert.equal(prep.generated, true);
     assert.equal(fs.existsSync(tasksYamlPath), true);
     const parsed = parseTasksYaml(fs.readFileSync(tasksYamlPath, 'utf8'));
     assert.equal(parsed.ok, true);
     assert.equal(parsed.doc.tasks.length, 1);
+
+    // Calling ensureTasksYamlForApply again is idempotent.
+    const second = ensureTasksYamlForApply(repo, slug);
+    assert.equal(second.ready, true);
+    assert.equal(second.generated, false);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

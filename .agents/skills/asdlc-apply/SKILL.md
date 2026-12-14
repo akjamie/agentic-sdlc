@@ -18,12 +18,21 @@ This skill executes **Stage 5 (Apply)** of the Agentic SDLC. It enforces strict 
 
 ## Workflow Sequence
 
-### Step 1: Run the Apply Guard (Pre-Implementation Security Check)
-Before editing any implementation or test code, run the apply guard:
+### Step 1: Run Apply (V2 DAG Runner or V1 Guard-Only)
 
-```powershell
-asdlc apply <CHANGE_ID> [--auto-pr] [--target-branch <ref>] --agent
-```
+- **V2 DAG Runner (Default when `proposal.md` has `## Impact` + Spec ACs or `.sdd/changes/<CHANGE_ID>/tasks.yaml` exists):**
+  Run without `--guard-only`:
+  ```powershell
+  asdlc apply <CHANGE_ID> [--auto-pr] [--runner-mode guided|goal] [--concurrency <N>] [--target-branch <ref>]
+  ```
+  `asdlc apply` verifies the apply guard (`approvedSha`, `specSha`, tamper defense), compiles `.sdd/changes/<CHANGE_ID>/tasks.yaml` automatically if absent, and executes the worktree-isolated DAG + TDD + independent review loop (`runner.harness` / `runner.review.harness`).
+  - If `asdlc apply` exits `0` at a `guided` checkpoint (`checkpoint_wave_completed`, `checkpoint_pre_review`, or `risk_escalated_to_guided:*`), summarize the checkpoint state and resume with the same command when ready — **do NOT** start a duplicate manual TDD loop.
+
+- **V1 Guard-Only / In-Session TDD or PR Triage (`--guard-only` / `--from-pr`):**
+  When running in-session serial TDD (legacy V1 changes without `## Impact`/ACs) or PR review triage (Workflow B), pass `--guard-only` (or `--from-pr`):
+  ```powershell
+  asdlc apply <CHANGE_ID> --guard-only [--auto-pr] [--target-branch <ref>] --agent
+  ```
 
 `asdlc apply` deterministically verifies Git-anchored preconditions:
 1. **Target Branch Approved Commit (`approvedSha`)**: Confirms that a commit touching the locked paths (`proposal.md` and `specs/**`) is physically merged into the target branch (`main` or `origin/main`).

@@ -43,7 +43,6 @@ export function buildSpecAuthoringPrompt({ slug, requirement, round = 1, intakeN
     '- Acceptance criteria as `- [ ] AC<n>: <description> (test: <path>)` lines under each Requirement.',
     '- `openspec/changes/' + slug + '/design.md` — technical design' + (designSeeded ? ' (template already seeded — fill it in)' : ' (only if the requirement involves UI/API/security/NFR complexity)') + '.',
     '- `openspec/changes/' + slug + '/tasks.md` — native OpenSpec task checklist (one `- [ ]` item per TDD step).',
-    '- `.sdd/changes/' + slug + '/tasks.yaml` — the execution DAG: `version: 1`, `tasks:` with `id`, `title`, `ac: [ACn]`, `scope: [repo-relative globs within the Impact envelope]`, and optional `dependsOn` edges between tasks.',
     '',
     'Clarifications contract:',
     '- If a material design fork genuinely requires the human author, record it in',
@@ -51,7 +50,7 @@ export function buildSpecAuthoringPrompt({ slug, requirement, round = 1, intakeN
     '- Do NOT raise questions you can answer from the codebase, explore.md, or the requirement.',
     '- If there are no open questions, settle the `## Open questions` section (leave it as `<!-- none -->`) and finalize every artifact above.',
     '',
-    'Do NOT create git commits. Do NOT modify files outside the change directory and .sdd/ for this change.',
+    'Do NOT create git commits. Do NOT modify files outside openspec/changes/' + slug + '/.',
   ];
   if (answered.length > 0) {
     lines.push('', 'Human answers to your previously raised questions:');
@@ -267,15 +266,9 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
     }
   }
 
-  // Ensure native tasks.md + execution DAG exist
+  // Ensure native tasks.md exists; .sdd/<slug>/tasks.yaml is compiled at `apply` start.
   const native = generateTasksFromSpecs(repoRoot, slug);
   if (native.generated) log.ok(`generated native tasks.md (${native.taskCount} TDD task(s))`);
-  const dag = generateTasksYamlFromSpecs(repoRoot, slug);
-  if (dag.generated) {
-    log.ok(`generated .sdd/changes/${slug}/tasks.yaml (${dag.taskCount} DAG task(s), ${dag.acCount} AC(s))`);
-  } else if (dag.reason !== 'already_exists') {
-    log.warn(`tasks.yaml not generated: ${dag.reason}${dag.errors ? ` (${dag.errors.join('; ')})` : ''}`);
-  }
 
   log.info(`[standalone] running \`asdlc lint ${slug}\`...`);
   const lintCode = runLint(slug, { repoRoot });

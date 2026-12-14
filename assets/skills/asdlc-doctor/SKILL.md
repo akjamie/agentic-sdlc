@@ -42,6 +42,11 @@ Inspect output summary:
 - If all checks show `[PASS]`: Report that the repository is completely healthy and aligned with platform standards.
 - If any check shows `[FAIL]` or `[WARN]`: Proceed to Step 2.
 
+To verify V2 runner harness connectivity (binary/version, deterministic JSON round-trip, and timeout handling):
+```powershell
+asdlc doctor --probe-harness [name] [--json]
+```
+
 ### Step 2: Automated Remediation Playbooks
 
 #### Scenario A: Missing Governance or OpenSpec Project
