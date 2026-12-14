@@ -2,7 +2,7 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
-## [Unreleased] — V2 Standalone `new` + M4 Guided Runner
+## [2.0.0-alpha.3] - 2026-12-14 — V2 Standalone `new` + M4 Guided Runner + Skills Parity
 
 ### Added
 - **Standalone `asdlc new` (`src/commands/new.js`, `src/run/planner.js`, `src/commands/apply.js`)**: `asdlc new "<intent>"` now runs without an agent session — it scaffolds the change, drives the configured planning harness to author `proposal.md` (`## Impact`) / `specs/**` / `clarifications.md` / `tasks.md`, and resolves `- [OPEN]` clarifications over a bounded loop (`--plan-rounds`, default 3). `.sdd/changes/<ID>/tasks.yaml` is compiled deterministically at `asdlc apply <ID>` start when absent, keeping `new` focused purely on Spec authoring. New `--harness`, `--model`, `--plan-rounds` options; in-agent and `--scaffold-only` behaviour is unchanged.
