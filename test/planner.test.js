@@ -14,12 +14,14 @@ import { parseJsonOutput } from '../src/run/harness.js';
 function tmpRepo() {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-planner-'));
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: repo });
+  execFileSync('git', ['config', 'user.email', 't@x'], { cwd: repo });
   fs.mkdirSync(path.join(repo, 'openspec'), { recursive: true });
   fs.mkdirSync(path.join(repo, 'src', 'planner-demo'), { recursive: true });
   fs.mkdirSync(path.join(repo, 'test', 'planner-demo'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'README.md'), '# test');
   execFileSync('git', ['add', '-A'], { cwd: repo });
-  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'init'], { cwd: repo });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo });
   return repo;
 }
 
