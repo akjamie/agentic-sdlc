@@ -471,6 +471,170 @@ export function ensureTasksYamlForApply(repoRoot, slug, { requireV2 = false } = 
   });
 }
 
+/**
+ * Classify whether `asdlc apply` should route to V1 guard-only or V2 DAG runner.
+ * Explicit V2 signals (`--runner-mode`, `ASDLC_RUNNER_MODE`, `.sdlc/policy.yaml` `runner.mode`),
+ * an existing `tasks.yaml`, or a fenced `## Impact` yaml block route to `'dag'`.
+ */
+export function classifyApplyRoute({ proposalText = '', hasTasksYaml = false, explicitV2 = false } = {}) {
+  const impact = parseImpactPaths(proposalText);
+  const route = (hasTasksYaml || impact.found || explicitV2) ? 'dag' : 'guard';
+  return { route, impact };
+}
+
+/**
+ * Execute the V2 DAG + independent review pipeline for `asdlc apply`.
+ * Exported so tests can exercise `apply` -> `completed` -> `runReviewFixLoop` with `adapterOverride`.
+ */
+export async function runV2ApplyPipeline({
+  changeId,
+  repoRoot,
+  slug,
+  tasksYamlPath,
+  opts = {},
+  adapterOverride = null,
+} = {}) {
+  const baseBranch = opts.targetBranch ?? opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
+  const hCfg = resolveHarnessConfig({
+    cliHarness: opts.harness,
+    cliReviewHarness: opts.reviewHarness,
+    cliImplModel: opts.model,
+    cliReviewModel: opts.reviewModel,
+    repoRoot,
+    baseRef: baseBranch,
+  });
+
+  const probe = await probeHarness(hCfg.harness, { adapterOverride });
+  if (!probe.ok) {
+    fail(`Harness '${hCfg.harness}' is not available: ${probe.error}`, {
+      code: 'HARNESS_UNAVAILABLE',
+      hint: `Ensure '${probe.command}' is installed and authenticated, or run \`asdlc doctor\`.`,
+    });
+  }
+  if (hCfg.reviewHarness && hCfg.reviewHarness !== hCfg.harness) {
+    const revProbe = await probeHarness(hCfg.reviewHarness, { adapterOverride });
+    if (!revProbe.ok) {
+      fail(`Review harness '${hCfg.reviewHarness}' is not available: ${revProbe.error}`, {
+        code: 'HARNESS_UNAVAILABLE',
+        hint: `Ensure '${revProbe.command}' is installed and authenticated, or run \`asdlc doctor\`.`,
+      });
+    }
+  }
+
+  const levelInfo = readEffectiveLevel(repoRoot, slug, { baseRef: baseBranch });
+  const runnerMode = resolveRunnerMode({
+    cliMode: opts.runnerMode,
+    repoRoot,
+    baseRef: baseBranch,
+    riskLevel: levelInfo?.effectiveLevel || null,
+  });
+  const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
+  const integrationEvery = pol?.runner?.integration_every ?? 1;
+  const testSlots = pol?.runner?.test_slots ?? 1;
+
+  const ac = new AbortController();
+  let sigCount = 0;
+  const onSig = () => {
+    sigCount += 1;
+    if (sigCount >= 2) {
+      process.exit(130);
+    }
+    ac.abort();
+  };
+  process.on('SIGINT', onSig);
+  process.on('SIGTERM', onSig);
+
+  let res;
+  let reviewLoopResult = null;
+  try {
+    res = await runChangeDag(changeId, {
+      repoRoot,
+      concurrency: opts.concurrency,
+      baseRef: baseBranch,
+      mode: runnerMode,
+      guidedCheckpoints: runnerMode === 'guided',
+      preReviewCheckpoint: runnerMode === 'guided',
+      checkpointEvery: pol?.runner?.checkpoint_every ?? 1,
+      onRiskCheck: runnerMode === 'goal' ? createMidRunRiskCheck(repoRoot, slug, baseBranch) : null,
+      integrationTestEvery: integrationEvery,
+      testSlotCapacity: testSlots,
+      signal: ac.signal,
+      onEvent: (ev) => {
+        if (opts.json) return;
+        const taskLabel = ev.taskId ? ` [${ev.taskId}]` : '';
+        log.info(`[${slug}]${taskLabel} ${ev.type}${ev.payload?.reason ? ` (${ev.payload.reason})` : ''}`);
+      },
+      executor: createHarnessExecutor({
+        harness: hCfg.harness,
+        model: hCfg.implModel,
+        repoRoot,
+        slug,
+        adapterOverride,
+      }),
+    });
+
+    if (res.status === 'paused') {
+      const reason = res.pausedReason || 'checkpoint';
+      if (opts.json) {
+        jsonOut({ changeId: slug, status: 'paused', pausedReason: reason, runId: res.runId, integrationBranch: res.integrationBranch });
+      } else {
+        log.info(`[${slug}] Runner paused at checkpoint (${reason}).`);
+        log.info(`  -> Review progress with \`asdlc status ${slug} --json\`.`);
+        log.info(`  -> Resume the run with \`asdlc apply ${slug}\` (the integration branch and ledger are preserved).`);
+      }
+      return { exitCode: 0, res, reviewLoopResult: null };
+    }
+
+    if (res.status === 'completed' && !ac.signal.aborted) {
+      if (!opts.json) {
+        log.info(`[${slug}] Running independent review via ${hCfg.reviewHarness}${hCfg.reviewModel ? ` (${hCfg.reviewModel})` : ''}...`);
+      }
+      const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
+      reviewLoopResult = await runReviewFixLoop({
+        implHarness: hCfg.harness,
+        implModel: hCfg.implModel,
+        reviewHarness: hCfg.reviewHarness,
+        reviewModel: hCfg.reviewModel,
+        repoRoot,
+        slug,
+        runId: res.runId,
+        integrationBranch: res.integrationBranch,
+        baseRef: baseBranch,
+        tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
+        signal: ac.signal,
+        implAdapterOverride: adapterOverride,
+        reviewAdapterOverride: adapterOverride,
+      });
+      res.review = reviewLoopResult.review;
+      res.reviewFixRounds = reviewLoopResult.rounds;
+    }
+  } finally {
+    process.removeListener('SIGINT', onSig);
+    process.removeListener('SIGTERM', onSig);
+  }
+
+  if (opts.json) {
+    jsonOut(res);
+  } else {
+    log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}${reviewLoopResult ? `, review=${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})` : ''}`);
+    if (res.status === 'completed') {
+      const topo = resolveTopology({ repoRoot, slug, baseRef: baseBranch, cliMode: opts.mode });
+      if (topo.isSinglePr) {
+        const drift = computePlanDrift(repoRoot, slug);
+        if (drift.tracked) {
+          if (drift.drifted) {
+            log.warn(renderPlanDriftSummary(drift));
+          } else {
+            log.info('Track B advisory: tasks.yaml matches the plan snapshot (no drift).');
+          }
+        }
+      }
+    }
+  }
+  const reviewOk = !reviewLoopResult || reviewLoopResult.ok;
+  return { exitCode: res.status === 'completed' && reviewOk ? 0 : 1, res, reviewLoopResult };
+}
+
 export function register(program) {
   program
     .command('apply <changeId>')
@@ -503,24 +667,42 @@ export function register(program) {
         const hasProject = exists(openspecDir(maybeRoot));
         const hasChange = hasProject && exists(changeDir(maybeRoot, slug));
         const proposalPath = hasChange ? path.join(changeDir(maybeRoot, slug), 'proposal.md') : null;
-        const hasImpact = proposalPath && exists(proposalPath) && parseImpactPaths(readText(proposalPath)).found;
+        const proposalText = proposalPath && exists(proposalPath) ? readText(proposalPath) : '';
         const hasTasksYaml = hasChange && exists(resolveTasksYamlPath(maybeRoot, slug));
-        const requireV2 = Boolean(opts.runnerMode);
+        let repoRunnerMode = null;
+        if (hasProject) {
+          try {
+            repoRunnerMode = loadPolicy(maybeRoot)?.runner?.mode ?? null;
+          } catch { /* ignore */ }
+        }
+        const explicitV2 = Boolean(opts.runnerMode || process.env.ASDLC_RUNNER_MODE || repoRunnerMode);
+        const routing = classifyApplyRoute({ proposalText, hasTasksYaml, explicitV2 });
 
-        if (!hasProject || !hasChange || (!hasImpact && !hasTasksYaml && !requireV2) || opts.guardOnly || opts.fromPr || opts.resolveThread) {
+        if (!hasProject || !hasChange || routing.route === 'guard' || opts.guardOnly || opts.fromPr || opts.resolveThread) {
           requireAgentRuntime('apply', opts);
+          if (hasChange && routing.route === 'guard' && routing.impact?.sectionFound && !opts.json && !opts.guardOnly && !opts.fromPr && !opts.resolveThread) {
+            log.warn(`[${slug}] ## Impact has no fenced \`\`\`yaml paths: block — falling back to V1 guard-only (pass --runner-mode to enforce V2 DAG).`);
+          }
           process.exitCode = applyGuard(changeId, opts);
           return;
         }
 
         const repoRoot = requireRepo(opts);
+        // Validate V2 Impact precondition before applyGuard prints READY FOR IMPLEMENTATION
+        if (!hasTasksYaml && (!routing.impact.found || routing.impact.error)) {
+          fail(`Invalid ## Impact envelope for '${slug}': ${routing.impact.error || 'missing ```yaml paths block'}`, {
+            code: 'TASKS_YAML_INVALID',
+            hint: 'Add a fenced ```yaml paths: block under ## Impact in proposal.md, or omit --runner-mode for V1.',
+          });
+        }
+
         const guardCode = applyGuard(changeId, opts);
         if (guardCode !== 0) {
           process.exitCode = guardCode;
           return;
         }
 
-        const dagPrep = ensureTasksYamlForApply(repoRoot, slug, { requireV2 });
+        const dagPrep = ensureTasksYamlForApply(repoRoot, slug, { requireV2: explicitV2 });
         if (!dagPrep.ready || !dagPrep.path) {
           fail(`Cannot start V2 DAG runner for '${slug}': ${dagPrep.reason || 'tasks.yaml unavailable'}`, {
             code: 'TASKS_YAML_INVALID',
@@ -530,148 +712,15 @@ export function register(program) {
         if (dagPrep.message && !opts.json) {
           log.ok(dagPrep.message);
         }
-        const tasksYamlPath = dagPrep.path;
 
-        const baseBranch = opts.targetBranch ?? opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
-        const hCfg = resolveHarnessConfig({
-          cliHarness: opts.harness,
-          cliReviewHarness: opts.reviewHarness,
-          cliImplModel: opts.model,
-          cliReviewModel: opts.reviewModel,
+        const out = await runV2ApplyPipeline({
+          changeId,
           repoRoot,
-          baseRef: baseBranch,
+          slug,
+          tasksYamlPath: dagPrep.path,
+          opts,
         });
-
-        const probe = await probeHarness(hCfg.harness);
-        if (!probe.ok) {
-          fail(`Harness '${hCfg.harness}' is not available: ${probe.error}`, {
-            code: 'HARNESS_UNAVAILABLE',
-            hint: `Ensure '${probe.command}' is installed and authenticated, or run \`asdlc doctor\`.`,
-          });
-        }
-        if (hCfg.reviewHarness && hCfg.reviewHarness !== hCfg.harness) {
-          const revProbe = await probeHarness(hCfg.reviewHarness);
-          if (!revProbe.ok) {
-            fail(`Review harness '${hCfg.reviewHarness}' is not available: ${revProbe.error}`, {
-              code: 'HARNESS_UNAVAILABLE',
-              hint: `Ensure '${revProbe.command}' is installed and authenticated, or run \`asdlc doctor\`.`,
-            });
-          }
-        }
-
-        const levelInfo = readEffectiveLevel(repoRoot, slug, { baseRef: baseBranch });
-        const runnerMode = resolveRunnerMode({
-          cliMode: opts.runnerMode,
-          repoRoot,
-          baseRef: baseBranch,
-          riskLevel: levelInfo?.effectiveLevel || null,
-        });
-        const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
-        const integrationEvery = pol?.runner?.integration_every ?? 1;
-        const testSlots = pol?.runner?.test_slots ?? 1;
-
-        const ac = new AbortController();
-        let sigCount = 0;
-        const onSig = () => {
-          sigCount += 1;
-          if (sigCount >= 2) {
-            process.exit(130);
-          }
-          ac.abort();
-        };
-        process.on('SIGINT', onSig);
-        process.on('SIGTERM', onSig);
-
-        let res;
-        let reviewLoopResult = null;
-        try {
-          res = await runChangeDag(changeId, {
-            repoRoot,
-            concurrency: opts.concurrency,
-            baseRef: baseBranch,
-            mode: runnerMode,
-            guidedCheckpoints: runnerMode === 'guided',
-            preReviewCheckpoint: runnerMode === 'guided',
-            checkpointEvery: pol?.runner?.checkpoint_every ?? 1,
-            onRiskCheck: runnerMode === 'goal' ? createMidRunRiskCheck(repoRoot, slug, baseBranch) : null,
-            integrationTestEvery: integrationEvery,
-            testSlotCapacity: testSlots,
-            signal: ac.signal,
-            onEvent: (ev) => {
-              if (opts.json) return;
-              const taskLabel = ev.taskId ? ` [${ev.taskId}]` : '';
-              log.info(`[${slug}]${taskLabel} ${ev.type}${ev.payload?.reason ? ` (${ev.payload.reason})` : ''}`);
-            },
-            executor: createHarnessExecutor({
-              harness: hCfg.harness,
-              model: hCfg.implModel,
-              repoRoot,
-              slug,
-            }),
-          });
-
-          // M4 guided checkpoints: an intentional pause (wave completed / pre-review /
-          // risk escalated) is not a failure — print how to resume and return cleanly.
-          if (res.status === 'paused') {
-            const reason = res.pausedReason || 'checkpoint';
-            if (opts.json) {
-              jsonOut({ changeId: slug, status: 'paused', pausedReason: reason, runId: res.runId, integrationBranch: res.integrationBranch });
-            } else {
-              log.info(`[${slug}] Runner paused at checkpoint (${reason}).`);
-              log.info(`  -> Review progress with \`asdlc status ${slug} --json\`.`);
-              log.info(`  -> Resume the run with \`asdlc apply ${slug}\` (the integration branch and ledger are preserved).`);
-            }
-            process.exitCode = 0;
-            return;
-          }
-
-          if (res.status === 'completed' && !ac.signal.aborted) {
-            if (!opts.json) {
-              log.info(`[${slug}] Running independent review via ${hCfg.reviewHarness}${hCfg.reviewModel ? ` (${hCfg.reviewModel})` : ''}...`);
-            }
-            const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
-            reviewLoopResult = await runReviewFixLoop({
-              implHarness: hCfg.harness,
-              implModel: hCfg.implModel,
-              reviewHarness: hCfg.reviewHarness,
-              reviewModel: hCfg.reviewModel,
-              repoRoot,
-              slug,
-              runId: res.runId,
-              integrationBranch: res.integrationBranch,
-              baseRef: baseBranch,
-              tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
-              signal: ac.signal,
-            });
-            res.review = reviewLoopResult.review;
-            res.reviewFixRounds = reviewLoopResult.rounds;
-          }
-        } finally {
-          process.removeListener('SIGINT', onSig);
-          process.removeListener('SIGTERM', onSig);
-        }
-
-        if (opts.json) {
-          jsonOut(res);
-        } else {
-          log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}${reviewLoopResult ? `, review=${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})` : ''}`);
-          // Track B advisory: surface plan drift for the final PR human review (SDD §3/§7)
-          if (res.status === 'completed') {
-            const topo = resolveTopology({ repoRoot, slug, baseRef: baseBranch, cliMode: opts.mode });
-            if (topo.isSinglePr) {
-              const drift = computePlanDrift(repoRoot, slug);
-              if (drift.tracked) {
-                if (drift.drifted) {
-                  log.warn(renderPlanDriftSummary(drift));
-                } else {
-                  log.info('Track B advisory: tasks.yaml matches the plan snapshot (no drift).');
-                }
-              }
-            }
-          }
-        }
-        const reviewOk = !reviewLoopResult || reviewLoopResult.ok;
-        process.exitCode = res.status === 'completed' && reviewOk ? 0 : 1;
+        process.exitCode = out.exitCode;
         return;
       } catch (err) {
         log.error(err?.message || String(err));

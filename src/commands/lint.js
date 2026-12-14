@@ -97,7 +97,7 @@ function finish(results, { json, changeId, repoRoot, startTime, iteration }) {
 
     if (process.env.GITHUB_STEP_SUMMARY) {
       const tableRows = results.map((r) => {
-        const icon = { pass: '✅ PASS', fail: '❌ FAIL', skip: '⏭️ SKIP' }[r.status] || r.status;
+        const icon = { pass: '✅ PASS', fail: '❌ FAIL', warn: '⚠️ WARN', skip: '⏭️ SKIP' }[r.status] || r.status;
         return `| \`${r.name}\` | ${icon} | ${r.detail || ''} |`;
       }).join('\n');
       const verdictBadge = blockers.length === 0 ? '✅ PASS' : '❌ FAIL';
@@ -120,7 +120,7 @@ ${tableRows}
   }
   log.info('');
   for (const r of results) {
-    const badge = { pass: 'PASS', fail: 'FAIL', skip: 'SKIP' }[r.status];
+    const badge = { pass: 'PASS', fail: 'FAIL', warn: 'WARN', skip: 'SKIP' }[r.status] || String(r.status).toUpperCase();
     log.plain(`  [${badge}] ${r.name}`);
     if (r.detail) log.plain(`        ${dim(r.detail)}`);
   }

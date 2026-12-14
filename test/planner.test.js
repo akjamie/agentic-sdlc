@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { newChange } from '../src/commands/new.js';
 import { driveSpecAuthoring, settleClarifications, extractOpenQuestions, generateTasksYamlFromSpecs } from '../src/run/planner.js';
-import { ensureTasksYamlForApply } from '../src/commands/apply.js';
+import { ensureTasksYamlForApply, classifyApplyRoute, runV2ApplyPipeline } from '../src/commands/apply.js';
 import { runLint } from '../src/commands/lint.js';
 import { parseTasksYaml, validateTasksDag } from '../src/run/tasks-schema.js';
 import { parseJsonOutput } from '../src/run/harness.js';
@@ -352,6 +352,77 @@ test('runLint: validates ## Impact envelope at spec stage even when tasks.yaml d
     const noFenceRow = noFence.payload.results.find((r) => r.name === 'Impact envelope');
     assert.ok(noFenceRow && noFenceRow.status === 'warn', 'Impact envelope check must warn when yaml fence is missing');
     assert.match(noFenceRow.detail, /yaml/i);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('classifyApplyRoute: routes V1 vs V2 cleanly across Impact and explicitV2 combinations', () => {
+  assert.equal(classifyApplyRoute({ proposalText: '## Why\nLegacy', hasTasksYaml: false, explicitV2: false }).route, 'guard');
+  assert.equal(classifyApplyRoute({ proposalText: '## Impact\n- src/a.js', hasTasksYaml: false, explicitV2: false }).route, 'guard');
+  assert.equal(classifyApplyRoute({ proposalText: '## Impact\n- src/a.js', hasTasksYaml: false, explicitV2: true }).route, 'dag');
+  assert.equal(classifyApplyRoute({ proposalText: '## Impact\n```yaml\npaths:\n  - src/a/**\n```', hasTasksYaml: false, explicitV2: false }).route, 'dag');
+  assert.equal(classifyApplyRoute({ proposalText: '## Why\nLegacy', hasTasksYaml: true, explicitV2: false }).route, 'dag');
+});
+
+test('runV2ApplyPipeline: compiles tasks.yaml, completes DAG, and runs independent review loop without ReferenceError', async () => {
+  const repo = tmpRepo();
+  try {
+    const slug = 'e2e-apply-rev';
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
+    fs.writeFileSync(path.join(repo, 'openspec', 'config.yaml'), 'schema: agentic-repo-change\ntest:\n  runner: "node --test"\n');
+    fs.writeFileSync(path.join(repo, 'src', 'planner-demo', 'app.js'), 'export function ok() { return false; }\n');
+    fs.writeFileSync(path.join(repo, 'test', 'planner-demo', 'base.test.js'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('base', () => assert.equal(1, 1));\n");
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: L1\nstatus: ready_for_impl\n');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n\n## Impact\n\n```yaml\npaths:\n  - src/planner-demo/**\n  - test/planner-demo/**\n```\n');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\nE2E apply review test.\n## ADDED Requirements\n### Requirement: App\nThe system SHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/planner-demo/app.test.js)\n## Test Strategy\nUnit\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'seed change'], { cwd: repo });
+
+    const prep = ensureTasksYamlForApply(repo, slug);
+    assert.equal(prep.ready, true);
+    assert.equal(prep.generated, true);
+
+    const execScript = `
+const fs = require('fs'); const path = require('path'); const { execFileSync } = require('child_process');
+const cwd = process.cwd();
+const prompt = fs.readFileSync(0, 'utf8');
+if (prompt.includes('independent code reviewer') || prompt.includes('verdict')) {
+  console.log(JSON.stringify({ sessionId: 'rev-1', verdict: 'APPROVE', result: 'ok', text: 'verdict: APPROVE' }));
+  process.exit(0);
+}
+fs.mkdirSync(path.join(cwd, 'src', 'planner-demo'), { recursive: true });
+fs.mkdirSync(path.join(cwd, 'test', 'planner-demo'), { recursive: true });
+fs.writeFileSync(path.join(cwd, 'test', 'planner-demo', 'app.test.js'), "import test from 'node:test';\\nimport assert from 'node:assert/strict';\\nimport { ok } from '../../src/planner-demo/app.js';\\ntest('ac1', () => assert.equal(ok(), true));\\n");
+execFileSync('git', ['add', '-A'], { cwd });
+execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'test(T1): red'], { cwd });
+fs.writeFileSync(path.join(cwd, 'src', 'planner-demo', 'app.js'), 'export function ok() { return true; }\\n');
+execFileSync('git', ['add', '-A'], { cwd });
+execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'feat(T1): green'], { cwd });
+console.log(JSON.stringify({ sessionId: 'impl-1', result: 'ok', text: 'done' }));
+`;
+    const adapter = {
+      id: 'mock-apply-e2e',
+      command: process.execPath,
+      useStdin: true,
+      probeArgs: ['-e', 'console.log("fake-apply 2.0.0")'],
+      buildArgs: () => ['-e', execScript],
+      parseOutput: parseJsonOutput,
+    };
+
+    const out = await runV2ApplyPipeline({
+      changeId: slug,
+      repoRoot: repo,
+      slug,
+      tasksYamlPath: prep.path,
+      opts: { protectedBranch: 'main', targetBranch: 'main', runnerMode: 'goal', json: true },
+      adapterOverride: adapter,
+    });
+    assert.equal(out.exitCode, 0);
+    assert.equal(out.res.status, 'completed');
+    assert.equal(out.reviewLoopResult?.review?.verdict, 'APPROVE');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

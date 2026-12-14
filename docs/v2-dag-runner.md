@@ -22,6 +22,8 @@ asdlc config get runner.mode
 Precedence order:
 `--runner-mode` (CLI override) > `ASDLC_RUNNER_MODE` (Env) > `.sdlc/policy.yaml` (`runner.mode`) > `~/.asdlc/config.yaml` (`runner.mode`) > `guided`.
 
+> **V1 vs V2 routing:** Setting `--runner-mode`, `ASDLC_RUNNER_MODE`, or `.sdlc/policy.yaml` `runner.mode` explicitly requires V2 DAG execution (failing with `TASKS_YAML_INVALID` if `proposal.md` lacks a fenced `## Impact` YAML `paths:` block). Global `~/.asdlc/config.yaml` `runner.mode` sets the default pace without breaking legacy V1 changes.
+
 ### Harness & Model Resolution
 - **`runner.harness`** defaults to `opencode` (`agy | claude | codex | opencode`).
 - **`runner.review.harness`** optionally overrides the harness for independent review; if unset, falls back to `runner.harness`.
