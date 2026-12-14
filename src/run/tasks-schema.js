@@ -28,7 +28,7 @@ export function parseImpactPaths(proposalText) {
   const lines = text.split(/\r?\n/);
   const start = lines.findIndex((l) => /^##\s+Impact\s*$/i.test(l));
   if (start < 0) {
-    return { found: false, paths: [], error: 'proposal.md is missing `## Impact` section' };
+    return { found: false, sectionFound: false, paths: [], error: 'proposal.md is missing `## Impact` section' };
   }
 
   const sectionLines = [];
@@ -39,22 +39,22 @@ export function parseImpactPaths(proposalText) {
   const sectionText = sectionLines.join('\n');
   const yamlMatch = sectionText.match(/```ya?ml\s*\r?\n([\s\S]*?)```/i);
   if (!yamlMatch) {
-    return { found: false, paths: [], error: '`## Impact` must contain a ```yaml paths block' };
+    return { found: false, sectionFound: true, paths: [], error: '`## Impact` must contain a ```yaml paths block' };
   }
 
   let parsed;
   try {
     parsed = parseYaml(yamlMatch[1]);
   } catch (err) {
-    return { found: true, paths: [], error: `invalid YAML in \`## Impact\`: ${err.message}` };
+    return { found: true, sectionFound: true, paths: [], error: `invalid YAML in \`## Impact\`: ${err.message}` };
   }
 
   if (!parsed || !Array.isArray(parsed.paths) || parsed.paths.length === 0) {
-    return { found: true, paths: [], error: '`## Impact` YAML block must define a non-empty `paths:` list' };
+    return { found: true, sectionFound: true, paths: [], error: '`## Impact` YAML block must define a non-empty `paths:` list' };
   }
 
   const paths = parsed.paths.map(normalizeRepoRelPath);
-  return { found: true, paths, error: null };
+  return { found: true, sectionFound: true, paths, error: null };
 }
 
 function globStaticPrefix(glob) {

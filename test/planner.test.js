@@ -6,18 +6,22 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { newChange } from '../src/commands/new.js';
 import { driveSpecAuthoring, settleClarifications, extractOpenQuestions, generateTasksYamlFromSpecs } from '../src/run/planner.js';
+import { ensureTasksYamlForApply, classifyApplyRoute, runV2ApplyPipeline } from '../src/commands/apply.js';
+import { runLint } from '../src/commands/lint.js';
 import { parseTasksYaml, validateTasksDag } from '../src/run/tasks-schema.js';
 import { parseJsonOutput } from '../src/run/harness.js';
 
 function tmpRepo() {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-planner-'));
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: repo });
+  execFileSync('git', ['config', 'user.email', 't@x'], { cwd: repo });
   fs.mkdirSync(path.join(repo, 'openspec'), { recursive: true });
   fs.mkdirSync(path.join(repo, 'src', 'planner-demo'), { recursive: true });
   fs.mkdirSync(path.join(repo, 'test', 'planner-demo'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'README.md'), '# test');
   execFileSync('git', ['add', '-A'], { cwd: repo });
-  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'init'], { cwd: repo });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo });
   return repo;
 }
 
@@ -144,13 +148,23 @@ test('driveSpecAuthoring: standalone CLI drives planning harness, collects answe
     const proposal = fs.readFileSync(path.join(cdir, 'proposal.md'), 'utf8');
     assert.match(proposal, /## Impact/);
 
-    // Native tasks.md + .sdd tasks.yaml both exist
+    // `new` focuses on Spec + Impact + native tasks.md; `.sdd/<slug>/tasks.yaml` is compiled at `apply` start.
     assert.equal(fs.existsSync(path.join(cdir, 'tasks.md')), true);
     const tasksYamlPath = path.join(repo, '.sdd', 'changes', slug, 'tasks.yaml');
+    assert.equal(fs.existsSync(tasksYamlPath), false, 'tasks.yaml must not be generated during `new`');
+
+    const prep = ensureTasksYamlForApply(repo, slug);
+    assert.equal(prep.ready, true);
+    assert.equal(prep.generated, true);
     assert.equal(fs.existsSync(tasksYamlPath), true);
     const parsed = parseTasksYaml(fs.readFileSync(tasksYamlPath, 'utf8'));
     assert.equal(parsed.ok, true);
     assert.equal(parsed.doc.tasks.length, 1);
+
+    // Calling ensureTasksYamlForApply again is idempotent.
+    const second = ensureTasksYamlForApply(repo, slug);
+    assert.equal(second.ready, true);
+    assert.equal(second.generated, false);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
@@ -251,6 +265,166 @@ test('driveSpecAuthoring: non-interactive without answers leaves open questions 
     assert.equal(lintCode, 0);
     const clar = fs.readFileSync(path.join(repo, 'openspec', 'changes', slug, 'clarifications.md'), 'utf8');
     assert.doesNotMatch(clar, /\[OPEN\]/); // round 2 settled it
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('ensureTasksYamlForApply: legacy V1 change without ## Impact falls back cleanly; malformed ## Impact throws TASKS_YAML_INVALID', () => {
+  const repo = tmpRepo();
+  try {
+    // 1. Legacy V1 change (ACs present, no ## Impact YAML block)
+    const legacyDir = path.join(repo, 'openspec', 'changes', 'legacy-v1');
+    fs.mkdirSync(path.join(legacyDir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'proposal.md'), '# Proposal\n\n## Why\nLegacy change.\n');
+    fs.writeFileSync(path.join(legacyDir, 'specs', 'core', 'spec.md'), '## Purpose\nLegacy.\n## ADDED Requirements\n### Requirement: Legacy\nThe system SHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/legacy.test.js)\n');
+    const legacyRes = ensureTasksYamlForApply(repo, 'legacy-v1');
+    assert.equal(legacyRes.ready, false);
+    assert.equal(legacyRes.reason, 'no_impact_paths');
+
+    // 2. V2 change with ## Impact present but empty/malformed -> must fail loudly, never silent V1 fallback
+    const badDir = path.join(repo, 'openspec', 'changes', 'bad-impact');
+    fs.mkdirSync(path.join(badDir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(badDir, 'proposal.md'), '# Proposal\n\n## Impact\n\n```yaml\npaths: []\n```\n');
+    fs.writeFileSync(path.join(badDir, 'specs', 'core', 'spec.md'), '## Purpose\nBad impact.\n## ADDED Requirements\n### Requirement: Bad\nThe system SHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/bad.test.js)\n');
+    assert.throws(
+      () => ensureTasksYamlForApply(repo, 'bad-impact'),
+      (err) => err?.code === 'TASKS_YAML_INVALID'
+    );
+
+    // 3. ## Impact heading present WITHOUT fenced yaml block:
+    //    falls back in default V1 mode, but fails loudly when V2 is explicitly required
+    const noFenceDir = path.join(repo, 'openspec', 'changes', 'no-fence-impact');
+    fs.mkdirSync(path.join(noFenceDir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(noFenceDir, 'proposal.md'), '# Proposal\n\n## Impact\n\n- src/core/app.js\n');
+    fs.writeFileSync(path.join(noFenceDir, 'specs', 'core', 'spec.md'), '## Purpose\nNo fence.\n## ADDED Requirements\n### Requirement: NoFence\nThe system SHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/bad.test.js)\n');
+    const noFenceV1 = ensureTasksYamlForApply(repo, 'no-fence-impact');
+    assert.equal(noFenceV1.ready, false);
+    assert.throws(
+      () => ensureTasksYamlForApply(repo, 'no-fence-impact', { requireV2: true }),
+      (err) => err?.code === 'TASKS_YAML_INVALID'
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('runLint: validates ## Impact envelope at spec stage even when tasks.yaml does not exist yet', () => {
+  const repo = tmpRepo();
+  try {
+    const captureLintJson = (s) => {
+      let out = '';
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (chunk, ...rest) => {
+        out += String(chunk);
+        return true;
+      };
+      try {
+        const code = runLint(s, { repoRoot: repo, json: true });
+        return { code, payload: JSON.parse(out) };
+      } finally {
+        process.stdout.write = origWrite;
+      }
+    };
+
+    const slug = newChange('validate impact envelope early', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'impact-lint',
+      standaloneDrive: true,
+    });
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, 'clarifications.md'), '# Clarifications\n\n## Settled decisions\n- ok\n\n## Open questions\n<!-- none -->\n');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n\n## Impact\n\n```yaml\npaths:\n  - src/**\n```\n');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\nValidates impact envelope even before tasks.yaml exists.\n## ADDED Requirements\n### Requirement: Impact\nThe system SHALL validate impact.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/impact/app.test.js)\n## Test Strategy\nUnit\n');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '# Tasks\n\n- [ ] T1 [IMPL] work\n');
+
+    // Broad glob `src/**` must fail the specific Impact envelope check before apply
+    const broad = captureLintJson(slug);
+    assert.equal(broad.code, 1, 'broad glob src/** in ## Impact must fail lint before apply');
+    const envRow = broad.payload.results.find((r) => r.name === 'Impact envelope');
+    assert.ok(envRow && envRow.status === 'fail', 'Impact envelope check must fail');
+    assert.match(envRow.detail, /src\/\*\*/);
+
+    // Sibling case: ## Impact heading present WITHOUT a fenced yaml block surfaces a warning on Impact envelope (V1 compat)
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n\n## Impact\n\n- src/impact/app.js\n');
+    const noFence = captureLintJson(slug);
+    assert.equal(noFence.code, 0, 'V1 ## Impact without yaml fence remains backward-compatible');
+    const noFenceRow = noFence.payload.results.find((r) => r.name === 'Impact envelope');
+    assert.ok(noFenceRow && noFenceRow.status === 'warn', 'Impact envelope check must warn when yaml fence is missing');
+    assert.match(noFenceRow.detail, /yaml/i);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('classifyApplyRoute: routes V1 vs V2 cleanly across Impact and explicitV2 combinations', () => {
+  assert.equal(classifyApplyRoute({ proposalText: '## Why\nLegacy', hasTasksYaml: false, explicitV2: false }).route, 'guard');
+  assert.equal(classifyApplyRoute({ proposalText: '## Impact\n- src/a.js', hasTasksYaml: false, explicitV2: false }).route, 'guard');
+  assert.equal(classifyApplyRoute({ proposalText: '## Impact\n- src/a.js', hasTasksYaml: false, explicitV2: true }).route, 'dag');
+  assert.equal(classifyApplyRoute({ proposalText: '## Impact\n```yaml\npaths:\n  - src/a/**\n```', hasTasksYaml: false, explicitV2: false }).route, 'dag');
+  assert.equal(classifyApplyRoute({ proposalText: '## Why\nLegacy', hasTasksYaml: true, explicitV2: false }).route, 'dag');
+});
+
+test('runV2ApplyPipeline: compiles tasks.yaml, completes DAG, and runs independent review loop without ReferenceError', async () => {
+  const repo = tmpRepo();
+  try {
+    const slug = 'e2e-apply-rev';
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
+    fs.writeFileSync(path.join(repo, 'openspec', 'config.yaml'), 'schema: agentic-repo-change\ntest:\n  runner: "node --test"\n');
+    fs.writeFileSync(path.join(repo, 'src', 'planner-demo', 'app.js'), 'export function ok() { return false; }\n');
+    fs.writeFileSync(path.join(repo, 'test', 'planner-demo', 'base.test.js'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('base', () => assert.equal(1, 1));\n");
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: L1\nstatus: ready_for_impl\n');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n\n## Impact\n\n```yaml\npaths:\n  - src/planner-demo/**\n  - test/planner-demo/**\n```\n');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\nE2E apply review test.\n## ADDED Requirements\n### Requirement: App\nThe system SHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/planner-demo/app.test.js)\n## Test Strategy\nUnit\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'seed change'], { cwd: repo });
+
+    const prep = ensureTasksYamlForApply(repo, slug);
+    assert.equal(prep.ready, true);
+    assert.equal(prep.generated, true);
+
+    const execScript = `
+const fs = require('fs'); const path = require('path'); const { execFileSync } = require('child_process');
+const cwd = process.cwd();
+const prompt = fs.readFileSync(0, 'utf8');
+if (prompt.includes('independent code reviewer') || prompt.includes('verdict')) {
+  console.log(JSON.stringify({ sessionId: 'rev-1', verdict: 'APPROVE', result: 'ok', text: 'verdict: APPROVE' }));
+  process.exit(0);
+}
+fs.mkdirSync(path.join(cwd, 'src', 'planner-demo'), { recursive: true });
+fs.mkdirSync(path.join(cwd, 'test', 'planner-demo'), { recursive: true });
+fs.writeFileSync(path.join(cwd, 'test', 'planner-demo', 'app.test.js'), "import test from 'node:test';\\nimport assert from 'node:assert/strict';\\nimport { ok } from '../../src/planner-demo/app.js';\\ntest('ac1', () => assert.equal(ok(), true));\\n");
+execFileSync('git', ['add', '-A'], { cwd });
+execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'test(T1): red'], { cwd });
+fs.writeFileSync(path.join(cwd, 'src', 'planner-demo', 'app.js'), 'export function ok() { return true; }\\n');
+execFileSync('git', ['add', '-A'], { cwd });
+execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'feat(T1): green'], { cwd });
+console.log(JSON.stringify({ sessionId: 'impl-1', result: 'ok', text: 'done' }));
+`;
+    const adapter = {
+      id: 'mock-apply-e2e',
+      command: process.execPath,
+      useStdin: true,
+      probeArgs: ['-e', 'console.log("fake-apply 2.0.0")'],
+      buildArgs: () => ['-e', execScript],
+      parseOutput: parseJsonOutput,
+    };
+
+    const out = await runV2ApplyPipeline({
+      changeId: slug,
+      repoRoot: repo,
+      slug,
+      tasksYamlPath: prep.path,
+      opts: { protectedBranch: 'main', targetBranch: 'main', runnerMode: 'goal', json: true },
+      adapterOverride: adapter,
+    });
+    assert.equal(out.exitCode, 0);
+    assert.equal(out.res.status, 'completed');
+    assert.equal(out.reviewLoopResult?.review?.verdict, 'APPROVE');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

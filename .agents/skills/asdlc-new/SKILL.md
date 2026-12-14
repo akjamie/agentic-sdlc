@@ -101,6 +101,7 @@ Once `## Open questions` in `clarifications.md` is empty, author the change docu
 
 1. **`proposal.md`**:
    - Sections: `## Why`, `## What Changes`, `## Capabilities`, `## Impact`, `## Out of Scope`, `## Dependencies & Assumptions`.
+   - `## Impact` **MUST** include a fenced ````yaml` `paths:` block listing repo-relative scope globs (avoid broad single-segment globs like `**` or `src/**`) — `asdlc lint` validates this envelope and `asdlc apply` compiles `.sdd/changes/<SLUG>/tasks.yaml` from it at implementation start (do not pre-create `.sdd/` during `new`).
    - 1-2 pages maximum. Focus on **WHY**, not code implementation details.
 
 2. **`design.md` (Technical Design Document - Mandatory for UI & Complex Systems)**:

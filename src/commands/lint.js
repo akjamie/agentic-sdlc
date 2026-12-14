@@ -97,7 +97,7 @@ function finish(results, { json, changeId, repoRoot, startTime, iteration }) {
 
     if (process.env.GITHUB_STEP_SUMMARY) {
       const tableRows = results.map((r) => {
-        const icon = { pass: '✅ PASS', fail: '❌ FAIL', skip: '⏭️ SKIP' }[r.status] || r.status;
+        const icon = { pass: '✅ PASS', fail: '❌ FAIL', warn: '⚠️ WARN', skip: '⏭️ SKIP' }[r.status] || r.status;
         return `| \`${r.name}\` | ${icon} | ${r.detail || ''} |`;
       }).join('\n');
       const verdictBadge = blockers.length === 0 ? '✅ PASS' : '❌ FAIL';
@@ -120,7 +120,7 @@ ${tableRows}
   }
   log.info('');
   for (const r of results) {
-    const badge = { pass: 'PASS', fail: 'FAIL', skip: 'SKIP' }[r.status];
+    const badge = { pass: 'PASS', fail: 'FAIL', warn: 'WARN', skip: 'SKIP' }[r.status] || String(r.status).toUpperCase();
     log.plain(`  [${badge}] ${r.name}`);
     if (r.detail) log.plain(`        ${dim(r.detail)}`);
   }
@@ -255,11 +255,12 @@ export function runLint(changeId, opts = {}) {
   add('BDD + acceptance criteria', blockers === 0 ? 'pass' : 'fail', bddDetail);
 
   const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
-  if (exists(tasksYamlPath)) {
+  const hasTasksYaml = exists(tasksYamlPath);
+  const impact = parseImpactPaths(proposalText);
+  if (hasTasksYaml || impact.found) {
     const specAcs = specFiles.flatMap((file) =>
       parseSpecAcceptanceCriteria(readText(path.join(cdir, 'specs', file)))
     );
-    const impact = parseImpactPaths(proposalText);
     const policy = loadPolicy(repoRoot);
     if (!impact.found || impact.error) {
       add('Impact envelope', 'fail', impact.error || 'missing Impact YAML paths block');
@@ -272,16 +273,20 @@ export function runLint(changeId, opts = {}) {
       add('Impact envelope', envCheck.ok ? 'pass' : 'fail', envCheck.ok ? `${impact.paths.length} path(s)` : envCheck.errors.join('; '));
     }
 
-    const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
-    if (!parsedTasks.ok) {
-      add('tasks.yaml DAG', 'fail', parsedTasks.errors.join('; '));
-    } else {
-      const dagCheck = validateTasksDag(parsedTasks.doc, {
-        specAcs,
-        impactPaths: impact.found && !impact.error ? impact.paths : [],
-      });
-      add('tasks.yaml DAG', dagCheck.ok ? 'pass' : 'fail', dagCheck.ok ? `${parsedTasks.doc.tasks.length} task(s)` : dagCheck.errors.join('; '));
+    if (hasTasksYaml) {
+      const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
+      if (!parsedTasks.ok) {
+        add('tasks.yaml DAG', 'fail', parsedTasks.errors.join('; '));
+      } else {
+        const dagCheck = validateTasksDag(parsedTasks.doc, {
+          specAcs,
+          impactPaths: impact.found && !impact.error ? impact.paths : [],
+        });
+        add('tasks.yaml DAG', dagCheck.ok ? 'pass' : 'fail', dagCheck.ok ? `${parsedTasks.doc.tasks.length} task(s)` : dagCheck.errors.join('; '));
+      }
     }
+  } else if (impact.sectionFound) {
+    add('Impact envelope', 'warn', '## Impact has no fenced ```yaml paths: block (V1 legacy mode; V2 DAG runner requires yaml paths:)');
   }
 
   if (opts.genTasks && blockers === 0) {
