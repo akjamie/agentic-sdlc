@@ -65,6 +65,32 @@ function globStaticPrefix(glob) {
   return prefix;
 }
 
+function isGreenfieldRepo(repoRoot) {
+  try {
+    const ignored = new Set(['openspec', 'graphify-out', 'node_modules']);
+    const entries = fs.readdirSync(repoRoot, { withFileTypes: true });
+    for (const ent of entries) {
+      if (ent.name.startsWith('.') || ignored.has(ent.name)) continue;
+      if (ent.isDirectory()) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasExistingAncestorDir(repoRoot, fullPrefix) {
+  const rootResolved = path.resolve(repoRoot);
+  let cur = path.resolve(fullPrefix);
+  while (cur.length > rootResolved.length && cur.startsWith(rootResolved + path.sep)) {
+    if (fs.existsSync(cur)) return true;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
 /**
  * Validate Impact envelope paths against syntax, broad-glob policy, parent dir existence,
  * and spec (test: <path>) coverage.
@@ -76,6 +102,7 @@ export function validateImpactEnvelope(paths, { repoRoot = null, policy = null, 
   }
 
   const allowedBroad = new Set((policy?.impact?.allow_broad_globs || []).map(normalizeRepoRelPath));
+  const greenfield = repoRoot ? isGreenfieldRepo(repoRoot) : false;
 
   for (const raw of paths) {
     const p = normalizeRepoRelPath(raw);
@@ -96,12 +123,14 @@ export function validateImpactEnvelope(paths, { repoRoot = null, policy = null, 
       continue;
     }
 
-    if (repoRoot) {
+    if (repoRoot && !greenfield) {
       const staticPrefix = globStaticPrefix(p);
       if (staticPrefix) {
         const fullPrefix = path.resolve(repoRoot, staticPrefix);
-        const parentDir = path.dirname(fullPrefix);
-        if (!fs.existsSync(fullPrefix) && !fs.existsSync(parentDir)) {
+        // Allow nested new subdirectories under an existing top-level directory (e.g. docs/milestones/x.md)
+        // or dot-directories (e.g. .github/workflows/ci.yml), while catching typos at the top level.
+        const topSeg = staticPrefix.split('/')[0];
+        if (!topSeg.startsWith('.') && !hasExistingAncestorDir(repoRoot, fullPrefix)) {
           errors.push(`Impact path '${p}' does not reside under an existing parent directory`);
         }
       }

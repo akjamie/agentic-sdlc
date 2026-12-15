@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { exists, readText, writeText, ensureDir, walkFiles } from '../lib/fs.js';
@@ -214,7 +215,21 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
     : '';
   const designSeeded = exists(path.join(cdir, 'design.md'));
   const planTimeoutMs = Number(opts.planTimeoutMs) || 600000;
-  const heartbeatMs = Number(opts.heartbeatMs) || 15000;
+  const idleHeartbeatMs = Number(opts.heartbeatMs) || 30000;
+
+  const snapshotChangeFiles = () => {
+    const snap = new Map();
+    if (!exists(cdir)) return snap;
+    for (const rel of walkFiles(cdir)) {
+      if (!rel.endsWith('.md') && !rel.endsWith('.yaml')) continue;
+      if (rel.startsWith('intake/')) continue;
+      try {
+        const st = fs.statSync(path.join(cdir, rel));
+        snap.set(rel, { sig: `${st.size}:${Math.trunc(st.mtimeMs)}`, size: st.size });
+      } catch { /* ignore */ }
+    }
+    return snap;
+  };
 
   log.info(`[standalone] Driving planning harness '${hCfg.harness}'${hCfg.implModel ? ` (model: ${hCfg.implModel})` : ''} to author the spec for '${slug}'...`);
   if (intakeNote) {
@@ -232,13 +247,34 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
     });
     const roundLogPath = path.join(sddRunDir(repoRoot, slug, 'plan'), `round-${round}.log`);
     log.info(`[standalone] round ${round}/${maxRounds}: invoking '${hCfg.harness}' (timeout: ${Math.round(planTimeoutMs / 1000)}s)...`);
-    log.info(`[standalone]   log: ${path.relative(repoRoot, roundLogPath)}`);
+    log.info(`[standalone]   live log: ${path.relative(repoRoot, roundLogPath)}`);
     const startedAt = Date.now();
-    const hb = setInterval(() => {
-      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
-      log.info(`[standalone] still waiting on '${hCfg.harness}' (round ${round}/${maxRounds}, ${elapsedSec}s elapsed)...`);
-    }, heartbeatMs);
-    hb.unref?.();
+    let lastActivityAt = startedAt;
+    let lastIdleLogAt = startedAt;
+    let prevSnap = snapshotChangeFiles();
+
+    const monitor = setInterval(() => {
+      const now = Date.now();
+      const curSnap = snapshotChangeFiles();
+      for (const [rel, info] of curSnap.entries()) {
+        const prev = prevSnap.get(rel);
+        if (!prev || prev.sig !== info.sig) {
+          const kb = (info.size / 1024).toFixed(1);
+          log.info(`  ▸ ${prev ? 'updated' : 'created'} ${rel} (${kb} KB)`);
+          lastActivityAt = now;
+        }
+      }
+      prevSnap = curSnap;
+
+      const idleMs = now - lastActivityAt;
+      if (idleMs >= idleHeartbeatMs && (now - lastIdleLogAt) >= idleHeartbeatMs) {
+        const idleSec = Math.round(idleMs / 1000);
+        const totalSec = Math.round((now - startedAt) / 1000);
+        log.info(`  ⏳ waiting on '${hCfg.harness}' (idle ${idleSec}s, total ${totalSec}s)...`);
+        lastIdleLogAt = now;
+      }
+    }, 2000);
+    monitor.unref?.();
     try {
       await invokeHarness({
         harness: hCfg.harness,
@@ -250,9 +286,11 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
         allowAutoApprove,
         logPath: roundLogPath,
         adapterOverride: opts.adapterOverride,
+        onStdout: () => { lastActivityAt = Date.now(); },
+        onStderr: () => { lastActivityAt = Date.now(); },
       });
     } finally {
-      clearInterval(hb);
+      clearInterval(monitor);
     }
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
     log.ok(`[standalone] round ${round}/${maxRounds} harness completed in ${elapsedSec}s`);

@@ -331,12 +331,26 @@ export async function invokeHarness({
   logPath = null,
   allowAutoApprove = true,
   adapterOverride = null,
+  onStdout = null,
+  onStderr = null,
 }) {
   const adapter = adapterOverride || getHarnessAdapter(harness);
   const safeModel = validateModelName(model);
   const args = adapter.buildArgs({ prompt, model: safeModel, role, allowAutoApprove });
   const input = adapter.useStdin ? prompt : null;
   const useShell = process.platform === 'win32' && !path.isAbsolute(adapter.command) && adapter.command !== 'agy';
+
+  if (logPath) {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    const header = [
+      `harness: ${adapter.id}`,
+      `role: ${role}`,
+      `model: ${safeModel || '(default)'}`,
+      `startedAt: ${new Date().toISOString()}`,
+      '--- LIVE OUTPUT ---',
+    ].join('\n');
+    fs.writeFileSync(logPath, `${header}\n`, 'utf8');
+  }
 
   const res = await spawnSupervised(adapter.command, args, {
     cwd,
@@ -345,27 +359,33 @@ export async function invokeHarness({
     signal,
     input,
     shell: useShell,
+    onStdout: (chunk) => {
+      if (logPath) {
+        try { fs.appendFileSync(logPath, redactSecrets(chunk), 'utf8'); } catch { /* ignore */ }
+      }
+      if (onStdout) onStdout(chunk);
+    },
+    onStderr: (chunk) => {
+      if (logPath) {
+        try { fs.appendFileSync(logPath, `[stderr] ${redactSecrets(chunk)}`, 'utf8'); } catch { /* ignore */ }
+      }
+      if (onStderr) onStderr(chunk);
+    },
   });
 
   const parsed = adapter.parseOutput ? adapter.parseOutput(res.stdout) : parseJsonOutput(res.stdout);
 
   if (logPath) {
-    fs.mkdirSync(path.dirname(logPath), { recursive: true });
-    const logContent = [
-      `harness: ${adapter.id}`,
-      `role: ${role}`,
-      `model: ${safeModel || '(default)'}`,
+    const summary = [
+      '',
+      '--- SUMMARY ---',
       `exitCode: ${res.exitCode}`,
       `timedOut: ${res.timedOut}`,
       `aborted: ${res.aborted}`,
       `durationMs: ${res.durationMs}`,
       `sessionId: ${parsed.sessionId || 'none'}`,
-      '--- STDOUT ---',
-      redactSecrets(res.stdout),
-      '--- STDERR ---',
-      redactSecrets(res.stderr),
     ].join('\n');
-    fs.writeFileSync(logPath, `${logContent}\n`, 'utf8');
+    try { fs.appendFileSync(logPath, `${summary}\n`, 'utf8'); } catch { /* ignore */ }
   }
 
   if (res.aborted) {
