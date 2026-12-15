@@ -413,16 +413,18 @@ export function applyGuard(changeId, opts = {}) {
     printTriageThreads(triage, prRef);
   }
 
-  if (isAutoPr) {
-    log.info(`Auto-PR delegation: ENABLED (agent is authorized to open Implementation PR once tasks & verify pass).`);
-  } else {
-    log.info(`Auto-PR delegation: DISABLED (local-only mode; run \`asdlc pr\` when ready to submit).`);
-  }
-  log.info(`Ready for implementation. Follow task-level TDD loop in tasks.md.`);
-  if (!opts.json) {
-    const taskCount = parseTaskItems(readText(tasksPath)).length;
-    if (taskCount > 0) {
-      log.info(`[TODO SYNC REQUIRED] Run \`asdlc status ${slug} --json\` and mirror its ${taskCount} \`.tasks\` to your host Todo tool (todowrite / TodoWrite / update_plan / update_steps); re-sync if Converge adds tasks.`);
+  if (!opts.v2Dag) {
+    if (isAutoPr) {
+      log.info(`Auto-PR delegation: ENABLED (agent is authorized to open Implementation PR once tasks & verify pass).`);
+    } else {
+      log.info(`Auto-PR delegation: DISABLED (local-only mode; run \`asdlc pr\` when ready to submit).`);
+    }
+    log.info(`Ready for implementation. Follow task-level TDD loop in tasks.md.`);
+    if (!opts.json) {
+      const taskCount = parseTaskItems(readText(tasksPath)).length;
+      if (taskCount > 0) {
+        log.info(`[TODO SYNC REQUIRED] Run \`asdlc status ${slug} --json\` and mirror its ${taskCount} \`.tasks\` to your host Todo tool (todowrite / TodoWrite / update_plan / update_steps); re-sync if Converge adds tasks.`);
+      }
     }
   }
   return 0;
@@ -707,7 +709,7 @@ export function register(program) {
           });
         }
 
-        const guardCode = applyGuard(changeId, opts);
+        const guardCode = applyGuard(changeId, { ...opts, v2Dag: true });
         if (guardCode !== 0) {
           process.exitCode = guardCode;
           return;
