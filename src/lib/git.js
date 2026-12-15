@@ -125,7 +125,7 @@ export function getBatchGitFiles(cwd = process.cwd(), ref = 'HEAD', filePaths = 
 }
 
 export function resolveDefaultBranch(repoRoot) {
-  for (const candidate of ['origin/main', 'origin/master', 'main', 'master']) {
+  for (const candidate of ['origin/main', 'origin/master', 'main', 'master', 'HEAD']) {
     const existsRef = git(['rev-parse', '--verify', candidate], repoRoot, { allowFail: true });
     if (existsRef) return candidate;
   }

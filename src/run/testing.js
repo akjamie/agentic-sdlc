@@ -9,16 +9,38 @@ import { fail } from '../lib/errors.js';
 import { acquireSlot, releaseLock } from './locks.js';
 import { spawnSupervised } from './process.js';
 
-const COMPILE_OR_ENV_RE = /\b(SyntaxError|ReferenceError|ERR_MODULE_NOT_FOUND|Cannot find module|Cannot find package|error TS\d+|Compilation failed|ENOENT|EACCES)\b/;
+const COMPILE_OR_ENV_RE = /\b(SyntaxError|ReferenceError|Cannot find package|error TS\d+|Compilation failed|EACCES)\b/;
+const ENV_SPAWN_RE = /\b(ERR_MODULE_NOT_FOUND|Cannot find module|ENOENT|EACCES)\b/;
 
 function sha256(text) {
   return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
 }
 
+function detectGreenfieldAllowlistedTest(worktreePath) {
+  if (!worktreePath || !fs.existsSync(worktreePath)) return null;
+  if (fs.existsSync(path.join(worktreePath, 'pom.xml'))) return 'mvn test';
+  if (fs.existsSync(path.join(worktreePath, 'go.mod'))) return 'go test ./...';
+  if (fs.existsSync(path.join(worktreePath, 'Cargo.toml'))) return 'cargo test';
+  if (
+    fs.existsSync(path.join(worktreePath, 'pyproject.toml'))
+    || fs.existsSync(path.join(worktreePath, 'pytest.ini'))
+    || fs.existsSync(path.join(worktreePath, 'requirements.txt'))
+  ) {
+    return 'pytest';
+  }
+  const hasTestDir = fs.existsSync(path.join(worktreePath, 'test')) || fs.existsSync(path.join(worktreePath, 'tests'));
+  if (hasTestDir || fs.existsSync(path.join(worktreePath, 'package.json'))) {
+    return 'node --test';
+  }
+  return null;
+}
+
 /**
  * Resolve trusted test command strictly from `baseRef` (never from `--runner` or modified workspace config).
+ * In greenfield repos where `baseRef` has no test runner configured yet, falls back to strictly
+ * allowlisted stack commands detected in `worktreePath`.
  */
-export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD' } = {}) {
+export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD', worktreePath = null } = {}) {
   const pol = loadPolicyFromRef(repoRoot, baseRef);
   if (pol?.test?.runner && typeof pol.test.runner === 'string') {
     const cmd = pol.test.runner.trim();
@@ -46,6 +68,13 @@ export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD' } = {}) {
         return { command: cmd, commandHash: sha256(cmd), source: `${baseRef}:package.json` };
       }
     } catch { /* ignore */ }
+  }
+
+  if (worktreePath) {
+    const allowlisted = detectGreenfieldAllowlistedTest(worktreePath);
+    if (allowlisted) {
+      return { command: allowlisted, commandHash: sha256(allowlisted), source: 'greenfield:allowlisted' };
+    }
   }
 
   fail(`No trusted test runner configured on baseRef '${baseRef}'`, {
@@ -145,7 +174,7 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
       const tapCompileLine = tapLines.some(
         (l) => !/^(?:ok|not ok) \d+/.test(l) && COMPILE_OR_ENV_RE.test(l)
       );
-      if (tapCompileLine || COMPILE_OR_ENV_RE.test(err)) {
+      if (notOkCount === 0 || tapCompileLine || COMPILE_OR_ENV_RE.test(err)) {
         errors = 1;
       }
     }
@@ -195,7 +224,7 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
   }
 
   // Unstructured output: reject missing structured report unless policy explicitly allows exit-code-only
-  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(`${out}\n${err}`);
+  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(`${out}\n${err}`) || ENV_SPAWN_RE.test(`${out}\n${err}`);
   const passed = Boolean(allowUnstructured && exitCode === 0 && !hasCompileOrEnvErr);
   return {
     format: 'unstructured',
@@ -242,7 +271,7 @@ export async function runTrustedTestInWorktree({
 
   const { command, commandHash, source } = commandOverride
     ? { command: commandOverride, commandHash: sha256(commandOverride), source: 'trusted-override' }
-    : resolveTrustedTestCommand(repoRoot, { baseRef });
+    : resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath });
 
   const testSlot = await acquireSlot(repoRoot, 'test', {
     capacity: testSlotCapacity,

@@ -6,6 +6,7 @@ import { requireRepo, toChangeSlug, requireAgentRuntime, jsonOut } from '../lib/
 import { lastCommitTouching, git, resolveDefaultBranch, headSha } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
+import { createApplyTui } from '../lib/tui.js';
 import { isSinglePrLevel, readEffectiveLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
@@ -413,16 +414,18 @@ export function applyGuard(changeId, opts = {}) {
     printTriageThreads(triage, prRef);
   }
 
-  if (isAutoPr) {
-    log.info(`Auto-PR delegation: ENABLED (agent is authorized to open Implementation PR once tasks & verify pass).`);
-  } else {
-    log.info(`Auto-PR delegation: DISABLED (local-only mode; run \`asdlc pr\` when ready to submit).`);
-  }
-  log.info(`Ready for implementation. Follow task-level TDD loop in tasks.md.`);
-  if (!opts.json) {
-    const taskCount = parseTaskItems(readText(tasksPath)).length;
-    if (taskCount > 0) {
-      log.info(`[TODO SYNC REQUIRED] Run \`asdlc status ${slug} --json\` and mirror its ${taskCount} \`.tasks\` to your host Todo tool (todowrite / TodoWrite / update_plan / update_steps); re-sync if Converge adds tasks.`);
+  if (!opts.v2Dag) {
+    if (isAutoPr) {
+      log.info(`Auto-PR delegation: ENABLED (agent is authorized to open Implementation PR once tasks & verify pass).`);
+    } else {
+      log.info(`Auto-PR delegation: DISABLED (local-only mode; run \`asdlc pr\` when ready to submit).`);
+    }
+    log.info(`Ready for implementation. Follow task-level TDD loop in tasks.md.`);
+    if (!opts.json) {
+      const taskCount = parseTaskItems(readText(tasksPath)).length;
+      if (taskCount > 0) {
+        log.info(`[TODO SYNC REQUIRED] Run \`asdlc status ${slug} --json\` and mirror its ${taskCount} \`.tasks\` to your host Todo tool (todowrite / TodoWrite / update_plan / update_steps); re-sync if Converge adds tasks.`);
+      }
     }
   }
   return 0;
@@ -494,7 +497,16 @@ export async function runV2ApplyPipeline({
   opts = {},
   adapterOverride = null,
 } = {}) {
-  const baseBranch = opts.targetBranch ?? opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
+  if (!headSha(repoRoot)) {
+    fail('Git repository has no commits on HEAD (cannot create V2 integration branch/worktrees)', {
+      code: 'GIT_NO_HEAD',
+      hint: 'Run `asdlc init` (or `git init && git add -A && git commit -m "init"`) first.',
+    });
+  }
+  const rawBase = opts.targetBranch ?? opts.protectedBranch;
+  const baseBranch = (rawBase && git(['rev-parse', '--verify', rawBase], repoRoot, { allowFail: true }))
+    ? rawBase
+    : resolveDefaultBranch(repoRoot);
   const hCfg = resolveHarnessConfig({
     cliHarness: opts.harness,
     cliReviewHarness: opts.reviewHarness,
@@ -522,17 +534,61 @@ export async function runV2ApplyPipeline({
   }
 
   const levelInfo = readEffectiveLevel(repoRoot, slug, { baseRef: baseBranch });
+  let confidence = null;
+  let mandatoryHumanReview = false;
+  try {
+    let latest = loadLatestAssessment(repoRoot, slug);
+    const proposalPath = path.join(changeDir(repoRoot, slug), 'proposal.md');
+    if ((!latest || latest.risk?.confidence === 'low') && exists(proposalPath)) {
+      try {
+        const refreshed = await assess({
+          repoRoot,
+          changeId: slug,
+          stage: 'spec',
+          baseRef: baseBranch,
+        });
+        if (refreshed?.risk?.confidence) {
+          latest = refreshed;
+        }
+      } catch { /* keep previous assessment if refresh fails */ }
+    }
+    if (latest) {
+      confidence = latest.risk?.confidence || null;
+      mandatoryHumanReview = Boolean(latest.governance?.mandatory_human_review);
+    }
+  } catch { /* ignore */ }
   const runnerMode = resolveRunnerMode({
     cliMode: opts.runnerMode,
     repoRoot,
     baseRef: baseBranch,
     riskLevel: levelInfo?.effectiveLevel || null,
-    confidence: levelInfo?.confidence || null,
-    mandatoryHumanReview: Boolean(levelInfo?.mandatoryHumanReview),
+    confidence,
+    mandatoryHumanReview,
   });
   const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
   const integrationEvery = pol?.runner?.integration_every ?? 1;
   const testSlots = pol?.runner?.test_slots ?? 1;
+
+  const parsedTasksForTui = parseTasksYaml(readText(tasksYamlPath));
+  const tasksDocForTui = parsedTasksForTui.ok ? parsedTasksForTui.doc : null;
+  let initialStateForTui = null;
+  if (tasksDocForTui) {
+    try {
+      initialStateForTui = deriveState(loadLedger(repoRoot, slug), tasksDocForTui);
+    } catch { /* ignore */ }
+  }
+  const tui = createApplyTui({
+    slug,
+    level: levelInfo?.effectiveLevel || '',
+    runnerMode,
+    harness: hCfg.harness,
+    model: hCfg.implModel,
+    tasksDoc: tasksDocForTui,
+    initialState: initialStateForTui,
+  });
+  if (!opts.json) {
+    tui.printBanner();
+  }
 
   const ac = new AbortController();
   let sigCount = 0;
@@ -540,6 +596,9 @@ export async function runV2ApplyPipeline({
     sigCount += 1;
     if (sigCount >= 2) {
       process.exit(130);
+    }
+    if (!opts.json) {
+      tui.printInterrupting();
     }
     ac.abort();
   };
@@ -560,18 +619,20 @@ export async function runV2ApplyPipeline({
       onRiskCheck: runnerMode === 'goal' ? createMidRunRiskCheck(repoRoot, slug, baseBranch) : null,
       integrationTestEvery: integrationEvery,
       testSlotCapacity: testSlots,
+      defaultTimeoutMs: Number(pol?.runner?.task_timeout_ms) || 600000,
       signal: ac.signal,
       onEvent: (ev) => {
         if (opts.json) return;
-        const taskLabel = ev.taskId ? ` [${ev.taskId}]` : '';
-        log.info(`[${slug}]${taskLabel} ${ev.type}${ev.payload?.reason ? ` (${ev.payload.reason})` : ''}`);
+        tui.handleEvent(ev);
       },
       executor: createHarnessExecutor({
         harness: hCfg.harness,
         model: hCfg.implModel,
         repoRoot,
         slug,
+        reuseSession: (opts.concurrency ?? 1) === 1,
         adapterOverride,
+        onProgress: opts.json ? null : (ev) => tui.handleProgress(ev),
       }),
     });
 
@@ -580,9 +641,12 @@ export async function runV2ApplyPipeline({
       if (opts.json) {
         jsonOut({ changeId: slug, status: 'paused', pausedReason: reason, runId: res.runId, integrationBranch: res.integrationBranch });
       } else {
-        log.info(`[${slug}] Runner paused at checkpoint (${reason}).`);
-        log.info(`  -> Review progress with \`asdlc status ${slug} --json\`.`);
-        log.info(`  -> Resume the run with \`asdlc apply ${slug}\` (the integration branch and ledger are preserved).`);
+        tui.printSummary({
+          status: 'paused',
+          pausedReason: reason,
+          durationMs: res.durationMs,
+          state: res.state,
+        });
       }
       return { exitCode: 0, res, reviewLoopResult: null };
     }
@@ -618,7 +682,14 @@ export async function runV2ApplyPipeline({
   if (opts.json) {
     jsonOut(res);
   } else {
-    log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}${reviewLoopResult ? `, review=${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})` : ''}`);
+    tui.printSummary({
+      status: res.status,
+      durationMs: res.durationMs,
+      state: res.state,
+    });
+    if (reviewLoopResult) {
+      log.info(`  review: ${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})`);
+    }
     if (res.status === 'completed') {
       const topo = resolveTopology({ repoRoot, slug, baseRef: baseBranch, cliMode: opts.mode });
       if (topo.isSinglePr) {
@@ -698,7 +769,7 @@ export function register(program) {
           });
         }
 
-        const guardCode = applyGuard(changeId, opts);
+        const guardCode = applyGuard(changeId, { ...opts, v2Dag: true });
         if (guardCode !== 0) {
           process.exitCode = guardCode;
           return;

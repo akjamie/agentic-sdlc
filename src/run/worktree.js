@@ -53,6 +53,15 @@ export function ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef = 'HE
 /**
  * Create an isolated task worktree branched from the current integration HEAD.
  */
+function safeRmDir(targetPath) {
+  if (!targetPath || !fs.existsSync(targetPath)) return;
+  try {
+    fs.rmSync(targetPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    // Best-effort cleanup on Windows when antivirus/child handles briefly hold EPERM/EBUSY
+  }
+}
+
 export function createTaskWorktree(repoRoot, slug, runId, taskId, { fromRef, attempt = 1 } = {}) {
   const intBranch = fromRef || integrationBranchName(slug, runId);
   const branch = taskBranchName(slug, runId, taskId, attempt);
@@ -62,7 +71,7 @@ export function createTaskWorktree(repoRoot, slug, runId, taskId, { fromRef, att
 
   if (fs.existsSync(wtDir)) {
     git(['worktree', 'remove', '--force', wtDir], repoRoot, { allowFail: true });
-    fs.rmSync(wtDir, { recursive: true, force: true });
+    safeRmDir(wtDir);
   }
   git(['branch', '-D', branch], repoRoot, { allowFail: true });
 
@@ -74,7 +83,7 @@ export function createTaskWorktree(repoRoot, slug, runId, taskId, { fromRef, att
 export function removeTaskWorktree(repoRoot, worktreePath, taskBranch = null) {
   if (worktreePath && fs.existsSync(worktreePath)) {
     git(['worktree', 'remove', '--force', worktreePath], repoRoot, { allowFail: true });
-    fs.rmSync(worktreePath, { recursive: true, force: true });
+    safeRmDir(worktreePath);
   }
   if (taskBranch) {
     git(['branch', '-D', taskBranch], repoRoot, { allowFail: true });
@@ -87,9 +96,9 @@ export function cleanupRunWorktrees(repoRoot, slug, runId) {
   for (const entry of fs.readdirSync(root)) {
     const full = path.join(root, entry);
     git(['worktree', 'remove', '--force', full], repoRoot, { allowFail: true });
-    fs.rmSync(full, { recursive: true, force: true });
+    safeRmDir(full);
   }
-  fs.rmSync(root, { recursive: true, force: true });
+  safeRmDir(root);
   git(['worktree', 'prune'], repoRoot, { allowFail: true });
 }
 

@@ -67,7 +67,7 @@ export async function runChangeDag(changeId, opts = {}) {
     baseRef = null,
     mode = 'guided',
     maxIterations = 2,
-    defaultTimeoutMs = 300000,
+    defaultTimeoutMs = 600000,
     lockDir = null,
     slotWaitTimeoutMs = 60000,
     integrationTestEvery = null,
@@ -195,11 +195,12 @@ export async function runChangeDag(changeId, opts = {}) {
     }
 
     // Persist recovery requeues into the ledger so scheduler and status --json agree
+    const RETRYABLE_BLOCK_RE = /^(?:aborted|timeout_|No trusted test runner configured|upstream_dependency_blocked|invalid_red_report:compile_or_env)/;
     const requeuedSet = new Set(rec.downgraded);
     for (const t of Object.values(state.tasks)) {
       if (t.status === 'interrupted') {
         requeuedSet.add(t.id);
-      } else if (t.status === 'blocked' && (t.reason === 'aborted' || /^timeout_/.test(t.reason || ''))) {
+      } else if (t.status === 'blocked' && RETRYABLE_BLOCK_RE.test(t.reason || '')) {
         requeuedSet.add(t.id);
       }
     }
@@ -208,7 +209,7 @@ export async function runChangeDag(changeId, opts = {}) {
       const prevReason = prevTask?.reason || 'recovered_from_previous_run';
       const taskDef = tasksDoc.tasks.find((x) => x.id === tid);
       const iterLimit = taskDef?.maxIterations ?? maxIterations;
-      const countsAgainstBudget = /^(?:integration_test_failed|timeout_)/.test(prevReason);
+      const countsAgainstBudget = /^(?:integration_test_failed|timeout_|invalid_red_report:)/.test(prevReason);
       if (countsAgainstBudget && (prevTask?.iterations || 0) >= iterLimit) {
         emit(appendEvent(repoRoot, slug, {
           runId,

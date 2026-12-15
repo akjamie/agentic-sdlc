@@ -43,7 +43,7 @@ export function parseJsonOutput(stdout) {
     const parsed = JSON.parse(trimmed);
     return {
       text: parsed.result || parsed.response || parsed.text || trimmed,
-      sessionId: parsed.session_id || parsed.sessionId || parsed.conversationId || null,
+      sessionId: parsed.session_id || parsed.sessionId || parsed.sessionID || parsed.conversationId || null,
       json: parsed,
     };
   } catch { /* try NDJSON / JSONL stream */ }
@@ -60,8 +60,8 @@ export function parseJsonOutput(stdout) {
       const obj = JSON.parse(l);
       parsedAny = true;
       lastJson = obj;
-      if (obj.session_id || obj.sessionId || obj.conversationId) {
-        sessionId = obj.session_id || obj.sessionId || obj.conversationId;
+      if (obj.session_id || obj.sessionId || obj.sessionID || obj.conversationId) {
+        sessionId = obj.session_id || obj.sessionId || obj.sessionID || obj.conversationId;
       }
       if (obj.result || obj.response || obj.text) {
         textParts.push(obj.result || obj.response || obj.text);
@@ -105,10 +105,13 @@ export const HARNESS_ADAPTERS = {
     command: 'claude',
     probeArgs: ['--version'],
     useStdin: true,
-    buildArgs({ model, role, allowAutoApprove = true }) {
+    buildArgs({ model, role, allowAutoApprove = true, sessionId = null }) {
       const args = ['-p', '--output-format', 'json'];
       if (role !== 'review' && allowAutoApprove) {
         args.push('--dangerously-skip-permissions');
+      }
+      if (role !== 'review' && sessionId) {
+        args.push('--resume', sessionId);
       }
       if (model) args.push('--model', model);
       return args;
@@ -137,10 +140,11 @@ export const HARNESS_ADAPTERS = {
     command: 'opencode',
     probeArgs: ['--version'],
     useStdin: true,
-    buildArgs({ model, role, allowAutoApprove = true }) {
+    buildArgs({ model, role, allowAutoApprove = true, sessionId = null }) {
       const args = ['run'];
       if (role !== 'review' && allowAutoApprove) args.push('--auto');
       args.push('--format', 'json');
+      if (role !== 'review' && sessionId) args.push('--session', sessionId);
       if (model) args.push('--model', model);
       return args;
     },
@@ -330,13 +334,14 @@ export async function invokeHarness({
   signal = null,
   logPath = null,
   allowAutoApprove = true,
+  sessionId = null,
   adapterOverride = null,
   onStdout = null,
   onStderr = null,
 }) {
   const adapter = adapterOverride || getHarnessAdapter(harness);
   const safeModel = validateModelName(model);
-  const args = adapter.buildArgs({ prompt, model: safeModel, role, allowAutoApprove });
+  const args = adapter.buildArgs({ prompt, model: safeModel, role, allowAutoApprove, sessionId });
   const input = adapter.useStdin ? prompt : null;
   const useShell = process.platform === 'win32' && !path.isAbsolute(adapter.command) && adapter.command !== 'agy';
 
@@ -433,9 +438,11 @@ export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], depe
   lines.push(
     '',
     'Instructions:',
-    '1. Only modify files matching the Allowed Scope above.',
-    '2. Follow TDD: commit failing test first (red), then commit minimal implementation (green) without modifying test files in the green commit.',
-    '3. Do NOT edit openspec/changes/*/proposal.md, specs/**, or tasks.yaml.'
+    `1. STRICTLY implement ONLY the Acceptance Criteria listed above (${(task.ac || []).join(', ') || 'for this task'}). Do NOT implement other tasks' ACs or create unrelated files.`,
+    '2. Only modify or create files matching the Allowed Scope above that are directly required for this task.',
+    '3. Follow TDD: commit failing test first (red), then commit minimal implementation (green) without modifying test files in the green commit.',
+    '4. Do NOT edit openspec/changes/*/proposal.md, specs/**, or tasks.yaml.',
+    '5. Do NOT inspect .asdlc/ or .sdd/ directories (worktrees, run logs, tasks.yaml, or ledger).'
   );
   return lines.join('\n');
 }
@@ -453,8 +460,12 @@ export function createHarnessExecutor({
   testCommandOverride = null,
   allowAutoApprove = null,
   requireRedCommit = null,
+  reuseSession = false,
   adapterOverride = null,
+  onProgress = null,
+  heartbeatMs = 30000,
 }) {
+  let sharedImplSessionId = null;
   return async ({
     task,
     worktreePath,
@@ -473,22 +484,125 @@ export function createHarnessExecutor({
     const logPath = path.join(sddRunDir(repoRoot, slug, effectiveRunId), `${task.id}.log`);
     const prompt = buildTaskPrompt({ slug, task, worktreePath, specSlice, dependencySummary });
 
-    const out = await invokeHarness({
+    const emitProg = (ev) => {
+      if (typeof onProgress === 'function') {
+        try { onProgress(ev); } catch { /* ignore */ }
+      }
+    };
+
+    emitProg({
+      type: 'log_path',
+      taskId: task.id,
+      title: task.title || '',
+      ac: task.ac || [],
+      harness,
+      model,
+      logPath: path.relative(repoRoot, logPath),
+    });
+
+    const snapshotWorktreeFiles = () => {
+      const snap = new Map();
+      const skip = new Set(['.git', 'node_modules', '.asdlc', '.sdd']);
+      const walk = (dir, prefix = '') => {
+        let entries = [];
+        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        for (const ent of entries) {
+          if (skip.has(ent.name)) continue;
+          const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+          const full = path.join(dir, ent.name);
+          if (ent.isDirectory()) {
+            walk(full, rel);
+          } else if (ent.isFile()) {
+            try {
+              const st = fs.statSync(full);
+              snap.set(rel, { sig: `${st.size}:${Math.trunc(st.mtimeMs)}`, size: st.size });
+            } catch { /* ignore */ }
+          }
+        }
+      };
+      walk(worktreePath);
+      return snap;
+    };
+
+    const startedAt = Date.now();
+    let lastActivityAt = startedAt;
+    let lastIdleLogAt = startedAt;
+    let prevSnap = snapshotWorktreeFiles();
+    const monitor = onProgress ? setInterval(() => {
+      const now = Date.now();
+      const curSnap = snapshotWorktreeFiles();
+      for (const [rel, info] of curSnap.entries()) {
+        const prev = prevSnap.get(rel);
+        if (!prev || prev.sig !== info.sig) {
+          emitProg({
+            type: 'file',
+            taskId: task.id,
+            action: prev ? 'updated' : 'created',
+            file: rel,
+            sizeKb: (info.size / 1024).toFixed(1),
+          });
+          lastActivityAt = now;
+        }
+      }
+      prevSnap = curSnap;
+      const idleMs = now - lastActivityAt;
+      if (idleMs >= heartbeatMs && (now - lastIdleLogAt) >= heartbeatMs) {
+        emitProg({
+          type: 'idle',
+          taskId: task.id,
+          harness,
+          idleSec: Math.round(idleMs / 1000),
+          totalSec: Math.round((now - startedAt) / 1000),
+        });
+        lastIdleLogAt = now;
+      }
+    }, 2000) : null;
+    monitor?.unref?.();
+
+    let out;
+    const invokeOnce = (sid) => invokeHarness({
       harness,
       role: 'impl',
       model,
       prompt,
       cwd: worktreePath,
       env,
-      timeoutMs: task.timeoutMs ?? 300000,
+      timeoutMs: task.timeoutMs ?? (Number(pol?.runner?.task_timeout_ms) || 600000),
       signal,
       logPath,
       allowAutoApprove: autoApprove,
+      sessionId: sid,
       adapterOverride,
+      onStdout: () => { lastActivityAt = Date.now(); },
+      onStderr: () => { lastActivityAt = Date.now(); },
     });
+    try {
+      const sidToUse = reuseSession ? sharedImplSessionId : null;
+      try {
+        out = await invokeOnce(sidToUse);
+      } catch (err) {
+        if (sidToUse && !signal?.aborted) {
+          sharedImplSessionId = null;
+          out = await invokeOnce(null);
+        } else {
+          throw err;
+        }
+      }
+      if (reuseSession && out?.sessionId) {
+        sharedImplSessionId = out.sessionId;
+      }
+    } finally {
+      if (monitor) clearInterval(monitor);
+    }
 
     const revListRaw = git(['rev-list', '--reverse', `${baseSha}..HEAD`], worktreePath, { allowFail: true }) || '';
     const commits = revListRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    emitProg({
+      type: 'harness_done',
+      taskId: task.id,
+      durationSec: ((Date.now() - startedAt) / 1000).toFixed(1),
+      commitCount: commits.length,
+    });
     if (commits.length === 0) {
       return { blocked: true, reason: 'harness_produced_no_commits' };
     }

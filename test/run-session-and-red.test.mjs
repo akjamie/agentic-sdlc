@@ -1,0 +1,88 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseStructuredTestReport } from '../src/run/testing.js';
+import { parseJsonOutput, getHarnessAdapter } from '../src/run/harness.js';
+import { resolveRunnerMode } from '../src/lib/config.js';
+
+test('parseTestReport treats ENOENT inside failing node-spec/TAP assertion as valid TDD red', () => {
+  const specOut = [
+    '✖ package.json exists (1.2ms)',
+    '  Error: ENOENT: no such file or directory, open \'package.json\'',
+    'ℹ tests 1',
+    'ℹ pass 0',
+    'ℹ fail 1',
+  ].join('\n');
+  const specReport = parseStructuredTestReport(specOut, '', 1);
+  assert.equal(specReport.isValidRed, true);
+  assert.equal(specReport.errorKind, 'assertion');
+
+  const tapOut = [
+    'TAP version 13',
+    'not ok 1 - package.json exists',
+    '  ---',
+    '  error: ENOENT: no such file or directory',
+    '  ...',
+    '1..1',
+  ].join('\n');
+  const tapReport = parseStructuredTestReport(tapOut, '', 1);
+  assert.equal(tapReport.isValidRed, true);
+  assert.equal(tapReport.errorKind, 'assertion');
+
+  const unstructured = parseStructuredTestReport('', 'spawn opencode ENOENT', 1);
+  assert.equal(unstructured.isValidRed, false);
+  assert.equal(unstructured.errorKind, 'compile_or_env');
+
+  const missingTargetModule = parseStructuredTestReport(
+    '✖ test/skeleton-rules.test.mjs (1.0ms)\n  Error [ERR_MODULE_NOT_FOUND]: Cannot find module \'../scripts/lib/skeleton-rules.mjs\'\nℹ tests 1\nℹ pass 0\nℹ fail 1',
+    '',
+    1
+  );
+  assert.equal(missingTargetModule.isValidRed, true);
+  assert.equal(missingTargetModule.errorKind, 'assertion');
+});
+
+test('parseJsonOutput extracts sessionID and adapters pass sessionId only for non-review role', () => {
+  const ndjson = '{"type":"step_start","sessionID":"ses_abc123"}\n{"type":"text","text":"done"}';
+  const parsed = parseJsonOutput(ndjson);
+  assert.equal(parsed.sessionId, 'ses_abc123');
+
+  const oc = getHarnessAdapter('opencode');
+  assert.deepEqual(
+    oc.buildArgs({ model: 'm1', role: 'impl', allowAutoApprove: true, sessionId: 'ses_abc123' }),
+    ['run', '--auto', '--format', 'json', '--session', 'ses_abc123', '--model', 'm1']
+  );
+  assert.deepEqual(
+    oc.buildArgs({ model: 'm1', role: 'review', allowAutoApprove: true, sessionId: 'ses_abc123' }),
+    ['run', '--format', 'json', '--model', 'm1']
+  );
+
+  const cl = getHarnessAdapter('claude');
+  assert.deepEqual(
+    cl.buildArgs({ model: 'm1', role: 'impl', allowAutoApprove: true, sessionId: 'ses_abc123' }),
+    ['-p', '--output-format', 'json', '--dangerously-skip-permissions', '--resume', 'ses_abc123', '--model', 'm1']
+  );
+  assert.deepEqual(
+    cl.buildArgs({ model: 'm1', role: 'review', allowAutoApprove: true, sessionId: 'ses_abc123' }),
+    ['-p', '--output-format', 'json', '--model', 'm1']
+  );
+});
+
+test('resolveRunnerMode respects goal mode independently of governance risk/confidence', () => {
+  assert.equal(
+    resolveRunnerMode({
+      cliMode: 'goal',
+      riskLevel: 'L3',
+      confidence: 'low',
+      mandatoryHumanReview: true,
+    }),
+    'goal'
+  );
+  assert.equal(
+    resolveRunnerMode({
+      globalConfig: { runner: { mode: 'goal' } },
+      riskLevel: 'L2',
+      confidence: 'low',
+    }),
+    'goal'
+  );
+});

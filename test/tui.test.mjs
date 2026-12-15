@@ -1,0 +1,138 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  formatDuration,
+  humanizeReason,
+  isRetryableBlockReason,
+  summarizeDagTasks,
+  renderDagStatusLines,
+  createApplyTui,
+} from '../src/lib/tui.js';
+
+function makeBufferStream(isTTY = false) {
+  let out = '';
+  return {
+    isTTY,
+    write(chunk) {
+      out += chunk;
+      return true;
+    },
+    text() {
+      return out;
+    },
+  };
+}
+
+test('humanizeReason translates internal codes into readable messages', () => {
+  assert.match(humanizeReason('timeout_600000ms'), /timed out after 600s/);
+  assert.match(humanizeReason('invalid_red_report:compile_or_env'), /compile\/env error/);
+  assert.match(humanizeReason('checkpoint_wave_completed'), /wave checkpoint/);
+  assert.equal(isRetryableBlockReason('timeout_300000ms'), true);
+  assert.equal(isRetryableBlockReason('invalid_red_report:compile_or_env'), true);
+  assert.equal(isRetryableBlockReason('scope_violation'), false);
+  assert.equal(formatDuration(45200), '45.2s');
+  assert.equal(formatDuration(125000), '2m 5s');
+});
+
+test('createApplyTui deduplicates files, caps inline file lines, and prints summary', () => {
+  const stream = makeBufferStream(false);
+  const tasksDoc = {
+    tasks: [
+      { id: 'T1', title: 'Task One', ac: ['AC1'] },
+      { id: 'T2', title: 'Task Two', ac: ['AC2'] },
+    ],
+  };
+  const initialState = {
+    tasks: {
+      T1: { status: 'done' },
+      T2: { status: 'pending' },
+    },
+  };
+  const tui = createApplyTui({
+    slug: 'demo',
+    level: 'L1',
+    runnerMode: 'guided',
+    harness: 'opencode',
+    model: 'deepseek-v4.1-flash',
+    tasksDoc,
+    initialState,
+    stream,
+  });
+
+  tui.printBanner();
+  tui.handleProgress({ type: 'log_path', taskId: 'T2', title: 'Task Two', ac: ['AC2'], logPath: '.sdd/T2.log' });
+  for (let i = 1; i <= 8; i++) {
+    tui.handleProgress({ type: 'file', taskId: 'T2', action: 'created', file: `src/f${i}.js`, sizeKb: '1.0' });
+    tui.handleProgress({ type: 'file', taskId: 'T2', action: 'updated', file: `src/f${i}.js`, sizeKb: '1.1' });
+  }
+  tui.handleProgress({ type: 'harness_done', taskId: 'T2', durationSec: '12.3', commitCount: 2 });
+  tui.handleEvent({ type: 'merged', taskId: 'T2' });
+  tui.printSummary({
+    status: 'completed',
+    durationMs: 15000,
+    state: { tasks: { T1: { status: 'done' }, T2: { status: 'done' } } },
+  });
+
+  const out = stream.text();
+  assert.match(out, /asdlc apply · demo/);
+  assert.match(out, /\[T2\] Task Two \(AC2\)/);
+  assert.match(out, /\+2 more file\(s\)/);
+  assert.match(out, /TDD red → green → merged\s+\[2\/2 done\]/);
+  assert.match(out, /All 2 task\(s\) completed/);
+});
+
+test('renderDagStatusLines formats done, retryable, and pending tasks', () => {
+  const tasksDoc = {
+    tasks: [
+      { id: 'T1', title: 'Init' },
+      { id: 'T2', title: 'Build' },
+      { id: 'T3', title: 'Test' },
+    ],
+  };
+  const dagState = {
+    tasks: {
+      T1: { status: 'done' },
+      T2: { status: 'blocked', reason: 'timeout_300000ms' },
+      T3: { status: 'pending' },
+    },
+  };
+  const s = summarizeDagTasks(tasksDoc, dagState);
+  assert.equal(s.done.length, 1);
+  assert.equal(s.retryable.length, 1);
+  assert.equal(s.pending.length, 1);
+
+  const lines = renderDagStatusLines('demo', tasksDoc, dagState, { stream: makeBufferStream(false) }).join('\n');
+  assert.match(lines, /1\/3 done · 1 retryable · 1 pending/);
+  assert.match(lines, /✓ T1 Init/);
+  assert.match(lines, /↻ T2 Build — timed out after 300s/);
+  assert.match(lines, /○ T3 Test/);
+});
+
+test('createApplyTui renders live Overall parent panel in TTY mode with updating counts', () => {
+  const stream = makeBufferStream(true);
+  const tasksDoc = {
+    tasks: [
+      { id: 'T1', title: 'Task One', ac: ['AC1'] },
+      { id: 'T2', title: 'Task Two', ac: ['AC2'] },
+    ],
+  };
+  const tui = createApplyTui({
+    slug: 'demo',
+    level: 'L1',
+    runnerMode: 'guided',
+    harness: 'opencode',
+    tasksDoc,
+    initialState: { tasks: { T1: { status: 'pending' }, T2: { status: 'pending' } } },
+    stream,
+  });
+
+  tui.printBanner();
+  tui.handleEvent({ type: 'task.started', taskId: 'T1' });
+  tui.handleProgress({ type: 'log_path', taskId: 'T1', title: 'Task One', ac: ['AC1'], logPath: '.sdd/T1.log' });
+  tui.handleEvent({ type: 'merged', taskId: 'T1' });
+  tui.printSummary({ status: 'paused', pausedReason: 'checkpoint_wave_completed', durationMs: 5000, state: { tasks: { T1: { status: 'done' }, T2: { status: 'pending' } } } });
+
+  const out = stream.text();
+  assert.match(out, /Overall \(demo\).*0\/2 done · 1 running · 1 pending/);
+  assert.match(out, /Overall \(demo\).*1\/2 done · 1 pending/);
+});

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { fail } from '../lib/errors.js';
 
 const RETRYABLE_WIN_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
@@ -76,6 +77,35 @@ function buildPayload({ kind, target, runId, ttlMs, pid = process.pid }) {
   };
 }
 
+function isOwnerProcessLikelyNode(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    // EPERM means PID belongs to another/privileged user (e.g., recycled Windows system service)
+    if (err?.code === 'EPERM') return false;
+    return false;
+  }
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      });
+      if (out && !/node(\.exe)?/i.test(out)) return false;
+    } catch { /* fallback to alive */ }
+  }
+  return true;
+}
+
+function isHeartbeatStale(existing) {
+  const hbMs = Date.parse(existing?.heartbeatAt || existing?.createdAt || '');
+  if (!Number.isFinite(hbMs)) return false;
+  const ttl = Number(existing?.ttlMs) || 30000;
+  return (Date.now() - hbMs) > Math.max(ttl * 3, 90000);
+}
+
 function tryReclaimDeadLock(lockPath, existing) {
   if (!existing || typeof existing !== 'object') {
     // Corrupted / empty lock file: only remove if it's older than 2s to avoid racing mid-write
@@ -89,9 +119,12 @@ function tryReclaimDeadLock(lockPath, existing) {
     }
   }
 
-  // Never steal a lock whose owner process is still alive
+  // Never steal a lock whose owner process is still alive, UNLESS heartbeat is stale AND
+  // the PID no longer belongs to a Node process (e.g. Windows recycled PID to a system service).
   if (isProcessAlive(existing.pid)) {
-    return false;
+    if (!(isHeartbeatStale(existing) && !isOwnerProcessLikelyNode(existing.pid))) {
+      return false;
+    }
   }
 
   // Owner process is dead; verify token before unlinking so we don't unlink a newly acquired lock

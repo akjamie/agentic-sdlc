@@ -7,6 +7,7 @@ import { verdictOf } from './lint.js';
 import { countUncheckedTasks } from './verify.js';
 import { parseTaskItems } from '../lib/tdd.js';
 import { log } from '../lib/log.js';
+import { renderDagStatusLines } from '../lib/tui.js';
 import { resolveTopology } from '../lib/level.js';
 import { computeTeamMetrics, renderMetricsDashboard, renderMetricsReportMarkdown } from '../lib/telemetry.js';
 import { changeLockedPaths } from '../lib/policy.js';
@@ -138,6 +139,20 @@ export function statusChange(changeId, opts = {}) {
   for (const [name, ok] of stage) {
     const mark = ok === '~' ? '~' : (ok ? 'x' : ' ');
     log.plain(`  [${mark}] ${name}`);
+  }
+  const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
+  if (exists(tasksYamlPath)) {
+    const parsed = parseTasksYaml(readText(tasksYamlPath));
+    if (parsed.ok) {
+      try {
+        const events = loadLedger(repoRoot, slug);
+        const dagState = deriveState(events, parsed.doc);
+        log.plain('');
+        for (const line of renderDagStatusLines(slug, parsed.doc, dagState)) {
+          log.plain(line);
+        }
+      } catch { /* ignore ledger read errors in human status */ }
+    }
   }
   log.plain('');
   log.plain(`next: ${next}`);
