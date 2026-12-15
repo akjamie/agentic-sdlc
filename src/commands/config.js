@@ -1,4 +1,4 @@
-import { loadGlobalConfig, saveGlobalConfig, validateWorkflowMode, validateRunnerMode, validateHarness } from '../lib/config.js';
+import { loadGlobalConfig, saveGlobalConfig, validateWorkflowMode, validateRunnerMode, validateHarness, validateGitOrg } from '../lib/config.js';
 import { validateLanguage } from '../lib/i18n.js';
 import { log } from '../lib/log.js';
 
@@ -87,6 +87,9 @@ export function register(program) {
         setNested(cfg, key, validated);
       } else if (key === 'language' || key === 'ui.language') {
         const validated = validateLanguage(value);
+        setNested(cfg, key, validated);
+      } else if (key === 'git.org') {
+        const validated = validateGitOrg(value);
         setNested(cfg, key, validated);
       } else {
         setNested(cfg, key, value);

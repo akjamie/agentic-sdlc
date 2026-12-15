@@ -589,6 +589,7 @@ test('PE P2 Nits: verify --json rendering, truth-table bypass prevention, and ta
 import { checkTestWeakening } from '../src/commands/verify.js';
 import { hasUnresolvedClarifications, verdictOf, reviewedShaOf } from '../src/commands/lint.js';
 import { discoverRepoStack, initRepo } from '../src/commands/init.js';
+import { validateGitOrg, resolveGitOrg } from '../src/lib/config.js';
 import { parseTicketSpec, fenceExternalTicketContent, ingestIntakeSources, extractIntakeContext } from '../src/lib/intake.js';
 
 test('WS-6: checkTestWeakening catches deleted test files and newly added skip/disable annotations across languages', () => {
@@ -647,11 +648,33 @@ test('WS-6: discoverRepoStack detects Java Maven/Gradle, Python, Go, Rust, and N
     assert.equal(stack.testCommand, 'mvn test');
 
     initRepo({ repoRoot: javaRepo, openspec: false, graph: false });
+    assert.equal(fs.existsSync(path.join(javaRepo, '.git')), true, 'initRepo must auto-initialize git in greenfield directories');
+    const headSha = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: javaRepo, encoding: 'utf8' }).trim();
+    assert.ok(headSha.length >= 7, 'initRepo must create an initial commit on HEAD for V2 worktrees');
+    const giText = fs.readFileSync(path.join(javaRepo, '.gitignore'), 'utf8');
+    assert.match(giText, /\.asdlc\//);
     const cfgText = fs.readFileSync(path.join(javaRepo, 'openspec', 'config.yaml'), 'utf8');
     assert.match(cfgText, /runner:\s*"mvn test"/);
     const agentsText = fs.readFileSync(path.join(javaRepo, 'AGENTS.md'), 'utf8');
     assert.match(agentsText, /Discovered Stack/);
     assert.match(agentsText, /java\/maven/);
+
+    // git.org validation & resolution precedence
+    assert.equal(validateGitOrg('my-org'), 'my-org');
+    assert.equal(validateGitOrg('company/team'), 'company/team');
+    assert.throws(() => validateGitOrg('https://github.com/org'), /invalid git\.org/);
+    assert.throws(() => validateGitOrg(''), /invalid git\.org/);
+
+    const prevEnv = process.env.ASDLC_GIT_ORG;
+    try {
+      delete process.env.ASDLC_GIT_ORG;
+      assert.equal(resolveGitOrg({ cliOrg: 'cli-org', envOrg: 'env-org', globalConfig: { git: { org: 'cfg-org' } } }), 'cli-org');
+      assert.equal(resolveGitOrg({ envOrg: 'env-org', globalConfig: { git: { org: 'cfg-org' } } }), 'env-org');
+      assert.equal(resolveGitOrg({ globalConfig: { git: { org: 'cfg-org' } } }), 'cfg-org');
+      assert.equal(resolveGitOrg({ globalConfig: {} }), null);
+    } finally {
+      if (prevEnv !== undefined) process.env.ASDLC_GIT_ORG = prevEnv;
+    }
   } finally {
     fs.rmSync(javaRepo, { recursive: true, force: true });
   }

@@ -311,3 +311,37 @@ export function resolveWorkflowMode({
 
   return requestedMode;
 }
+
+const GIT_ORG_RE = /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/;
+
+/**
+ * Validate a GitHub organization or GitLab group/subgroup path for `git.org`.
+ */
+export function validateGitOrg(val) {
+  const s = String(val ?? '').trim();
+  if (!s || !GIT_ORG_RE.test(s) || s.includes('..')) {
+    fail(`invalid git.org '${val}': must be a valid organization or group slug (e.g. 'my-org' or 'group/subgroup')`, {
+      code: 'INVALID_CONFIG',
+      hint: 'Use `asdlc config set git.org <org-name>` without URLs or trailing slashes.',
+    });
+  }
+  return s;
+}
+
+/**
+ * Resolve default remote organization/group for creating new repositories:
+ *   CLI (--org) > Env (ASDLC_GIT_ORG) > Global (~/.asdlc/config.yaml git.org) > null (personal account)
+ */
+export function resolveGitOrg({
+  cliOrg = null,
+  envOrg = null,
+  globalConfig = null,
+  customGlobalPath = null,
+} = {}) {
+  const raw = cliOrg
+    || envOrg
+    || process.env.ASDLC_GIT_ORG
+    || (globalConfig || loadGlobalConfig(customGlobalPath || GLOBAL_CONFIG_FILE))?.git?.org
+    || null;
+  return raw ? validateGitOrg(raw) : null;
+}

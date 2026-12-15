@@ -3,7 +3,8 @@ import { exists, ensureDir, copyTree, readText, writeText } from '../lib/fs.js';
 import { openspecDir, configAssetFile, schemaAssetDir, SCHEMA_NAME } from '../lib/paths.js';
 import { installSchema, builtinSchemaVersion, localOverride } from '../lib/schema.js';
 import { log } from '../lib/log.js';
-import { git } from '../lib/git.js';
+import { git, headSha } from '../lib/git.js';
+import { resolveGitOrg } from '../lib/config.js';
 import { runOpenspec, openspecVersion, ensureOpenspec } from '../lib/openspec.js';
 import { ensureGraphify, buildGraph, ensureGitignore } from '../lib/graphify.js';
 import { refreshAgents } from '../lib/agents.js';
@@ -69,10 +70,12 @@ export function initRepo(opts = {}) {
   const repoRoot = path.resolve(opts.repoRoot ?? process.cwd());
   ensureDir(repoRoot);
 
-  // Greenfield / headless bootstrap: initialize git repository if absent
-  if (opts.headless && !exists(path.join(repoRoot, '.git'))) {
-    git(['init'], repoRoot, { allowFail: true });
-    log.ok('headless bootstrap: initialized git repository');
+  // Greenfield bootstrap: initialize git repository automatically if absent
+  if (!exists(path.join(repoRoot, '.git'))) {
+    if (git(['init', '-b', 'main'], repoRoot, { allowFail: true }) === null) {
+      git(['init'], repoRoot, { allowFail: true });
+    }
+    log.ok('greenfield bootstrap: initialized git repository');
   }
 
   const osDir = openspecDir(repoRoot);
@@ -131,6 +134,17 @@ export function initRepo(opts = {}) {
     ensureRemoteLabels(repoRoot);
   } catch { /* ignore */ }
 
+  // Always ensure .asdlc/ and .sdd/ runtime artifacts are gitignored (even when --no-graph)
+  const giPath = path.join(repoRoot, '.gitignore');
+  const giCur = exists(giPath) ? readText(giPath) : '';
+  const sddIgnores = ['.asdlc/', '.sdd/**/runner-events.jsonl', '.sdd/**/dag-state.json', '.sdd/**/runs/'];
+  const missingIgnores = sddIgnores.filter((line) => !giCur.split(/\r?\n/).some((l) => l.trim() === line));
+  if (missingIgnores.length > 0) {
+    const prefix = giCur.trimEnd();
+    writeText(giPath, `${prefix ? `${prefix}\n` : ''}${missingIgnores.join('\n')}\n`);
+    log.ok('added .asdlc/ and .sdd/ runtime artifacts to .gitignore');
+  }
+
   // 4) graphify: deterministic code-only AST navigation & topology graph (no LLM key), bound to HEAD.
   if (opts.graph !== false) {
     const g = ensureGraphify();
@@ -143,14 +157,6 @@ export function initRepo(opts = {}) {
       if (b.status === 0) log.ok('built graphify code graph -> graphify-out/ (bound to HEAD)');
       else log.warn('graphify build failed (non-fatal)');
       if (ensureGitignore(repoRoot)) log.ok('added graphify-out/ to .gitignore');
-      const giPath = path.join(repoRoot, '.gitignore');
-      const giCur = exists(giPath) ? readText(giPath) : '';
-      const sddIgnores = ['.asdlc/', '.sdd/**/runner-events.jsonl', '.sdd/**/dag-state.json', '.sdd/**/runs/'];
-      const missingIgnores = sddIgnores.filter((line) => !giCur.split(/\r?\n/).some((l) => l.trim() === line));
-      if (missingIgnores.length > 0) {
-        writeText(giPath, `${giCur.trimEnd()}\n${missingIgnores.join('\n')}\n`);
-        log.ok('added .asdlc/ and .sdd/ runtime artifacts to .gitignore');
-      }
     }
   }
 
@@ -197,6 +203,27 @@ export function initRepo(opts = {}) {
     if (stack.languages.length > 0 || stack.testCommand || opts.onboard === true) {
       log.ok(`onboarded stack (${stack.languages.join(', ') || 'generic'}${stack.testCommand ? `; test: ${stack.testCommand}` : ''})`);
     }
+  }
+
+  // Ensure greenfield repos have an initial commit on HEAD so V2 branches & worktrees work out of the box
+  if (!headSha(repoRoot) && exists(path.join(repoRoot, '.git'))) {
+    git(['add', '-A'], repoRoot, { allowFail: true });
+    const authorArgs = [];
+    if (!git(['config', 'user.name'], repoRoot, { allowFail: true })) authorArgs.push('-c', 'user.name=asdlc');
+    if (!git(['config', 'user.email'], repoRoot, { allowFail: true })) authorArgs.push('-c', 'user.email=asdlc@local');
+    const commitOut = git([...authorArgs, 'commit', '--allow-empty', '-m', 'chore: initialize asdlc project'], repoRoot, { allowFail: true });
+    if (commitOut !== null) {
+      log.ok('greenfield bootstrap: created initial commit on HEAD (ready for V2 worktrees)');
+    } else {
+      log.warn('greenfield bootstrap: failed to create initial commit on HEAD');
+    }
+  }
+
+  if (!git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true })) {
+    let org = null;
+    try { org = resolveGitOrg(); } catch { /* ignore invalid user config */ }
+    const target = org ? `${org}/${path.basename(repoRoot)}` : path.basename(repoRoot);
+    log.info(`  tip: push to remote anytime with \`gh repo create ${target} --private --source=. --remote=origin --push\``);
   }
 
   log.info('');
