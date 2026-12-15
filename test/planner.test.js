@@ -419,7 +419,7 @@ console.log(JSON.stringify({ sessionId: 'impl-1', result: 'ok', text: 'done' }))
       repoRoot: repo,
       slug,
       tasksYamlPath: prep.path,
-      opts: { protectedBranch: 'main', targetBranch: 'main', runnerMode: 'goal', json: true },
+      opts: { protectedBranch: 'origin/main', runnerMode: 'goal', json: true },
       adapterOverride: adapter,
     });
     assert.equal(out.exitCode, 0);

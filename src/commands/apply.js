@@ -494,7 +494,16 @@ export async function runV2ApplyPipeline({
   opts = {},
   adapterOverride = null,
 } = {}) {
-  const baseBranch = opts.targetBranch ?? opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
+  if (!headSha(repoRoot)) {
+    fail('Git repository has no commits on HEAD (cannot create V2 integration branch/worktrees)', {
+      code: 'GIT_NO_HEAD',
+      hint: 'Run `asdlc init` (or `git init && git add -A && git commit -m "init"`) first.',
+    });
+  }
+  const rawBase = opts.targetBranch ?? opts.protectedBranch;
+  const baseBranch = (rawBase && git(['rev-parse', '--verify', rawBase], repoRoot, { allowFail: true }))
+    ? rawBase
+    : resolveDefaultBranch(repoRoot);
   const hCfg = resolveHarnessConfig({
     cliHarness: opts.harness,
     cliReviewHarness: opts.reviewHarness,
