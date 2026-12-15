@@ -1,10 +1,8 @@
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { exists, ensureDir, copyTree, readText, writeText } from '../lib/fs.js';
 import { openspecDir, configAssetFile, schemaAssetDir, SCHEMA_NAME } from '../lib/paths.js';
 import { installSchema, builtinSchemaVersion, localOverride } from '../lib/schema.js';
 import { log } from '../lib/log.js';
-import { fail } from '../lib/errors.js';
 import { git, headSha } from '../lib/git.js';
 import { resolveGitOrg } from '../lib/config.js';
 import { runOpenspec, openspecVersion, ensureOpenspec } from '../lib/openspec.js';
@@ -66,45 +64,6 @@ export function discoverRepoStack(repoRoot) {
   }
 
   return { languages, packageManager, testCommand, lintCommand, buildCommand };
-}
-
-/**
- * Create a remote GitHub repository (when `--create-remote` is passed) and wire `origin`.
- * Honours `CLI --org > ASDLC_GIT_ORG > ~/.asdlc/config.yaml (git.org) > personal account`.
- * Never overwrites an existing `origin` remote.
- */
-export function createRemoteRepoIfRequested(repoRoot, opts = {}, { exec = execFileSync } = {}) {
-  if (!opts.createRemote) return { created: false, skipped: true, reason: 'not_requested' };
-  const existingOrigin = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
-  if (existingOrigin) {
-    log.info(`origin remote already configured (${existingOrigin}); skipping remote creation`);
-    return { created: false, skipped: true, reason: 'origin_exists', url: existingOrigin };
-  }
-  const org = resolveGitOrg({
-    cliOrg: opts.org,
-    customGlobalPath: opts.customGlobalPath,
-  });
-  const repoName = path.basename(repoRoot);
-  const target = org ? `${org}/${repoName}` : repoName;
-  const visibility = opts.public ? '--public' : '--private';
-  try {
-    exec('gh', ['repo', 'create', target, visibility, '--source=.', '--remote=origin', '--push'], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    log.ok(`created remote repository '${target}' (${visibility.slice(2)}) and pushed initial commit`);
-    try {
-      ensureRemoteLabels(repoRoot);
-    } catch { /* ignore */ }
-    return { created: true, target, visibility: visibility.slice(2) };
-  } catch (err) {
-    const detail = err?.stderr ? String(err.stderr).trim() : (err?.message || 'gh repo create failed');
-    fail(`failed to create remote repository '${target}': ${detail}`, {
-      code: 'REMOTE_CREATE_FAILED',
-      hint: 'Ensure `gh` is installed and authenticated (`gh auth login`), or add `origin` manually with `git remote add origin <url>`.',
-    });
-  }
 }
 
 export function initRepo(opts = {}) {
@@ -260,7 +219,12 @@ export function initRepo(opts = {}) {
     }
   }
 
-  createRemoteRepoIfRequested(repoRoot, opts);
+  if (!git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true })) {
+    let org = null;
+    try { org = resolveGitOrg(); } catch { /* ignore invalid user config */ }
+    const target = org ? `${org}/${path.basename(repoRoot)}` : path.basename(repoRoot);
+    log.info(`  tip: push to remote anytime with \`gh repo create ${target} --private --source=. --remote=origin --push\``);
+  }
 
   log.info('');
   log.info('Next:');
@@ -278,9 +242,6 @@ export function register(program) {
     .option('--repo-root <path>', 'repository root (default: cwd)')
     .option('--tools <list>', 'OpenSpec agent tools (default: auto-detect)')
     .option('--headless', 'non-interactive bootstrap (initializes git if greenfield and skips animations)')
-    .option('--create-remote', 'create remote GitHub repository under git.org (or personal account) and push initial commit')
-    .option('--org <name>', 'organization/group name for --create-remote (overrides git.org)')
-    .option('--public', 'make --create-remote repository public (defaults to private)')
     .option('--onboard', 'auto-discover tech stack and test/lint commands into openspec/config.yaml & AGENTS.md (default: enabled)')
     .option('--no-onboard', 'skip automatic tech stack and test/lint command discovery')
     .option('--no-graph', 'skip graphify install/build')

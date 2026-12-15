@@ -588,7 +588,7 @@ test('PE P2 Nits: verify --json rendering, truth-table bypass prevention, and ta
 
 import { checkTestWeakening } from '../src/commands/verify.js';
 import { hasUnresolvedClarifications, verdictOf, reviewedShaOf } from '../src/commands/lint.js';
-import { discoverRepoStack, initRepo, createRemoteRepoIfRequested } from '../src/commands/init.js';
+import { discoverRepoStack, initRepo } from '../src/commands/init.js';
 import { validateGitOrg, resolveGitOrg } from '../src/lib/config.js';
 import { parseTicketSpec, fenceExternalTicketContent, ingestIntakeSources, extractIntakeContext } from '../src/lib/intake.js';
 
@@ -675,23 +675,6 @@ test('WS-6: discoverRepoStack detects Java Maven/Gradle, Python, Go, Rust, and N
     } finally {
       if (prevEnv !== undefined) process.env.ASDLC_GIT_ORG = prevEnv;
     }
-
-    // createRemoteRepoIfRequested: skipped unless --create-remote; uses git.org / --org when creating
-    assert.equal(createRemoteRepoIfRequested(javaRepo, {}).skipped, true);
-    const calls = [];
-    const fakeExec = (cmd, args) => { calls.push([cmd, args]); return ''; };
-    const created = createRemoteRepoIfRequested(javaRepo, { createRemote: true, org: 'acme-org' }, { exec: fakeExec });
-    assert.equal(created.created, true);
-    assert.equal(created.target, `acme-org/${path.basename(javaRepo)}`);
-    assert.equal(created.visibility, 'private');
-    assert.equal(calls[0][0], 'gh');
-    assert.deepEqual(calls[0][1], ['repo', 'create', `acme-org/${path.basename(javaRepo)}`, '--private', '--source=.', '--remote=origin', '--push']);
-
-    // If origin already exists, createRemoteRepoIfRequested skips safely
-    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme-org/existing.git'], { cwd: javaRepo });
-    const skippedExisting = createRemoteRepoIfRequested(javaRepo, { createRemote: true, org: 'other-org' }, { exec: fakeExec });
-    assert.equal(skippedExisting.skipped, true);
-    assert.equal(skippedExisting.reason, 'origin_exists');
   } finally {
     fs.rmSync(javaRepo, { recursive: true, force: true });
   }
