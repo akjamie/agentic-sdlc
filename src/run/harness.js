@@ -436,7 +436,8 @@ export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], depe
     `1. STRICTLY implement ONLY the Acceptance Criteria listed above (${(task.ac || []).join(', ') || 'for this task'}). Do NOT implement other tasks' ACs or create unrelated files.`,
     '2. Only modify or create files matching the Allowed Scope above that are directly required for this task.',
     '3. Follow TDD: commit failing test first (red), then commit minimal implementation (green) without modifying test files in the green commit.',
-    '4. Do NOT edit openspec/changes/*/proposal.md, specs/**, or tasks.yaml.'
+    '4. Do NOT edit openspec/changes/*/proposal.md, specs/**, or tasks.yaml.',
+    '5. Do NOT inspect .asdlc/ or .sdd/ directories (worktrees, run logs, tasks.yaml, or ledger).'
   );
   return lines.join('\n');
 }
