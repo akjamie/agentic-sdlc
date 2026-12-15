@@ -247,4 +247,7 @@ test('M4 Config: resolveRunnerMode enforces L0/L1 vs L2/L3/low-confidence matrix
     () => resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L1', mandatoryHumanReview: true }),
     (err) => err.code === 'ILLEGAL_RUNNER_MODE'
   );
+  // Global/config `goal` safely enforces `guided` when change is ineligible instead of blocking apply
+  assert.equal(resolveRunnerMode({ globalConfig: { runner: { mode: 'goal' } }, riskLevel: 'L1', confidence: 'low' }), 'guided');
+  assert.equal(resolveRunnerMode({ globalConfig: { runner: { mode: 'goal' } }, riskLevel: 'L2' }), 'guided');
 });
