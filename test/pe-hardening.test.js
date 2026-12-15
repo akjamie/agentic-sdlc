@@ -647,6 +647,11 @@ test('WS-6: discoverRepoStack detects Java Maven/Gradle, Python, Go, Rust, and N
     assert.equal(stack.testCommand, 'mvn test');
 
     initRepo({ repoRoot: javaRepo, openspec: false, graph: false });
+    assert.equal(fs.existsSync(path.join(javaRepo, '.git')), true, 'initRepo must auto-initialize git in greenfield directories');
+    const headSha = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: javaRepo, encoding: 'utf8' }).trim();
+    assert.ok(headSha.length >= 7, 'initRepo must create an initial commit on HEAD for V2 worktrees');
+    const giText = fs.readFileSync(path.join(javaRepo, '.gitignore'), 'utf8');
+    assert.match(giText, /\.asdlc\//);
     const cfgText = fs.readFileSync(path.join(javaRepo, 'openspec', 'config.yaml'), 'utf8');
     assert.match(cfgText, /runner:\s*"mvn test"/);
     const agentsText = fs.readFileSync(path.join(javaRepo, 'AGENTS.md'), 'utf8');
