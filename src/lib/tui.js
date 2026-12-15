@@ -147,10 +147,32 @@ export function createApplyTui({
   const c = makePainters(stream);
   const taskMap = new Map((tasksDoc?.tasks || []).map((t) => [t.id, t]));
   const totalTasks = taskMap.size || Object.keys(initialState?.tasks || {}).length;
-  let doneCount = Object.values(initialState?.tasks || {}).filter((t) => t.status === 'done').length;
-  let spinnerActive = false;
+  const runStartedAt = Date.now();
+  const statusByTask = new Map();
+  for (const t of tasksDoc?.tasks || []) {
+    const st = initialState?.tasks?.[t.id];
+    if (st?.status === 'done') statusByTask.set(t.id, 'done');
+    else if (st?.status === 'blocked') statusByTask.set(t.id, isRetryableBlockReason(st.reason) ? 'retryable' : 'blocked');
+    else if (st?.status === 'running') statusByTask.set(t.id, 'running');
+    else statusByTask.set(t.id, 'pending');
+  }
+  const getLiveCounts = () => {
+    let done = 0; let running = 0; let retryable = 0; let blocked = 0; let pending = 0;
+    for (const st of statusByTask.values()) {
+      if (st === 'done') done += 1;
+      else if (st === 'running') running += 1;
+      else if (st === 'retryable') retryable += 1;
+      else if (st === 'blocked') blocked += 1;
+      else pending += 1;
+    }
+    return { total: statusByTask.size || totalTasks, done, running, retryable, blocked, pending };
+  };
+
+  let panelLines = 0;
+  let panelEnabled = false;
   let spinnerTick = 0;
   let ticker = null;
+  let activeTaskId = '';
   let activeTaskLabel = '';
   let activeStartedAt = 0;
 
@@ -162,22 +184,52 @@ export function createApplyTui({
     return taskRuntime.get(id);
   };
 
-  const renderSpinner = () => {
-    if (!c.isTTY || !activeTaskLabel) return;
-    const frame = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
-    spinnerTick += 1;
-    spinnerActive = true;
-    const elapsedSec = Math.max(0, Math.round((Date.now() - activeStartedAt) / 1000));
-    stream.write(`\r\u001b[2K  ${c.dim(`${frame} ${activeTaskLabel} (${elapsedSec}s)`)}`);
+  const clearSpinner = () => {
+    if (!panelLines) return;
+    if (c.isTTY) {
+      const up = panelLines > 1 ? `\u001b[${panelLines - 1}A` : '';
+      stream.write(`${up}\r\u001b[0J`);
+    }
+    panelLines = 0;
   };
 
-  const startTicker = (label) => {
+  const renderPanel = () => {
+    if (!c.isTTY || !panelEnabled) return;
+    clearSpinner();
+    const counts = getLiveCounts();
+    const elapsedTotal = formatDuration(Date.now() - runStartedAt);
+    const parts = [
+      `${counts.done}/${counts.total} done`,
+      counts.running ? `${counts.running} running` : null,
+      counts.retryable ? `${counts.retryable} retryable` : null,
+      counts.blocked ? `${counts.blocked} blocked` : null,
+      `${counts.pending} pending`,
+      elapsedTotal,
+    ].filter(Boolean).join(' · ');
+
+    if (activeTaskLabel) {
+      const frame = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
+      spinnerTick += 1;
+      const elapsedTask = Math.max(0, Math.round((Date.now() - activeStartedAt) / 1000));
+      const top = `${c.cyan('╭─')} ${c.bold(`Overall (${slug})`)} ${c.dim(`· ${parts}`)}`;
+      const bottom = `${c.cyan('╰─')} ${c.dim(`${frame} [${activeTaskId}] ${activeTaskLabel} (${elapsedTask}s)`)}`;
+      stream.write(`${top}\n${bottom}`);
+      panelLines = 2;
+    } else {
+      const top = `${c.cyan('──')} ${c.bold(`Overall (${slug})`)} ${c.dim(`· ${parts}`)}`;
+      stream.write(top);
+      panelLines = 1;
+    }
+  };
+
+  const startTicker = (taskId, label) => {
+    activeTaskId = taskId;
     activeTaskLabel = label;
     activeStartedAt = Date.now();
     if (!c.isTTY) return;
     if (ticker) clearInterval(ticker);
-    renderSpinner();
-    ticker = setInterval(renderSpinner, 1000);
+    renderPanel();
+    ticker = setInterval(renderPanel, 1000);
     ticker?.unref?.();
   };
 
@@ -186,22 +238,15 @@ export function createApplyTui({
       clearInterval(ticker);
       ticker = null;
     }
+    activeTaskId = '';
     activeTaskLabel = '';
-  };
-
-  const clearSpinner = () => {
-    if (!spinnerActive) return;
-    if (c.isTTY) {
-      stream.write('\r\u001b[2K');
-    }
-    spinnerActive = false;
   };
 
   const writeLine = (line = '') => {
     clearSpinner();
     stream.write(`${line}\n`);
-    if (c.isTTY && activeTaskLabel) {
-      renderSpinner();
+    if (c.isTTY && panelEnabled) {
+      renderPanel();
     }
   };
 
@@ -225,6 +270,8 @@ export function createApplyTui({
     writeLine(`${c.cyan('┌')} ${c.bold(`asdlc apply · ${slug}`)}`);
     if (meta) writeLine(`${c.cyan('│')} ${c.dim(meta)}`);
     if (init.total > 0) writeLine(`${c.cyan('└')} ${c.dim(counts)}`);
+    panelEnabled = true;
+    renderPanel();
   };
 
   const handleProgress = (ev) => {
@@ -238,7 +285,7 @@ export function createApplyTui({
       writeLine('');
       writeLine(`${c.cyan('▸')} ${c.bold(`[${ev.taskId}]`)} ${title}${acPart}`);
       writeLine(`  ${c.dim(`log: ${ev.logPath}`)}`);
-      startTicker(`running '${ev.harness || harness}'...`);
+      startTicker(ev.taskId, `running '${ev.harness || harness}'...`);
     } else if (ev.type === 'file') {
       const key = ev.file;
       if (rt.seenFiles.has(key)) return;
@@ -253,14 +300,13 @@ export function createApplyTui({
     } else if (ev.type === 'idle') {
       if (c.isTTY) {
         activeTaskLabel = `waiting on '${ev.harness}' (idle ${ev.idleSec}s)`;
-        renderSpinner();
+        renderPanel();
       } else if (ev.idleSec >= 60 && ev.idleSec - rt.lastIdleLogged >= 60) {
         rt.lastIdleLogged = ev.idleSec;
         writeLine(`  ${c.dim(`… waiting on '${ev.harness}' (idle ${ev.idleSec}s · total ${ev.totalSec}s)`)}`);
       }
     } else if (ev.type === 'harness_done') {
-      stopTicker();
-      clearSpinner();
+      activeTaskLabel = 'verifying tests...';
       if (rt.extraFiles > 0) {
         writeLine(`  ${c.dim(`… +${rt.extraFiles} more file(s) (see log)`)}`);
       }
@@ -270,19 +316,26 @@ export function createApplyTui({
 
   const handleEvent = (ev) => {
     const taskId = ev.taskId;
-    if (ev.type === 'run.started' || ev.type === 'plan.snapshot' || ev.type === 'task.requeued') {
+    if (ev.type === 'run.started' || ev.type === 'plan.snapshot') {
+      return;
+    }
+    if (ev.type === 'task.requeued') {
+      if (taskId) statusByTask.set(taskId, 'pending');
       return;
     }
     if (ev.type === 'task.started') {
-      // Header is printed by `log_path` progress event; only fallback if no progress adapter is attached
+      if (taskId) statusByTask.set(taskId, 'running');
+      if (c.isTTY && panelEnabled) renderPanel();
       return;
     }
     if (ev.type === 'red.recorded' || ev.type === 'green.recorded') {
       return;
     }
     if (ev.type === 'merged') {
-      doneCount += 1;
-      const progress = totalTasks > 0 ? c.dim(` [${doneCount}/${totalTasks} done]`) : '';
+      stopTicker();
+      if (taskId) statusByTask.set(taskId, 'done');
+      const counts = getLiveCounts();
+      const progress = counts.total > 0 ? c.dim(` [${counts.done}/${counts.total} done]`) : '';
       writeLine(`  ${c.green('✓')} ${c.bold('TDD red → green → merged')}${progress}`);
       return;
     }
@@ -290,6 +343,7 @@ export function createApplyTui({
       stopTicker();
       const reason = humanizeReason(ev.payload?.reason);
       const retryable = isRetryableBlockReason(ev.payload?.reason);
+      if (taskId) statusByTask.set(taskId, retryable ? 'retryable' : 'blocked');
       const icon = retryable ? c.yellow('↻') : c.red('✗');
       const prefix = taskId && !getTaskRt(taskId).headerPrinted ? `${c.bold(`[${taskId}]`)} ` : '  ';
       writeLine(`${prefix}${icon} ${reason}`);
@@ -297,17 +351,20 @@ export function createApplyTui({
     }
     if (ev.type === 'run.paused' || ev.type === 'run.finished') {
       stopTicker();
+      panelEnabled = false;
       clearSpinner();
     }
   };
 
   const printInterrupting = () => {
     stopTicker();
+    panelEnabled = false;
     writeLine(`\n${c.yellow('⚠')} Interrupting gracefully (finishing cleanup, press Ctrl+C again to force exit)...`);
   };
 
   const printSummary = ({ status, pausedReason = null, durationMs = 0, state = null } = {}) => {
     stopTicker();
+    panelEnabled = false;
     clearSpinner();
     const summary = summarizeDagTasks(tasksDoc, state);
     const dur = formatDuration(durationMs);

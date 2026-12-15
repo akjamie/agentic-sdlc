@@ -107,3 +107,32 @@ test('renderDagStatusLines formats done, retryable, and pending tasks', () => {
   assert.match(lines, /↻ T2 Build — timed out after 300s/);
   assert.match(lines, /○ T3 Test/);
 });
+
+test('createApplyTui renders live Overall parent panel in TTY mode with updating counts', () => {
+  const stream = makeBufferStream(true);
+  const tasksDoc = {
+    tasks: [
+      { id: 'T1', title: 'Task One', ac: ['AC1'] },
+      { id: 'T2', title: 'Task Two', ac: ['AC2'] },
+    ],
+  };
+  const tui = createApplyTui({
+    slug: 'demo',
+    level: 'L1',
+    runnerMode: 'guided',
+    harness: 'opencode',
+    tasksDoc,
+    initialState: { tasks: { T1: { status: 'pending' }, T2: { status: 'pending' } } },
+    stream,
+  });
+
+  tui.printBanner();
+  tui.handleEvent({ type: 'task.started', taskId: 'T1' });
+  tui.handleProgress({ type: 'log_path', taskId: 'T1', title: 'Task One', ac: ['AC1'], logPath: '.sdd/T1.log' });
+  tui.handleEvent({ type: 'merged', taskId: 'T1' });
+  tui.printSummary({ status: 'paused', pausedReason: 'checkpoint_wave_completed', durationMs: 5000, state: { tasks: { T1: { status: 'done' }, T2: { status: 'pending' } } } });
+
+  const out = stream.text();
+  assert.match(out, /Overall \(demo\).*0\/2 done · 1 running · 1 pending/);
+  assert.match(out, /Overall \(demo\).*1\/2 done · 1 pending/);
+});
