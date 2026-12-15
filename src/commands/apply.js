@@ -527,6 +527,8 @@ export async function runV2ApplyPipeline({
     repoRoot,
     baseRef: baseBranch,
     riskLevel: levelInfo?.effectiveLevel || null,
+    confidence: levelInfo?.confidence || null,
+    mandatoryHumanReview: Boolean(levelInfo?.mandatoryHumanReview),
   });
   const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
   const integrationEvery = pol?.runner?.integration_every ?? 1;

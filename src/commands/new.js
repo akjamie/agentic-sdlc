@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { exists, readText, writeText, ensureDir } from '../lib/fs.js';
+import { exists, readText, writeText, ensureDir, walkFiles } from '../lib/fs.js';
 import { changeDir, schemaAssetDir, resolveRepoRoot } from '../lib/paths.js';
 import { requireRepo, deriveChangeSlug, extractRequirementTerms, isAgentRuntime, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { ensureGraphify, ensureFreshGraph, graphifyQuery } from '../lib/graphify.js';
@@ -65,7 +65,46 @@ export function newChange(requirement, opts = {}) {
 
   const slug = deriveChangeSlug(effectiveReq, opts);
   const cdir = changeDir(repoRoot, slug);
-  if (exists(cdir)) fail(`change '${slug}' already exists`, { hint: 'use a new requirement/id, or iterate the existing change' });
+  if (exists(cdir)) {
+    const metaPath = path.join(cdir, '.openspec.yaml');
+    const metaText = exists(metaPath) ? readText(metaPath) : '';
+    const statusMatch = metaText.match(/^\s*status:\s*['"]?([a-zA-Z0-9_-]+)['"]?\s*$/m);
+    const status = statusMatch ? statusMatch[1].toLowerCase() : '';
+    if (status === 'ready_for_impl' || status === 'approved' || status === 'archived' || /^\s*specSha:\s*\S+/m.test(metaText)) {
+      fail(`change '${slug}' is already approved/locked (status: ${status || 'locked'})`, {
+        code: 'CHANGE_ALREADY_APPROVED',
+        hint: 'Use a new --id or requirement to start a fresh change.',
+      });
+    }
+    const clarPath = path.join(cdir, 'clarifications.md');
+    const hasOpenQuestions = exists(clarPath) && /\[OPEN\]/i.test(readText(clarPath));
+    const hasProposal = exists(path.join(cdir, 'proposal.md'));
+    const specsDir = path.join(cdir, 'specs');
+    const hasSpecs = exists(specsDir) && walkFiles(specsDir).some((f) => f.endsWith('.md'));
+    const isIncompleteDraft = !hasProposal || !hasSpecs || hasOpenQuestions;
+    if (!opts.resume && !isIncompleteDraft) {
+      fail(`change '${slug}' already exists`, {
+        hint: `pass --resume to iterate on '${slug}', or use a new requirement/id`,
+      });
+    }
+    if (fromFiles.length > 0 || fromIssues.length > 0) {
+      const refreshed = ingestIntakeSources(repoRoot, slug, {
+        fromFiles,
+        fromIssues,
+        homeDir: opts.homeDir,
+        issueFetcher: opts.issueFetcher,
+        globalConfig: opts.globalConfig,
+        env: opts.env,
+        ghRunner: opts.ghRunner,
+        httpFetcher: opts.httpFetcher,
+      });
+      if (refreshed) {
+        log.ok(`refreshed intake sources: ${refreshed.files.length} file(s), ${refreshed.issues.length} issue(s)`);
+      }
+    }
+    log.ok(`resuming draft change '${slug}' (preserving existing clarifications and specs)`);
+    return slug;
+  }
 
   if (opts.openspec !== false) {
     const res = runOpenspec(['new', 'change', slug], repoRoot);
@@ -326,12 +365,14 @@ ${intakeSectionMd}
     level: level || null,
   }, { repoRoot });
 
-  const resolvedLang = resolveLanguage({ cliLang: opts.lang, repoRoot });
-  log.info(`  ▶ [LANGUAGE: ${resolvedLang}] Author proposal.md, specs/**, clarifications.md, and PR prose in ${resolvedLang}.`);
-  if (workflowMode !== 'single-pr') {
-    log.info(`  ▶ [SPEC-ONLY PHASE (${level})] Do NOT write implementation code or call \`gh pr create\` / \`glab mr create\` directly. After \`asdlc lint ${slug}\`, open the Spec PR via \`asdlc pr ${slug} main\` and wait for merge before \`asdlc apply ${slug}\`.`);
+  if (!opts.standaloneDrive) {
+    const resolvedLang = resolveLanguage({ cliLang: opts.lang, repoRoot });
+    log.info(`  ▶ [LANGUAGE: ${resolvedLang}] Author proposal.md, specs/**, clarifications.md, and PR prose in ${resolvedLang}.`);
+    if (workflowMode !== 'single-pr') {
+      log.info(`  ▶ [SPEC-ONLY PHASE (${level})] Do NOT write implementation code or call \`gh pr create\` / \`glab mr create\` directly. After \`asdlc lint ${slug}\`, open the Spec PR via \`asdlc pr ${slug} main\` and wait for merge before \`asdlc apply ${slug}\`.`);
+    }
+    log.info(`  ▶ Run \`asdlc lint ${slug}\`.`);
   }
-  log.info(`  ▶ Run \`asdlc lint ${slug}\`.`);
   return slug;
 }
 
@@ -475,6 +516,7 @@ export function register(program) {
     .option('--plan-rounds <n>', 'max clarification rounds when driving the planning harness standalone (default: 3)')
     .option('--json', 'output machine-readable JSON (for --from-pr)')
     .option('--scaffold-only', 'only scaffold change directory and explore.md in terminal without an AI agent')
+    .option('--resume', 'resume grilling or spec authoring on an existing unapproved draft change')
     .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())
     .addOption(new Option('--level <level>', 'internal governance level override (hidden)').hideHelp())
     .option('--repo-root <path>')
@@ -500,6 +542,7 @@ export function register(program) {
 
       const repoRoot = resolveRepoRoot(opts);
       const slug = newChange(requirement, { ...opts, standaloneDrive: true });
-      process.exitCode = await driveSpecAuthoring({ repoRoot, slug, requirement, opts });
+      const effectiveRequirement = requirement || slug;
+      process.exitCode = await driveSpecAuthoring({ repoRoot, slug, requirement: effectiveRequirement, opts });
     });
 }

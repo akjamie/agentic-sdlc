@@ -67,6 +67,20 @@ paths:
     assert.equal(missingParentRes.ok, false);
     assert.match(missingParentRes.errors.join('; '), /existing parent directory/);
 
+    // Greenfield repo (only openspec/ and dot-dirs) must allow new top-level packages/docs/test paths
+    const greenTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-greenfield-env-'));
+    try {
+      fs.mkdirSync(path.join(greenTmp, 'openspec'), { recursive: true });
+      fs.mkdirSync(path.join(greenTmp, '.git'), { recursive: true });
+      const greenRes = validateImpactEnvelope(
+        ['packages/rules/package.json', 'docs/milestones/m1-handoff.md', 'test/repo-layout.test.mjs'],
+        { repoRoot: greenTmp, specTestPaths: ['test/repo-layout.test.mjs'] }
+      );
+      assert.equal(greenRes.ok, true, `Expected greenfield Impact paths to pass, got: ${greenRes.errors.join('; ')}`);
+    } finally {
+      fs.rmSync(greenTmp, { recursive: true, force: true });
+    }
+
     const outOfEnvTest = validateImpactEnvelope(parsed.paths, {
       repoRoot: tmp,
       specTestPaths: ['test/auth/login.test.js'],
@@ -233,4 +247,7 @@ test('M4 Config: resolveRunnerMode enforces L0/L1 vs L2/L3/low-confidence matrix
     () => resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L1', mandatoryHumanReview: true }),
     (err) => err.code === 'ILLEGAL_RUNNER_MODE'
   );
+  // Global/config `goal` safely enforces `guided` when change is ineligible instead of blocking apply
+  assert.equal(resolveRunnerMode({ globalConfig: { runner: { mode: 'goal' } }, riskLevel: 'L1', confidence: 'low' }), 'guided');
+  assert.equal(resolveRunnerMode({ globalConfig: { runner: { mode: 'goal' } }, riskLevel: 'L2' }), 'guided');
 });
