@@ -429,3 +429,50 @@ console.log(JSON.stringify({ sessionId: 'impl-1', result: 'ok', text: 'done' }))
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('newChange: resumes incomplete or --resume draft changes, and blocks approved changes', () => {
+  const repo = tmpRepo();
+  try {
+    const slug = newChange('draft resume feature', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'resume-demo',
+      standaloneDrive: true,
+    });
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+    // Mark a settled decision in clarifications.md while proposal.md is still missing
+    fs.writeFileSync(path.join(cdir, 'clarifications.md'), '# Clarifications\n\n## Settled decisions\n- Keep DB\n\n## Open questions\n- [OPEN] Use cache?\n');
+
+    // Re-running newChange without --resume on an incomplete draft auto-resumes and preserves clarifications.md
+    const resumedSlug = newChange('draft resume feature', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'resume-demo',
+      standaloneDrive: true,
+    });
+    assert.equal(resumedSlug, slug);
+    assert.match(fs.readFileSync(path.join(cdir, 'clarifications.md'), 'utf8'), /Keep DB/);
+
+    // Complete the draft (proposal + specs, no [OPEN] questions)
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\nComplete.\n');
+    fs.writeFileSync(path.join(cdir, 'clarifications.md'), '# Clarifications\n\n## Open questions\n<!-- none -->\n');
+
+    // Completed draft without --resume fails with --resume hint; with --resume succeeds
+    assert.throws(
+      () => newChange('draft resume feature', { repoRoot: repo, openspec: false, id: 'resume-demo' }),
+      (err) => /already exists/.test(err?.message) && /--resume/.test(err?.hint)
+    );
+    assert.equal(newChange('draft resume feature', { repoRoot: repo, openspec: false, id: 'resume-demo', resume: true }), slug);
+
+    // Approved change blocks even with --resume
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nstatus: ready_for_impl\nspecSha: abc1234\n');
+    assert.throws(
+      () => newChange('draft resume feature', { repoRoot: repo, openspec: false, id: 'resume-demo', resume: true }),
+      (err) => err?.code === 'CHANGE_ALREADY_APPROVED'
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
