@@ -2,6 +2,12 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.0.0-alpha.4] - 2026-12-15 — Greenfield Init & `git.org`
+
+### Added
+- **Automatic greenfield Git bootstrap (`src/commands/init.js`)**: `asdlc init` now automatically initializes `.git` (`main` branch), writes `.asdlc/` & `.sdd/` ignores into `.gitignore`, and creates an initial `HEAD` commit when absent so V2 branches and worktrees work out of the box on brand-new projects.
+- **`git.org` global config (`src/lib/config.js`, `src/commands/config.js`)**: Added `asdlc config set git.org <org>` (`--org` / `ASDLC_GIT_ORG` / `git.org`) and printed a ready-to-run `gh repo create` tip during `asdlc init` when `origin` is not yet configured.
+
 ## [2.0.0-alpha.3] - 2026-12-14 — V2 Standalone `new` + M4 Guided Runner + Skills Parity
 
 ### Added

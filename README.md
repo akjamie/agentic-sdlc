@@ -1,7 +1,7 @@
 # agentic-sdlc
 
 [![npm version](https://img.shields.io/npm/v/@akjamie/agentic-sdlc?color=6366f1&label=npm)](https://www.npmjs.com/package/@akjamie/agentic-sdlc)
-[![version: v2.0.0-alpha.3](https://img.shields.io/badge/version-v2.0.0--alpha.3-6366f1.svg)](package.json)
+[![version: v2.0.0-alpha.4](https://img.shields.io/badge/version-v2.0.0--alpha.4-6366f1.svg)](package.json)
 [![license: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-10b981.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.19.0-38bdf8.svg)](https://nodejs.org/)
 [![tests](https://img.shields.io/badge/tests-314%20tests-10b981.svg)](#development--verification)
@@ -369,7 +369,7 @@ asdlc upgrade [--global]           # Seamless upgrade of CLI, engine, and schema
 
 ---
 
-## ⚙️ V2 Local DAG Runner (M0–M4 · `v2.0.0-alpha.3`)
+## ⚙️ V2 Local DAG Runner (M0–M4 · `v2.0.0-alpha.4`)
 
 The `v2` line introduces the **Local DAG Runner** (`src/run/`), evolving `asdlc apply` without breaking any V1 workflows:
 

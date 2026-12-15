@@ -1,4 +1,4 @@
-# V2 Local DAG Runner Guide (`v2.0.0-alpha.3`)
+# V2 Local DAG Runner Guide (`v2.0.0-alpha.4`)
 
 This guide covers the **M0–M4** capabilities of the V2 Local DAG Runner plus the standalone `asdlc new` planning flow on the `v2` branch. All existing V1 workflows remain fully backward-compatible when `tasks.yaml` is not present.
 
