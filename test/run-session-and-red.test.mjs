@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseStructuredTestReport } from '../src/run/testing.js';
 import { parseJsonOutput, getHarnessAdapter } from '../src/run/harness.js';
+import { resolveRunnerMode } from '../src/lib/config.js';
 
 test('parseTestReport treats ENOENT inside failing node-spec/TAP assertion as valid TDD red', () => {
   const specOut = [
@@ -63,5 +64,25 @@ test('parseJsonOutput extracts sessionID and adapters pass sessionId only for no
   assert.deepEqual(
     cl.buildArgs({ model: 'm1', role: 'review', allowAutoApprove: true, sessionId: 'ses_abc123' }),
     ['-p', '--output-format', 'json', '--model', 'm1']
+  );
+});
+
+test('resolveRunnerMode respects goal mode independently of governance risk/confidence', () => {
+  assert.equal(
+    resolveRunnerMode({
+      cliMode: 'goal',
+      riskLevel: 'L3',
+      confidence: 'low',
+      mandatoryHumanReview: true,
+    }),
+    'goal'
+  );
+  assert.equal(
+    resolveRunnerMode({
+      globalConfig: { runner: { mode: 'goal' } },
+      riskLevel: 'L2',
+      confidence: 'low',
+    }),
+    'goal'
   );
 });

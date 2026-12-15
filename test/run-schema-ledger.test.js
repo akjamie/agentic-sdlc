@@ -222,32 +222,15 @@ test('M1 Ledger: hash-chained JSONL is fail-closed on tamper and reconciles miss
   }
 });
 
-test('M4 Config: resolveRunnerMode enforces L0/L1 vs L2/L3/low-confidence matrix', () => {
+test('M4 Config: resolveRunnerMode respects configured mode independently of governance risk/confidence', () => {
   assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L0' }), 'goal');
   assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L1', confidence: 'high' }), 'goal');
   assert.equal(resolveRunnerMode({ riskLevel: 'L2' }), 'guided');
-
-  assert.throws(
-    () => resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L2' }),
-    (err) => err.code === 'ILLEGAL_RUNNER_MODE'
-  );
-  assert.throws(
-    () => resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L3' }),
-    (err) => err.code === 'ILLEGAL_RUNNER_MODE'
-  );
-  assert.throws(
-    () => resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L1', confidence: 'low' }),
-    (err) => err.code === 'ILLEGAL_RUNNER_MODE'
-  );
-  assert.throws(
-    () => resolveRunnerMode({ cliMode: 'goal', riskLevel: null }),
-    (err) => err.code === 'ILLEGAL_RUNNER_MODE'
-  );
-  assert.throws(
-    () => resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L1', mandatoryHumanReview: true }),
-    (err) => err.code === 'ILLEGAL_RUNNER_MODE'
-  );
-  // Global/config `goal` safely enforces `guided` when change is ineligible instead of blocking apply
-  assert.equal(resolveRunnerMode({ globalConfig: { runner: { mode: 'goal' } }, riskLevel: 'L1', confidence: 'low' }), 'guided');
-  assert.equal(resolveRunnerMode({ globalConfig: { runner: { mode: 'goal' } }, riskLevel: 'L2' }), 'guided');
+  assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L2' }), 'goal');
+  assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L3' }), 'goal');
+  assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L1', confidence: 'low' }), 'goal');
+  assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: null }), 'goal');
+  assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L1', mandatoryHumanReview: true }), 'goal');
+  assert.equal(resolveRunnerMode({ globalConfig: { runner: { mode: 'goal' } }, riskLevel: 'L1', confidence: 'low' }), 'goal');
+  assert.equal(resolveRunnerMode({ globalConfig: { runner: { mode: 'goal' } }, riskLevel: 'L2' }), 'goal');
 });

@@ -153,30 +153,6 @@ export function resolveRunnerMode({
     requested = gMode ? validateRunnerMode(gMode) : DEFAULT_RUNNER_MODE;
   }
 
-  const lvl = riskLevel ? String(riskLevel).toUpperCase() : null;
-  const conf = confidence ? String(confidence).toLowerCase() : null;
-  const goalForbidden =
-    !lvl ||
-    lvl === 'L2' ||
-    lvl === 'L3' ||
-    conf === 'low' ||
-    Boolean(mandatoryHumanReview);
-
-  if (requested === 'goal' && goalForbidden) {
-    const reasons = [];
-    if (!lvl) reasons.push('risk=unknown');
-    if (lvl === 'L2' || lvl === 'L3') reasons.push(`risk=${lvl}`);
-    if (conf === 'low') reasons.push('confidence=low');
-    if (mandatoryHumanReview) reasons.push('mandatory_human_review=true');
-    if (cliMode) {
-      fail(`runner.mode 'goal' is forbidden for this change (${reasons.join(', ')}); must use 'guided'`, {
-        code: 'ILLEGAL_RUNNER_MODE',
-        hint: "Use `--runner-mode guided` or `asdlc config set runner.mode guided`.",
-      });
-    }
-    return 'guided';
-  }
-
   return requested;
 }
 
