@@ -9,7 +9,8 @@ import { fail } from '../lib/errors.js';
 import { acquireSlot, releaseLock } from './locks.js';
 import { spawnSupervised } from './process.js';
 
-const COMPILE_OR_ENV_RE = /\b(SyntaxError|ReferenceError|ERR_MODULE_NOT_FOUND|Cannot find module|Cannot find package|error TS\d+|Compilation failed|ENOENT|EACCES)\b/;
+const COMPILE_OR_ENV_RE = /\b(SyntaxError|ReferenceError|ERR_MODULE_NOT_FOUND|Cannot find module|Cannot find package|error TS\d+|Compilation failed|EACCES)\b/;
+const ENV_SPAWN_RE = /\b(ENOENT|EACCES)\b/;
 
 function sha256(text) {
   return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
@@ -173,7 +174,7 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
       const tapCompileLine = tapLines.some(
         (l) => !/^(?:ok|not ok) \d+/.test(l) && COMPILE_OR_ENV_RE.test(l)
       );
-      if (tapCompileLine || COMPILE_OR_ENV_RE.test(err)) {
+      if (notOkCount === 0 || tapCompileLine || COMPILE_OR_ENV_RE.test(err)) {
         errors = 1;
       }
     }
@@ -223,7 +224,7 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
   }
 
   // Unstructured output: reject missing structured report unless policy explicitly allows exit-code-only
-  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(`${out}\n${err}`);
+  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(`${out}\n${err}`) || ENV_SPAWN_RE.test(`${out}\n${err}`);
   const passed = Boolean(allowUnstructured && exitCode === 0 && !hasCompileOrEnvErr);
   return {
     format: 'unstructured',

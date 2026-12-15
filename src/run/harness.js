@@ -43,7 +43,7 @@ export function parseJsonOutput(stdout) {
     const parsed = JSON.parse(trimmed);
     return {
       text: parsed.result || parsed.response || parsed.text || trimmed,
-      sessionId: parsed.session_id || parsed.sessionId || parsed.conversationId || null,
+      sessionId: parsed.session_id || parsed.sessionId || parsed.sessionID || parsed.conversationId || null,
       json: parsed,
     };
   } catch { /* try NDJSON / JSONL stream */ }
@@ -60,8 +60,8 @@ export function parseJsonOutput(stdout) {
       const obj = JSON.parse(l);
       parsedAny = true;
       lastJson = obj;
-      if (obj.session_id || obj.sessionId || obj.conversationId) {
-        sessionId = obj.session_id || obj.sessionId || obj.conversationId;
+      if (obj.session_id || obj.sessionId || obj.sessionID || obj.conversationId) {
+        sessionId = obj.session_id || obj.sessionId || obj.sessionID || obj.conversationId;
       }
       if (obj.result || obj.response || obj.text) {
         textParts.push(obj.result || obj.response || obj.text);
@@ -105,10 +105,13 @@ export const HARNESS_ADAPTERS = {
     command: 'claude',
     probeArgs: ['--version'],
     useStdin: true,
-    buildArgs({ model, role, allowAutoApprove = true }) {
+    buildArgs({ model, role, allowAutoApprove = true, sessionId = null }) {
       const args = ['-p', '--output-format', 'json'];
       if (role !== 'review' && allowAutoApprove) {
         args.push('--dangerously-skip-permissions');
+      }
+      if (role !== 'review' && sessionId) {
+        args.push('--resume', sessionId);
       }
       if (model) args.push('--model', model);
       return args;
@@ -137,10 +140,11 @@ export const HARNESS_ADAPTERS = {
     command: 'opencode',
     probeArgs: ['--version'],
     useStdin: true,
-    buildArgs({ model, role, allowAutoApprove = true }) {
+    buildArgs({ model, role, allowAutoApprove = true, sessionId = null }) {
       const args = ['run'];
       if (role !== 'review' && allowAutoApprove) args.push('--auto');
       args.push('--format', 'json');
+      if (role !== 'review' && sessionId) args.push('--session', sessionId);
       if (model) args.push('--model', model);
       return args;
     },
@@ -330,13 +334,14 @@ export async function invokeHarness({
   signal = null,
   logPath = null,
   allowAutoApprove = true,
+  sessionId = null,
   adapterOverride = null,
   onStdout = null,
   onStderr = null,
 }) {
   const adapter = adapterOverride || getHarnessAdapter(harness);
   const safeModel = validateModelName(model);
-  const args = adapter.buildArgs({ prompt, model: safeModel, role, allowAutoApprove });
+  const args = adapter.buildArgs({ prompt, model: safeModel, role, allowAutoApprove, sessionId });
   const input = adapter.useStdin ? prompt : null;
   const useShell = process.platform === 'win32' && !path.isAbsolute(adapter.command) && adapter.command !== 'agy';
 
@@ -455,10 +460,12 @@ export function createHarnessExecutor({
   testCommandOverride = null,
   allowAutoApprove = null,
   requireRedCommit = null,
+  reuseSession = false,
   adapterOverride = null,
   onProgress = null,
   heartbeatMs = 30000,
 }) {
+  let sharedImplSessionId = null;
   return async ({
     task,
     worktreePath,
@@ -553,22 +560,37 @@ export function createHarnessExecutor({
     monitor?.unref?.();
 
     let out;
+    const invokeOnce = (sid) => invokeHarness({
+      harness,
+      role: 'impl',
+      model,
+      prompt,
+      cwd: worktreePath,
+      env,
+      timeoutMs: task.timeoutMs ?? (Number(pol?.runner?.task_timeout_ms) || 600000),
+      signal,
+      logPath,
+      allowAutoApprove: autoApprove,
+      sessionId: sid,
+      adapterOverride,
+      onStdout: () => { lastActivityAt = Date.now(); },
+      onStderr: () => { lastActivityAt = Date.now(); },
+    });
     try {
-      out = await invokeHarness({
-        harness,
-        role: 'impl',
-        model,
-        prompt,
-        cwd: worktreePath,
-        env,
-        timeoutMs: task.timeoutMs ?? (Number(pol?.runner?.task_timeout_ms) || 600000),
-        signal,
-        logPath,
-        allowAutoApprove: autoApprove,
-        adapterOverride,
-        onStdout: () => { lastActivityAt = Date.now(); },
-        onStderr: () => { lastActivityAt = Date.now(); },
-      });
+      const sidToUse = reuseSession ? sharedImplSessionId : null;
+      try {
+        out = await invokeOnce(sidToUse);
+      } catch (err) {
+        if (sidToUse && !signal?.aborted) {
+          sharedImplSessionId = null;
+          out = await invokeOnce(null);
+        } else {
+          throw err;
+        }
+      }
+      if (reuseSession && out?.sessionId) {
+        sharedImplSessionId = out.sessionId;
+      }
     } finally {
       if (monitor) clearInterval(monitor);
     }

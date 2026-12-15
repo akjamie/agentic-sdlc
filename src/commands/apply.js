@@ -615,6 +615,7 @@ export async function runV2ApplyPipeline({
         model: hCfg.implModel,
         repoRoot,
         slug,
+        reuseSession: (opts.concurrency ?? 1) === 1,
         adapterOverride,
         onProgress: opts.json ? null : (ev) => tui.handleProgress(ev),
       }),
