@@ -6,6 +6,7 @@ import { requireRepo, toChangeSlug, requireAgentRuntime, jsonOut } from '../lib/
 import { lastCommitTouching, git, resolveDefaultBranch, headSha } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
+import { createApplyTui } from '../lib/tui.js';
 import { isSinglePrLevel, readEffectiveLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
@@ -554,12 +555,36 @@ export async function runV2ApplyPipeline({
   const integrationEvery = pol?.runner?.integration_every ?? 1;
   const testSlots = pol?.runner?.test_slots ?? 1;
 
+  const parsedTasksForTui = parseTasksYaml(readText(tasksYamlPath));
+  const tasksDocForTui = parsedTasksForTui.ok ? parsedTasksForTui.doc : null;
+  let initialStateForTui = null;
+  if (tasksDocForTui) {
+    try {
+      initialStateForTui = deriveState(loadLedger(repoRoot, slug), tasksDocForTui);
+    } catch { /* ignore */ }
+  }
+  const tui = createApplyTui({
+    slug,
+    level: levelInfo?.effectiveLevel || '',
+    runnerMode,
+    harness: hCfg.harness,
+    model: hCfg.implModel,
+    tasksDoc: tasksDocForTui,
+    initialState: initialStateForTui,
+  });
+  if (!opts.json) {
+    tui.printBanner();
+  }
+
   const ac = new AbortController();
   let sigCount = 0;
   const onSig = () => {
     sigCount += 1;
     if (sigCount >= 2) {
       process.exit(130);
+    }
+    if (!opts.json) {
+      tui.printInterrupting();
     }
     ac.abort();
   };
@@ -583,8 +608,7 @@ export async function runV2ApplyPipeline({
       signal: ac.signal,
       onEvent: (ev) => {
         if (opts.json) return;
-        const taskLabel = ev.taskId ? ` [${ev.taskId}]` : '';
-        log.info(`[${slug}]${taskLabel} ${ev.type}${ev.payload?.reason ? ` (${ev.payload.reason})` : ''}`);
+        tui.handleEvent(ev);
       },
       executor: createHarnessExecutor({
         harness: hCfg.harness,
@@ -592,19 +616,7 @@ export async function runV2ApplyPipeline({
         repoRoot,
         slug,
         adapterOverride,
-        onProgress: opts.json ? null : (ev) => {
-          if (ev.type === 'log_path') {
-            const titlePart = ev.title ? `${ev.title} ` : '';
-            const acPart = ev.ac?.length ? `[${ev.ac.join(', ')}] ` : '';
-            log.info(`[${slug}] [${ev.taskId}] ${titlePart}${acPart}· live log: ${ev.logPath} (${ev.harness}${ev.model ? ` · ${ev.model}` : ''})`);
-          } else if (ev.type === 'file') {
-            log.info(`[${slug}] [${ev.taskId}]   ▸ ${ev.action} ${ev.file} (${ev.sizeKb} KB)`);
-          } else if (ev.type === 'idle') {
-            log.info(`[${slug}] [${ev.taskId}]   ⏳ waiting on '${ev.harness}' (idle ${ev.idleSec}s, total ${ev.totalSec}s)...`);
-          } else if (ev.type === 'harness_done') {
-            log.info(`[${slug}] [${ev.taskId}]   ✓ harness finished in ${ev.durationSec}s (${ev.commitCount} commit(s)) — running trusted tests...`);
-          }
-        },
+        onProgress: opts.json ? null : (ev) => tui.handleProgress(ev),
       }),
     });
 
@@ -613,9 +625,12 @@ export async function runV2ApplyPipeline({
       if (opts.json) {
         jsonOut({ changeId: slug, status: 'paused', pausedReason: reason, runId: res.runId, integrationBranch: res.integrationBranch });
       } else {
-        log.info(`[${slug}] Runner paused at checkpoint (${reason}).`);
-        log.info(`  -> Review progress with \`asdlc status ${slug} --json\`.`);
-        log.info(`  -> Resume the run with \`asdlc apply ${slug}\` (the integration branch and ledger are preserved).`);
+        tui.printSummary({
+          status: 'paused',
+          pausedReason: reason,
+          durationMs: res.durationMs,
+          state: res.state,
+        });
       }
       return { exitCode: 0, res, reviewLoopResult: null };
     }
@@ -651,7 +666,14 @@ export async function runV2ApplyPipeline({
   if (opts.json) {
     jsonOut(res);
   } else {
-    log.ok(`[${slug}] DAG run ${res.runId} finished: status=${res.status}, maxConcurrency=${res.maxObservedConcurrency}${reviewLoopResult ? `, review=${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})` : ''}`);
+    tui.printSummary({
+      status: res.status,
+      durationMs: res.durationMs,
+      state: res.state,
+    });
+    if (reviewLoopResult) {
+      log.info(`  review: ${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})`);
+    }
     if (res.status === 'completed') {
       const topo = resolveTopology({ repoRoot, slug, baseRef: baseBranch, cliMode: opts.mode });
       if (topo.isSinglePr) {
