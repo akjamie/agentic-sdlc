@@ -533,13 +533,22 @@ export async function runV2ApplyPipeline({
   }
 
   const levelInfo = readEffectiveLevel(repoRoot, slug, { baseRef: baseBranch });
+  let confidence = null;
+  let mandatoryHumanReview = false;
+  try {
+    const latest = loadLatestAssessment(repoRoot, slug);
+    if (latest) {
+      confidence = latest.risk?.confidence || null;
+      mandatoryHumanReview = Boolean(latest.governance?.mandatory_human_review);
+    }
+  } catch { /* ignore */ }
   const runnerMode = resolveRunnerMode({
     cliMode: opts.runnerMode,
     repoRoot,
     baseRef: baseBranch,
     riskLevel: levelInfo?.effectiveLevel || null,
-    confidence: levelInfo?.confidence || null,
-    mandatoryHumanReview: Boolean(levelInfo?.mandatoryHumanReview),
+    confidence,
+    mandatoryHumanReview,
   });
   const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
   const integrationEvery = pol?.runner?.integration_every ?? 1;
@@ -583,6 +592,17 @@ export async function runV2ApplyPipeline({
         repoRoot,
         slug,
         adapterOverride,
+        onProgress: opts.json ? null : (ev) => {
+          if (ev.type === 'log_path') {
+            log.info(`[${slug}] [${ev.taskId}] live log: ${ev.logPath} (${ev.harness}${ev.model ? ` · ${ev.model}` : ''})`);
+          } else if (ev.type === 'file') {
+            log.info(`[${slug}] [${ev.taskId}]   ▸ ${ev.action} ${ev.file} (${ev.sizeKb} KB)`);
+          } else if (ev.type === 'idle') {
+            log.info(`[${slug}] [${ev.taskId}]   ⏳ waiting on '${ev.harness}' (idle ${ev.idleSec}s, total ${ev.totalSec}s)...`);
+          } else if (ev.type === 'harness_done') {
+            log.info(`[${slug}] [${ev.taskId}]   ✓ harness finished in ${ev.durationSec}s (${ev.commitCount} commit(s)) — running trusted tests...`);
+          }
+        },
       }),
     });
 

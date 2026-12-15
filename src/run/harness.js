@@ -454,6 +454,8 @@ export function createHarnessExecutor({
   allowAutoApprove = null,
   requireRedCommit = null,
   adapterOverride = null,
+  onProgress = null,
+  heartbeatMs = 30000,
 }) {
   return async ({
     task,
@@ -473,22 +475,108 @@ export function createHarnessExecutor({
     const logPath = path.join(sddRunDir(repoRoot, slug, effectiveRunId), `${task.id}.log`);
     const prompt = buildTaskPrompt({ slug, task, worktreePath, specSlice, dependencySummary });
 
-    const out = await invokeHarness({
+    const emitProg = (ev) => {
+      if (typeof onProgress === 'function') {
+        try { onProgress(ev); } catch { /* ignore */ }
+      }
+    };
+
+    emitProg({
+      type: 'log_path',
+      taskId: task.id,
       harness,
-      role: 'impl',
       model,
-      prompt,
-      cwd: worktreePath,
-      env,
-      timeoutMs: task.timeoutMs ?? 300000,
-      signal,
-      logPath,
-      allowAutoApprove: autoApprove,
-      adapterOverride,
+      logPath: path.relative(repoRoot, logPath),
     });
+
+    const snapshotWorktreeFiles = () => {
+      const snap = new Map();
+      const skip = new Set(['.git', 'node_modules', '.asdlc', '.sdd']);
+      const walk = (dir, prefix = '') => {
+        let entries = [];
+        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        for (const ent of entries) {
+          if (skip.has(ent.name)) continue;
+          const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+          const full = path.join(dir, ent.name);
+          if (ent.isDirectory()) {
+            walk(full, rel);
+          } else if (ent.isFile()) {
+            try {
+              const st = fs.statSync(full);
+              snap.set(rel, { sig: `${st.size}:${Math.trunc(st.mtimeMs)}`, size: st.size });
+            } catch { /* ignore */ }
+          }
+        }
+      };
+      walk(worktreePath);
+      return snap;
+    };
+
+    const startedAt = Date.now();
+    let lastActivityAt = startedAt;
+    let lastIdleLogAt = startedAt;
+    let prevSnap = snapshotWorktreeFiles();
+    const monitor = onProgress ? setInterval(() => {
+      const now = Date.now();
+      const curSnap = snapshotWorktreeFiles();
+      for (const [rel, info] of curSnap.entries()) {
+        const prev = prevSnap.get(rel);
+        if (!prev || prev.sig !== info.sig) {
+          emitProg({
+            type: 'file',
+            taskId: task.id,
+            action: prev ? 'updated' : 'created',
+            file: rel,
+            sizeKb: (info.size / 1024).toFixed(1),
+          });
+          lastActivityAt = now;
+        }
+      }
+      prevSnap = curSnap;
+      const idleMs = now - lastActivityAt;
+      if (idleMs >= heartbeatMs && (now - lastIdleLogAt) >= heartbeatMs) {
+        emitProg({
+          type: 'idle',
+          taskId: task.id,
+          harness,
+          idleSec: Math.round(idleMs / 1000),
+          totalSec: Math.round((now - startedAt) / 1000),
+        });
+        lastIdleLogAt = now;
+      }
+    }, 2000) : null;
+    monitor?.unref?.();
+
+    let out;
+    try {
+      out = await invokeHarness({
+        harness,
+        role: 'impl',
+        model,
+        prompt,
+        cwd: worktreePath,
+        env,
+        timeoutMs: task.timeoutMs ?? 300000,
+        signal,
+        logPath,
+        allowAutoApprove: autoApprove,
+        adapterOverride,
+        onStdout: () => { lastActivityAt = Date.now(); },
+        onStderr: () => { lastActivityAt = Date.now(); },
+      });
+    } finally {
+      if (monitor) clearInterval(monitor);
+    }
 
     const revListRaw = git(['rev-list', '--reverse', `${baseSha}..HEAD`], worktreePath, { allowFail: true }) || '';
     const commits = revListRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    emitProg({
+      type: 'harness_done',
+      taskId: task.id,
+      durationSec: ((Date.now() - startedAt) / 1000).toFixed(1),
+      commitCount: commits.length,
+    });
     if (commits.length === 0) {
       return { blocked: true, reason: 'harness_produced_no_commits' };
     }
