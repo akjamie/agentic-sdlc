@@ -537,7 +537,21 @@ export async function runV2ApplyPipeline({
   let confidence = null;
   let mandatoryHumanReview = false;
   try {
-    const latest = loadLatestAssessment(repoRoot, slug);
+    let latest = loadLatestAssessment(repoRoot, slug);
+    const proposalPath = path.join(changeDir(repoRoot, slug), 'proposal.md');
+    if ((!latest || latest.risk?.confidence === 'low') && exists(proposalPath)) {
+      try {
+        const refreshed = await assess({
+          repoRoot,
+          changeId: slug,
+          stage: 'spec',
+          baseRef: baseBranch,
+        });
+        if (refreshed?.risk?.confidence) {
+          latest = refreshed;
+        }
+      } catch { /* keep previous assessment if refresh fails */ }
+    }
     if (latest) {
       confidence = latest.risk?.confidence || null;
       mandatoryHumanReview = Boolean(latest.governance?.mandatory_human_review);
