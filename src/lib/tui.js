@@ -150,6 +150,9 @@ export function createApplyTui({
   let doneCount = Object.values(initialState?.tasks || {}).filter((t) => t.status === 'done').length;
   let spinnerActive = false;
   let spinnerTick = 0;
+  let ticker = null;
+  let activeTaskLabel = '';
+  let activeStartedAt = 0;
 
   const taskRuntime = new Map();
   const getTaskRt = (id) => {
@@ -157,6 +160,33 @@ export function createApplyTui({
       taskRuntime.set(id, { seenFiles: new Set(), printedFiles: 0, extraFiles: 0, headerPrinted: false, lastIdleLogged: 0 });
     }
     return taskRuntime.get(id);
+  };
+
+  const renderSpinner = () => {
+    if (!c.isTTY || !activeTaskLabel) return;
+    const frame = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
+    spinnerTick += 1;
+    spinnerActive = true;
+    const elapsedSec = Math.max(0, Math.round((Date.now() - activeStartedAt) / 1000));
+    stream.write(`\r\u001b[2K  ${c.dim(`${frame} ${activeTaskLabel} (${elapsedSec}s)`)}`);
+  };
+
+  const startTicker = (label) => {
+    activeTaskLabel = label;
+    activeStartedAt = Date.now();
+    if (!c.isTTY) return;
+    if (ticker) clearInterval(ticker);
+    renderSpinner();
+    ticker = setInterval(renderSpinner, 1000);
+    ticker?.unref?.();
+  };
+
+  const stopTicker = () => {
+    if (ticker) {
+      clearInterval(ticker);
+      ticker = null;
+    }
+    activeTaskLabel = '';
   };
 
   const clearSpinner = () => {
@@ -170,6 +200,9 @@ export function createApplyTui({
   const writeLine = (line = '') => {
     clearSpinner();
     stream.write(`${line}\n`);
+    if (c.isTTY && activeTaskLabel) {
+      renderSpinner();
+    }
   };
 
   const printBanner = () => {
@@ -205,6 +238,7 @@ export function createApplyTui({
       writeLine('');
       writeLine(`${c.cyan('▸')} ${c.bold(`[${ev.taskId}]`)} ${title}${acPart}`);
       writeLine(`  ${c.dim(`log: ${ev.logPath}`)}`);
+      startTicker(`running '${ev.harness || harness}'...`);
     } else if (ev.type === 'file') {
       const key = ev.file;
       if (rt.seenFiles.has(key)) return;
@@ -218,15 +252,14 @@ export function createApplyTui({
       }
     } else if (ev.type === 'idle') {
       if (c.isTTY) {
-        const frame = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
-        spinnerTick += 1;
-        spinnerActive = true;
-        stream.write(`\r\u001b[2K  ${c.dim(`${frame} waiting on '${ev.harness}' (idle ${ev.idleSec}s · total ${ev.totalSec}s)`)}`);
+        activeTaskLabel = `waiting on '${ev.harness}' (idle ${ev.idleSec}s)`;
+        renderSpinner();
       } else if (ev.idleSec >= 60 && ev.idleSec - rt.lastIdleLogged >= 60) {
         rt.lastIdleLogged = ev.idleSec;
         writeLine(`  ${c.dim(`… waiting on '${ev.harness}' (idle ${ev.idleSec}s · total ${ev.totalSec}s)`)}`);
       }
     } else if (ev.type === 'harness_done') {
+      stopTicker();
       clearSpinner();
       if (rt.extraFiles > 0) {
         writeLine(`  ${c.dim(`… +${rt.extraFiles} more file(s) (see log)`)}`);
@@ -254,6 +287,7 @@ export function createApplyTui({
       return;
     }
     if (ev.type === 'blocked') {
+      stopTicker();
       const reason = humanizeReason(ev.payload?.reason);
       const retryable = isRetryableBlockReason(ev.payload?.reason);
       const icon = retryable ? c.yellow('↻') : c.red('✗');
@@ -262,15 +296,18 @@ export function createApplyTui({
       return;
     }
     if (ev.type === 'run.paused' || ev.type === 'run.finished') {
+      stopTicker();
       clearSpinner();
     }
   };
 
   const printInterrupting = () => {
+    stopTicker();
     writeLine(`\n${c.yellow('⚠')} Interrupting gracefully (finishing cleanup, press Ctrl+C again to force exit)...`);
   };
 
   const printSummary = ({ status, pausedReason = null, durationMs = 0, state = null } = {}) => {
+    stopTicker();
     clearSpinner();
     const summary = summarizeDagTasks(tasksDoc, state);
     const dur = formatDuration(durationMs);
