@@ -619,6 +619,7 @@ export async function runV2ApplyPipeline({
       onRiskCheck: runnerMode === 'goal' ? createMidRunRiskCheck(repoRoot, slug, baseBranch) : null,
       integrationTestEvery: integrationEvery,
       testSlotCapacity: testSlots,
+      defaultTimeoutMs: Number(pol?.runner?.task_timeout_ms) || 600000,
       signal: ac.signal,
       onEvent: (ev) => {
         if (opts.json) return;
