@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { newChange } from '../src/commands/new.js';
 import { driveSpecAuthoring, settleClarifications, extractOpenQuestions, generateTasksYamlFromSpecs } from '../src/run/planner.js';
 import { ensureTasksYamlForApply, classifyApplyRoute, runV2ApplyPipeline } from '../src/commands/apply.js';
+import { resolveTrustedTestCommand } from '../src/run/testing.js';
 import { runLint } from '../src/commands/lint.js';
 import { parseTasksYaml, validateTasksDag } from '../src/run/tasks-schema.js';
 import { parseJsonOutput } from '../src/run/harness.js';
@@ -472,6 +473,25 @@ test('newChange: resumes incomplete or --resume draft changes, and blocks approv
       () => newChange('draft resume feature', { repoRoot: repo, openspec: false, id: 'resume-demo', resume: true }),
       (err) => err?.code === 'CHANGE_ALREADY_APPROVED'
     );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('resolveTrustedTestCommand: greenfield fallback uses allowlisted worktree test runner when baseRef has none', () => {
+  const repo = tmpRepo();
+  try {
+    // baseRef (main) has no openspec/config.yaml test.runner and no package.json
+    assert.throws(
+      () => resolveTrustedTestCommand(repo, { baseRef: 'main' }),
+      (err) => err?.code === 'TRUSTED_TEST_CMD_MISSING'
+    );
+    const wt = path.join(repo, '.tmp-wt');
+    fs.mkdirSync(path.join(wt, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(wt, 'test', 'sample.test.mjs'), '');
+    const resolved = resolveTrustedTestCommand(repo, { baseRef: 'main', worktreePath: wt });
+    assert.equal(resolved.command, 'node --test');
+    assert.equal(resolved.source, 'greenfield:allowlisted');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
