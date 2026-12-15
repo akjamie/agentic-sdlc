@@ -30,6 +30,14 @@ test('parseTestReport treats ENOENT inside failing node-spec/TAP assertion as va
   const unstructured = parseStructuredTestReport('', 'spawn opencode ENOENT', 1);
   assert.equal(unstructured.isValidRed, false);
   assert.equal(unstructured.errorKind, 'compile_or_env');
+
+  const missingTargetModule = parseStructuredTestReport(
+    '✖ test/skeleton-rules.test.mjs (1.0ms)\n  Error [ERR_MODULE_NOT_FOUND]: Cannot find module \'../scripts/lib/skeleton-rules.mjs\'\nℹ tests 1\nℹ pass 0\nℹ fail 1',
+    '',
+    1
+  );
+  assert.equal(missingTargetModule.isValidRed, true);
+  assert.equal(missingTargetModule.errorKind, 'assertion');
 });
 
 test('parseJsonOutput extracts sessionID and adapters pass sessionId only for non-review role', () => {

@@ -9,8 +9,8 @@ import { fail } from '../lib/errors.js';
 import { acquireSlot, releaseLock } from './locks.js';
 import { spawnSupervised } from './process.js';
 
-const COMPILE_OR_ENV_RE = /\b(SyntaxError|ReferenceError|ERR_MODULE_NOT_FOUND|Cannot find module|Cannot find package|error TS\d+|Compilation failed|EACCES)\b/;
-const ENV_SPAWN_RE = /\b(ENOENT|EACCES)\b/;
+const COMPILE_OR_ENV_RE = /\b(SyntaxError|ReferenceError|Cannot find package|error TS\d+|Compilation failed|EACCES)\b/;
+const ENV_SPAWN_RE = /\b(ERR_MODULE_NOT_FOUND|Cannot find module|ENOENT|EACCES)\b/;
 
 function sha256(text) {
   return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
