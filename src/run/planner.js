@@ -208,10 +208,18 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
   // from being consumed as answers to round-2 questions.
   const answers = Array.isArray(opts.answers) ? [...opts.answers] : [];
   const settledHistory = [];
-  const intakeNote = '';
+  const intakeIndexPath = path.join(cdir, 'intake', 'index.yaml');
+  const intakeNote = exists(intakeIndexPath)
+    ? `Read openspec/changes/${slug}/intake/index.yaml and the captured files under openspec/changes/${slug}/intake/ before authoring.`
+    : '';
   const designSeeded = exists(path.join(cdir, 'design.md'));
+  const planTimeoutMs = Number(opts.planTimeoutMs) || 600000;
+  const heartbeatMs = Number(opts.heartbeatMs) || 15000;
 
-  log.info(`[standalone] Driving planning harness '${hCfg.harness}'${hCfg.implModel ? ` (${hCfg.implModel})` : ''} to author the spec for '${slug}'...`);
+  log.info(`[standalone] Driving planning harness '${hCfg.harness}'${hCfg.implModel ? ` (model: ${hCfg.implModel})` : ''} to author the spec for '${slug}'...`);
+  if (intakeNote) {
+    log.info(`[standalone] intake attached: openspec/changes/${slug}/intake/`);
+  }
 
   for (let round = 1; round <= maxRounds; round += 1) {
     const prompt = buildSpecAuthoringPrompt({
@@ -222,17 +230,32 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
       designSeeded,
       answered: settledHistory,
     });
-    await invokeHarness({
-      harness: hCfg.harness,
-      role: 'impl',
-      model: hCfg.implModel,
-      prompt,
-      cwd: repoRoot,
-      timeoutMs: Number(opts.planTimeoutMs) || 600000,
-      allowAutoApprove,
-      logPath: path.join(sddRunDir(repoRoot, slug, 'plan'), `round-${round}.log`),
-      adapterOverride: opts.adapterOverride,
-    });
+    const roundLogPath = path.join(sddRunDir(repoRoot, slug, 'plan'), `round-${round}.log`);
+    log.info(`[standalone] round ${round}/${maxRounds}: invoking '${hCfg.harness}' (timeout: ${Math.round(planTimeoutMs / 1000)}s)...`);
+    log.info(`[standalone]   log: ${path.relative(repoRoot, roundLogPath)}`);
+    const startedAt = Date.now();
+    const hb = setInterval(() => {
+      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+      log.info(`[standalone] still waiting on '${hCfg.harness}' (round ${round}/${maxRounds}, ${elapsedSec}s elapsed)...`);
+    }, heartbeatMs);
+    hb.unref?.();
+    try {
+      await invokeHarness({
+        harness: hCfg.harness,
+        role: 'impl',
+        model: hCfg.implModel,
+        prompt,
+        cwd: repoRoot,
+        timeoutMs: planTimeoutMs,
+        allowAutoApprove,
+        logPath: roundLogPath,
+        adapterOverride: opts.adapterOverride,
+      });
+    } finally {
+      clearInterval(hb);
+    }
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    log.ok(`[standalone] round ${round}/${maxRounds} harness completed in ${elapsedSec}s`);
 
     const clarPath = path.join(cdir, 'clarifications.md');
     const open = exists(clarPath) ? extractOpenQuestions(readText(clarPath)) : [];
