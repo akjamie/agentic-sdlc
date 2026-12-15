@@ -433,9 +433,10 @@ export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], depe
   lines.push(
     '',
     'Instructions:',
-    '1. Only modify files matching the Allowed Scope above.',
-    '2. Follow TDD: commit failing test first (red), then commit minimal implementation (green) without modifying test files in the green commit.',
-    '3. Do NOT edit openspec/changes/*/proposal.md, specs/**, or tasks.yaml.'
+    `1. STRICTLY implement ONLY the Acceptance Criteria listed above (${(task.ac || []).join(', ') || 'for this task'}). Do NOT implement other tasks' ACs or create unrelated files.`,
+    '2. Only modify or create files matching the Allowed Scope above that are directly required for this task.',
+    '3. Follow TDD: commit failing test first (red), then commit minimal implementation (green) without modifying test files in the green commit.',
+    '4. Do NOT edit openspec/changes/*/proposal.md, specs/**, or tasks.yaml.'
   );
   return lines.join('\n');
 }
@@ -484,6 +485,8 @@ export function createHarnessExecutor({
     emitProg({
       type: 'log_path',
       taskId: task.id,
+      title: task.title || '',
+      ac: task.ac || [],
       harness,
       model,
       logPath: path.relative(repoRoot, logPath),
@@ -557,7 +560,7 @@ export function createHarnessExecutor({
         prompt,
         cwd: worktreePath,
         env,
-        timeoutMs: task.timeoutMs ?? 300000,
+        timeoutMs: task.timeoutMs ?? (Number(pol?.runner?.task_timeout_ms) || 600000),
         signal,
         logPath,
         allowAutoApprove: autoApprove,

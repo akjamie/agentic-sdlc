@@ -594,7 +594,9 @@ export async function runV2ApplyPipeline({
         adapterOverride,
         onProgress: opts.json ? null : (ev) => {
           if (ev.type === 'log_path') {
-            log.info(`[${slug}] [${ev.taskId}] live log: ${ev.logPath} (${ev.harness}${ev.model ? ` · ${ev.model}` : ''})`);
+            const titlePart = ev.title ? `${ev.title} ` : '';
+            const acPart = ev.ac?.length ? `[${ev.ac.join(', ')}] ` : '';
+            log.info(`[${slug}] [${ev.taskId}] ${titlePart}${acPart}· live log: ${ev.logPath} (${ev.harness}${ev.model ? ` · ${ev.model}` : ''})`);
           } else if (ev.type === 'file') {
             log.info(`[${slug}] [${ev.taskId}]   ▸ ${ev.action} ${ev.file} (${ev.sizeKb} KB)`);
           } else if (ev.type === 'idle') {
