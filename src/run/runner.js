@@ -195,11 +195,12 @@ export async function runChangeDag(changeId, opts = {}) {
     }
 
     // Persist recovery requeues into the ledger so scheduler and status --json agree
+    const RETRYABLE_BLOCK_RE = /^(?:aborted|timeout_|No trusted test runner configured|upstream_dependency_blocked)/;
     const requeuedSet = new Set(rec.downgraded);
     for (const t of Object.values(state.tasks)) {
       if (t.status === 'interrupted') {
         requeuedSet.add(t.id);
-      } else if (t.status === 'blocked' && (t.reason === 'aborted' || /^timeout_/.test(t.reason || ''))) {
+      } else if (t.status === 'blocked' && RETRYABLE_BLOCK_RE.test(t.reason || '')) {
         requeuedSet.add(t.id);
       }
     }
