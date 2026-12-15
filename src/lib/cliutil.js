@@ -51,15 +51,16 @@ export function deriveChangeSlug(input, opts = {}) {
   const asciiWords = cleaned
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/\s+/)
-    .filter(Boolean);
+    .map((w) => w.replace(/^-+|-+$/g, ''))
+    .filter((w) => /[a-z0-9]/.test(w));
 
   const words = [...new Set(asciiWords)].slice(0, 5);
 
-  const keywords = words.join('-');
+  const keywords = words.join('-').replace(/^-+|-+$/g, '');
   if (ticket && keywords) return `${ticket}-${keywords}`.slice(0, 40).replace(/-+$/, '');
   if (ticket) return ticket;
   if (keywords) return keywords.slice(0, 40).replace(/-+$/, '');
-  const fallback = toChangeSlug(text).slice(0, 40);
+  const fallback = toChangeSlug(text).slice(0, 40).replace(/^-+|-+$/g, '');
   if (fallback) return fallback;
 
   // Non-ASCII fallback when no ASCII terms matched: generate deterministic slug from content hash
