@@ -74,6 +74,7 @@ test('createApplyTui deduplicates files, caps inline file lines, and prints summ
   });
 
   const out = stream.text();
+  assert.match(out, /▄▀█ █▀ █▀▄ █   █▀▀/);
   assert.match(out, /asdlc apply · demo/);
   assert.match(out, /\[T2\] Task Two \(AC2\)/);
   assert.match(out, /\+2 more file\(s\)/);

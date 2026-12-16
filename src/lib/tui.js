@@ -106,6 +106,13 @@ function formatIdList(items, limit = 8) {
   return `${ids.slice(0, limit).join(', ')}, +${ids.length - limit} more`;
 }
 
+export function renderLogo({ subtitle = 'Agentic SDLC · v2', stream = process.stdout } = {}) {
+  const c = makePainters(stream);
+  const line1 = c.cyan(c.bold('▄▀█ █▀ █▀▄ █   █▀▀'));
+  const line2 = `${c.cyan(c.bold('█▀█ ▄█ █▄▀ █▄▄ █▄▄'))}${subtitle ? `  ${c.dim(subtitle)}` : ''}`;
+  return [line1, line2];
+}
+
 export function renderDagStatusLines(slug, tasksDoc, dagState, { stream = process.stdout } = {}) {
   const c = makePainters(stream);
   const summary = summarizeDagTasks(tasksDoc, dagState);
@@ -270,6 +277,9 @@ export function createApplyTui({
     ].filter(Boolean).join(' · ');
 
     writeLine('');
+    for (const logoLine of renderLogo({ stream })) {
+      writeLine(logoLine);
+    }
     writeLine(`${c.cyan('┌')} ${c.bold(`asdlc apply · ${slug}`)}`);
     if (meta) writeLine(`${c.cyan('│')} ${c.dim(meta)}`);
     if (init.total > 0) writeLine(`${c.cyan('└')} ${c.dim(counts)}`);
