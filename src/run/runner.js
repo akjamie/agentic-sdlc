@@ -217,13 +217,12 @@ export async function runChangeDag(changeId, opts = {}) {
       }));
     }
 
-    // Persist recovery requeues into the ledger so scheduler and status --json agree
-    const RETRYABLE_BLOCK_RE = /^(?:aborted|timeout_|No trusted test runner configured|upstream_dependency_blocked|invalid_red_report:compile_or_env|harness_produced_no_commits)/;
+    // Persist recovery requeues into the ledger so scheduler and status --json agree.
+    // Any interrupted or blocked task from a previous run is retried by default on resume
+    // (subject to countsAgainstBudget / max_iterations_exhausted).
     const requeuedSet = new Set(rec.downgraded);
     for (const t of Object.values(state.tasks)) {
-      if (t.status === 'interrupted') {
-        requeuedSet.add(t.id);
-      } else if (t.status === 'blocked' && RETRYABLE_BLOCK_RE.test(t.reason || '')) {
+      if (t.status === 'interrupted' || t.status === 'blocked') {
         requeuedSet.add(t.id);
       }
     }
