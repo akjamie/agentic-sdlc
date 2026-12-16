@@ -178,6 +178,7 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
       if (onStderr) onStderr(text);
     });
 
+    child.stdin?.on('error', () => { /* ignore EPIPE/EOF if child closes stdin early */ });
     if (input !== null && input !== undefined) {
       child.stdin?.write(input);
     }

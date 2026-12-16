@@ -88,7 +88,7 @@ export const HARNESS_ADAPTERS = {
     probeArgs: ['--version'],
     useStdin: true,
     buildArgs({ model, role, allowAutoApprove = true }) {
-      const args = ['-p', '--output-format', 'json'];
+      const args = ['--input-format', 'text', '--output-format', 'json'];
       if (role === 'review') {
         args.push('--new-project', '--mode', 'plan');
       } else if (allowAutoApprove) {
