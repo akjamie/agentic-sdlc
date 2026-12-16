@@ -405,7 +405,7 @@ export function checkSpecSymbols(repoRoot, cdir, specFiles = [], changedFiles = 
   };
 }
 
-const HIGH_BLAST_CONFIG_RE = /(?:^|\/)(?:config\/[^/]+\.(?:ya?ml|json|toml)|\.env(?:\.[a-z0-9]+)?|AGENTS\.md|REVIEW\.md|\.agents\/|\.github\/workflows\/|\.sdlc\/policy\.yaml|openspec\/config\.yaml)/i;
+const HIGH_BLAST_CONFIG_RE = /(?:^|\/)(?:config\/[^/]+\.(?:ya?ml|json|toml)|\.env(?:\.[a-z0-9]+)?|AGENTS\.md|REVIEW\.md|\.agents\/|\.github\/workflows\/|\.(?:sdd|sdlc)\/policy\.yaml|openspec\/config\.yaml)/i;
 const UNIQUE_ROOT_GOVERNANCE_NAMES = new Set(['AGENTS.md', 'REVIEW.md']);
 
 function escapeRegExp(str) {
@@ -592,7 +592,7 @@ export function runVerify(changeId, opts = {}) {
         .split(/\r?\n/)
         .map((line) => line.slice(3).trim().replace(/^"(.*)"$/, '$1'))
         .map((f) => (f.includes(' -> ') ? f.split(' -> ').pop().trim() : f))
-        .filter((f) => f && !f.startsWith('.sdlc/') && !f.startsWith('graphify-out/'))
+        .filter((f) => f && !f.startsWith('.asdlc/') && !f.startsWith('.sdlc/') && !f.startsWith('graphify-out/'))
     : [];
   const changedFiles = Array.from(new Set([...committedChangedFiles, ...workingTreeFiles]));
   const changeOnMain = changeOnRef(repoRoot, branch, slug);

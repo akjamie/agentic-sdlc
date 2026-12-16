@@ -30,7 +30,7 @@ function setupTestRepo() {
   return tmp;
 }
 
-test('telemetry recordEvent: writes valid JSONL and auto-creates .sdlc/.gitignore (fail-silent anti-leak)', () => {
+test('telemetry recordEvent: writes valid JSONL and auto-creates .asdlc/.gitignore (fail-silent anti-leak)', () => {
   const repo = setupTestRepo();
   try {
     recordEvent('gate.evaluated', {
@@ -41,9 +41,9 @@ test('telemetry recordEvent: writes valid JSONL and auto-creates .sdlc/.gitignor
       change: 'feat-auth',
     }, { repoRoot: repo });
 
-    const sdlcDir = path.join(repo, '.sdlc');
-    const gitignorePath = path.join(sdlcDir, '.gitignore');
-    const eventsFile = path.join(sdlcDir, 'events.jsonl');
+    const asdlcDir = path.join(repo, '.asdlc');
+    const gitignorePath = path.join(asdlcDir, '.gitignore');
+    const eventsFile = path.join(asdlcDir, 'events.jsonl');
 
     assert.equal(fs.existsSync(gitignorePath), true);
     assert.match(fs.readFileSync(gitignorePath, 'utf8'), /events\.jsonl/);
@@ -91,7 +91,7 @@ test('telemetry readLocalEvents & getChangeIteration: parses and derives iterati
     assert.equal(fails.length, 2);
 
     // Corrupt lines are ignored without throwing
-    const eventsFile = path.join(repo, '.sdlc', 'events.jsonl');
+    const eventsFile = path.join(repo, '.asdlc', 'events.jsonl');
     fs.appendFileSync(eventsFile, 'NOT_JSON\n{"incomplete":\n', 'utf8');
     const safeRead = readLocalEvents(repo, { change: 'feat-x' });
     assert.equal(safeRead.length, 4);
@@ -208,11 +208,11 @@ test('CLI: asdlc status --metrics renders dashboard and supports --json', () => 
   }
 });
 
-test('stageImplementationChanges: physical defense skips .sdlc/events.jsonl', () => {
+test('stageImplementationChanges: physical defense skips .asdlc/events.jsonl', () => {
   const repo = setupTestRepo();
   try {
     recordEvent('gate.evaluated', { stage: 'verify', gate: 'tests', status: 'fail' }, { repoRoot: repo });
-    const eventsPath = path.join(repo, '.sdlc', 'events.jsonl');
+    const eventsPath = path.join(repo, '.asdlc', 'events.jsonl');
     assert.equal(fs.existsSync(eventsPath), true);
 
     const stagedRes = stageImplementationChanges(repo);
@@ -265,9 +265,9 @@ test('CLI lint and verify: record telemetry events and populate GITHUB_STEP_SUMM
 test('telemetry events log size limit protection: trims file when exceeding 5MB', () => {
   const repo = setupTestRepo();
   try {
-    const sdlcDir = path.join(repo, '.sdlc');
-    fs.mkdirSync(sdlcDir, { recursive: true });
-    const eventsFile = path.join(sdlcDir, 'events.jsonl');
+    const asdlcDir = path.join(repo, '.asdlc');
+    fs.mkdirSync(asdlcDir, { recursive: true });
+    const eventsFile = path.join(asdlcDir, 'events.jsonl');
 
     // Create a 6MB file with 3000 lines
     const dummyLine = JSON.stringify({ v: 1, type: 'dummy', payload: 'a'.repeat(2000) }) + '\n';
@@ -392,7 +392,7 @@ test('telemetry recordEvent: respects ASDLC_NO_TELEMETRY=1 and NODE_TEST_CONTEXT
   process.env.ASDLC_NO_TELEMETRY = '1';
   try {
     recordEvent('gate.evaluated', { stage: 'verify', gate: 'test', status: 'fail' }, { repoRoot: repo });
-    assert.equal(fs.existsSync(path.join(repo, '.sdlc', 'events.jsonl')), false);
+    assert.equal(fs.existsSync(path.join(repo, '.asdlc', 'events.jsonl')), false);
   } finally {
     if (prev === undefined) delete process.env.ASDLC_NO_TELEMETRY;
     else process.env.ASDLC_NO_TELEMETRY = prev;
@@ -400,7 +400,7 @@ test('telemetry recordEvent: respects ASDLC_NO_TELEMETRY=1 and NODE_TEST_CONTEXT
   }
 
   // NODE_TEST_CONTEXT is set by `node --test`: writing to process.cwd() must be skipped
-  const cwdEvents = path.join(process.cwd(), '.sdlc', 'events.jsonl');
+  const cwdEvents = path.join(process.cwd(), '.asdlc', 'events.jsonl');
   const hadBefore = fs.existsSync(cwdEvents);
   const sizeBefore = hadBefore ? fs.statSync(cwdEvents).size : 0;
   recordEvent('gate.evaluated', { stage: 'verify', gate: 'cwd-guard', status: 'fail' }, { repoRoot: process.cwd() });

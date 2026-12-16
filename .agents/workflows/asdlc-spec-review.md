@@ -17,7 +17,7 @@ Provide a PR URL, PR number, or local `<CHANGE_ID>` inside your AI Agent session
 
 ## Behavior
 
-1. **Trusted Grounding**: Inspect `proposal.md`, `design.md`, `clarifications.md`, `specs/**`, and `explore.md`. When reviewing a PR, read `REVIEW.md` / `.sdlc/policy.yaml` from `origin/<baseBranch>`.
+1. **Trusted Grounding**: Inspect `proposal.md`, `design.md`, `clarifications.md`, `specs/**`, and `explore.md`. When reviewing a PR, read `REVIEW.md` / `.sdd/policy.yaml` from `origin/<baseBranch>`.
 2. **7-Dimension Audit (D1–D7)**:
    - Completeness, ambiguity/contradiction, cross-repo consistency, contract impact, testability, security/privacy, and UI/API design soundness.
 3. **Structured Output & Round Anchor**:

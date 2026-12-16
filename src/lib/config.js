@@ -29,7 +29,7 @@ export function validateHarness(name) {
 
 /**
  * Resolves harness & role models across:
- * CLI > Env > Repo (.sdlc/policy.yaml) > Global (~/.asdlc/config.yaml) > Default ('opencode').
+ * CLI > Env > Repo (.sdd/policy.yaml) > Global (~/.asdlc/config.yaml) > Default ('opencode').
  *
  * Fallback rules:
  * - `runner.harness` defaults to 'opencode'.
@@ -222,7 +222,7 @@ export function validateWorkflowMode(mode) {
 
 /**
  * Resolves the effective workflow mode across the 5-tier precedence chain:
- * CLI (--mode) > Env (ASDLC_WORKFLOW_MODE) > Repo (.sdlc/policy.yaml) > Global (~/.asdlc/config.yaml) > Default ('supervised')
+ * CLI (--mode) > Env (ASDLC_WORKFLOW_MODE) > Repo (.sdd/policy.yaml) > Global (~/.asdlc/config.yaml) > Default ('supervised')
  *
  * Enforces monotonic policy tightening against repo floor:
  * If repo policy specifies a workflow_mode floor (e.g. 'supervised' or 'spec-first'),
@@ -283,7 +283,7 @@ export function resolveWorkflowMode({
     if (requestedRank < floorRank) {
       fail(`cannot downgrade workflow mode to '${requestedMode}': repository policy enforces '${repoFloor}' as minimum security floor`, {
         code: 'ILLEGAL_MODE_DOWNGRADE',
-        hint: `Repository policy (.sdlc/policy.yaml) sets a minimum floor of '${repoFloor}'. You may tighten it to stricter modes, but cannot relax it.`
+        hint: `Repository policy (.sdd/policy.yaml) sets a minimum floor of '${repoFloor}'. You may tighten it to stricter modes, but cannot relax it.`
       });
     }
   }

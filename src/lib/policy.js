@@ -3,8 +3,9 @@ import { exists } from './fs.js';
 import { readYaml, parseYaml } from './yaml.js';
 import { git } from './git.js';
 
-// Platform-owned strategy file (v6 7.3). Loaded from .sdlc/policy.yaml.
-export const POLICY_REL = '.sdlc/policy.yaml';
+// Platform-owned strategy file. Loaded from .sdd/policy.yaml (with .sdlc/policy.yaml legacy fallback).
+export const POLICY_REL = '.sdd/policy.yaml';
+export const LEGACY_POLICY_REL = '.sdlc/policy.yaml';
 
 export function changeLockedPaths(slug) {
   return [`openspec/changes/${slug}/proposal.md`, `openspec/changes/${slug}/specs`];
@@ -42,9 +43,11 @@ function deepMerge(base, over) {
 export function loadPolicyFromRef(repoRoot, ref) {
   if (!ref) return loadPolicy(repoRoot);
   try {
-    const raw = git(['show', `${ref}:${POLICY_REL}`], repoRoot, { allowFail: true });
-    if (!raw) return { ...DEFAULT_POLICY };
-    return deepMerge(DEFAULT_POLICY, parseYaml(raw) ?? {});
+    for (const rel of [POLICY_REL, LEGACY_POLICY_REL]) {
+      const raw = git(['show', `${ref}:${rel}`], repoRoot, { allowFail: true });
+      if (raw) return deepMerge(DEFAULT_POLICY, parseYaml(raw) ?? {});
+    }
+    return { ...DEFAULT_POLICY };
   } catch {
     return { ...DEFAULT_POLICY };
   }
@@ -52,13 +55,16 @@ export function loadPolicyFromRef(repoRoot, ref) {
 
 export function loadPolicy(repoRoot, { baseRef } = {}) {
   if (baseRef) return loadPolicyFromRef(repoRoot, baseRef);
-  const p = path.join(repoRoot, POLICY_REL);
-  if (!exists(p)) return { ...DEFAULT_POLICY };
-  try {
-    return deepMerge(DEFAULT_POLICY, readYaml(p) ?? {});
-  } catch {
-    return { ...DEFAULT_POLICY };
+  for (const rel of [POLICY_REL, LEGACY_POLICY_REL]) {
+    const p = path.join(repoRoot, rel);
+    if (!exists(p)) continue;
+    try {
+      return deepMerge(DEFAULT_POLICY, readYaml(p) ?? {});
+    } catch {
+      return { ...DEFAULT_POLICY };
+    }
   }
+  return { ...DEFAULT_POLICY };
 }
 
 // Gitignore-style glob: * = within a segment, ** = across segments.

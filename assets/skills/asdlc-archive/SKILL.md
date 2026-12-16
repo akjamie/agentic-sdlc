@@ -26,7 +26,7 @@ Confirm with the user:
 Wait for human confirmation before proceeding.
 
 ### Step 2: Capture Durable Lessons Learned
-Before archiving, check if this change introduced durable governance knowledge or constitutional contracts (`.sdlc/policy.yaml`, `openspec/config.yaml`, `governance/**`). If so, `AGENTS.md` will be refreshed automatically, or run `asdlc archive <CHANGE_ID> --agents`.
+Before archiving, check if this change introduced durable governance knowledge or constitutional contracts (`.sdd/policy.yaml`, `openspec/config.yaml`, `governance/**`). If so, `AGENTS.md` will be refreshed automatically, or run `asdlc archive <CHANGE_ID> --agents`.
 
 ### Step 3: Execute `asdlc archive`
 For a single merged change:
