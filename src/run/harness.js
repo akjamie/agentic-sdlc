@@ -8,7 +8,7 @@ import { fail } from '../lib/errors.js';
 import { loadPolicy, changeLockedPaths } from '../lib/policy.js';
 import { spawnSupervised, formatShellCommand } from './process.js';
 import { appendEvent, loadLedger, deriveState } from './ledger.js';
-import { runTrustedTestInWorktree, isWorktreeClean } from './testing.js';
+import { runTrustedTestInWorktree, isWorktreeClean, getDirtyWorktreePaths } from './testing.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from './worktree.js';
 import { isScopeWithinEnvelope } from './tasks-schema.js';
 
@@ -24,6 +24,40 @@ export function validateModelName(model) {
     });
   }
   return s;
+}
+
+function linkInstalledNodeModules(fromDir, toDir, maxDepth = 3) {
+  const linked = [];
+  const walk = (rel, depth) => {
+    const srcBase = rel ? path.join(fromDir, rel) : fromDir;
+    let entries;
+    try {
+      entries = fs.readdirSync(srcBase, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+      if (ent.name === '.git' || ent.name === '.asdlc' || ent.name === '.sdd') continue;
+      const childRel = rel ? path.join(rel, ent.name) : ent.name;
+      if (ent.name === 'node_modules') {
+        const dstParent = rel ? path.join(toDir, rel) : toDir;
+        const dstNm = path.join(toDir, childRel);
+        if (fs.existsSync(dstParent) && !fs.existsSync(dstNm)) {
+          try {
+            fs.symlinkSync(path.join(fromDir, childRel), dstNm, 'junction');
+            linked.push(dstNm);
+          } catch {
+            // Best-effort: if symlink/junction fails, trusted test will run as-is
+          }
+        }
+        continue;
+      }
+      if (depth < maxDepth) walk(childRel, depth + 1);
+    }
+  };
+  walk('', 0);
+  return linked;
 }
 
 function redactSecrets(text) {
@@ -603,8 +637,9 @@ export function createHarnessExecutor({
       durationSec: ((Date.now() - startedAt) / 1000).toFixed(1),
       commitCount: commits.length,
     });
-    if (!isWorktreeClean(worktreePath)) {
-      return { blocked: true, reason: 'dirty_worktree_before_test' };
+    const dirtyPaths = getDirtyWorktreePaths(worktreePath);
+    if (dirtyPaths.length > 0) {
+      return { blocked: true, reason: 'dirty_worktree_before_test', dirtyPaths: dirtyPaths.slice(0, 10) };
     }
 
     if (commits.length === 0) {
@@ -648,11 +683,13 @@ export function createHarnessExecutor({
       const redWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${effectiveRunId}-red-${task.id}`);
       removeTaskWorktree(repoRoot, redWtPath);
       fs.mkdirSync(path.dirname(redWtPath), { recursive: true });
+      let linkedNodeModules = [];
       try {
         const wtOut = git(['worktree', 'add', '--detach', redWtPath, redCommit], repoRoot, { allowFail: true });
         if (wtOut === null || !fs.existsSync(redWtPath)) {
           return { blocked: true, reason: `red_worktree_creation_failed:${redCommit}` };
         }
+        linkedNodeModules = linkInstalledNodeModules(worktreePath, redWtPath);
         const redRun = await runTrustedTestInWorktree({
           repoRoot,
           worktreePath: redWtPath,
@@ -672,6 +709,9 @@ export function createHarnessExecutor({
         }
         redReportDigest = redRun.report.reportDigest;
       } finally {
+        for (const p of linkedNodeModules) {
+          try { fs.rmSync(p, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
         removeTaskWorktree(repoRoot, redWtPath);
       }
     }
@@ -953,8 +993,9 @@ export async function runReviewFixLoop({
         }
       }
 
-      if (!isWorktreeClean(wt.worktreePath)) {
-        return { ok: false, rounds: round, reason: 'fix_dirty_worktree_before_test', review };
+      const fixDirtyPaths = getDirtyWorktreePaths(wt.worktreePath);
+      if (fixDirtyPaths.length > 0) {
+        return { ok: false, rounds: round, reason: 'fix_dirty_worktree_before_test', dirtyPaths: fixDirtyPaths.slice(0, 10), review };
       }
 
       const testRun = await runTrustedTestInWorktree({

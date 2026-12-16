@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { parseStructuredTestReport } from '../src/run/testing.js';
+import { parseStructuredTestReport, isWorktreeClean, getDirtyWorktreePaths } from '../src/run/testing.js';
 import { parseJsonOutput, getHarnessAdapter } from '../src/run/harness.js';
 import { resolveRunnerMode } from '../src/lib/config.js';
 import { isRetryableBlockReason, humanizeReason } from '../src/lib/tui.js';
@@ -182,6 +182,28 @@ test('resolveIntegrationBaseRef ignores 0-ahead candidate branches and prefers c
       existingEvents: [{ payload: { integrationBranch: 'asdlc/int/demo/run-empty' } }],
     });
     assert.equal(resBase, 'main');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('isWorktreeClean ignores untracked node_modules but flags untracked source files', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-clean-wt-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: tmp, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmp, 'README.md'), '# init\n');
+    execFileSync('git', ['add', '-A'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'init'], { cwd: tmp, stdio: 'ignore' });
+
+    fs.mkdirSync(path.join(tmp, 'packages', 'rules', 'node_modules', 'vitest'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'packages', 'rules', 'node_modules', 'vitest', 'index.js'), '');
+    assert.equal(isWorktreeClean(tmp), true);
+    assert.deepEqual(getDirtyWorktreePaths(tmp), []);
+
+    fs.mkdirSync(path.join(tmp, 'packages', 'rules', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'packages', 'rules', 'src', 'index.ts'), 'export {};\n');
+    assert.equal(isWorktreeClean(tmp), false);
+    assert.deepEqual(getDirtyWorktreePaths(tmp), ['packages/rules/src/index.ts']);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
