@@ -392,7 +392,7 @@ test('telemetry recordEvent: respects ASDLC_NO_TELEMETRY=1 and NODE_TEST_CONTEXT
   process.env.ASDLC_NO_TELEMETRY = '1';
   try {
     recordEvent('gate.evaluated', { stage: 'verify', gate: 'test', status: 'fail' }, { repoRoot: repo });
-    assert.equal(fs.existsSync(path.join(repo, '.sdlc', 'events.jsonl')), false);
+    assert.equal(fs.existsSync(path.join(repo, '.asdlc', 'events.jsonl')), false);
   } finally {
     if (prev === undefined) delete process.env.ASDLC_NO_TELEMETRY;
     else process.env.ASDLC_NO_TELEMETRY = prev;
@@ -400,7 +400,7 @@ test('telemetry recordEvent: respects ASDLC_NO_TELEMETRY=1 and NODE_TEST_CONTEXT
   }
 
   // NODE_TEST_CONTEXT is set by `node --test`: writing to process.cwd() must be skipped
-  const cwdEvents = path.join(process.cwd(), '.sdlc', 'events.jsonl');
+  const cwdEvents = path.join(process.cwd(), '.asdlc', 'events.jsonl');
   const hadBefore = fs.existsSync(cwdEvents);
   const sizeBefore = hadBefore ? fs.statSync(cwdEvents).size : 0;
   recordEvent('gate.evaluated', { stage: 'verify', gate: 'cwd-guard', status: 'fail' }, { repoRoot: process.cwd() });

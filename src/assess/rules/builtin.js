@@ -47,6 +47,7 @@ export const HARD_RULES = [
       /(^|\/)(CLAUDE|GEMINI)\.md$/i,
       /(^|\/)\.github\/(copilot-instructions|prompts)\//i,
       /(^|\/)assets\/commands\//i,
+      /(^|\/)\.sdd\/policy\.yaml$/i,
       /(^|\/)\.sdlc\//i,
       /(^|\/)openspec\/config\.yaml$/i,
       /(^|\/)(assets|\.agents)\/skills\/.*SKILL\.md$/i
@@ -193,6 +194,7 @@ export const L0_EXCLUSION_PATTERNS = [
   /(^|\/)prompts\/.*\.md$/i,
   /(^|\/)(CLAUDE|GEMINI|AGENTS)\.md$/i,
   /(^|\/)\.github\//i,
+  /(^|\/)\.sdd\/policy\.yaml$/i,
   /(^|\/)\.sdlc\//i,
   /(^|\/)assets\/commands\//i
 ];

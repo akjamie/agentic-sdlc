@@ -162,7 +162,7 @@ archive:
        Do NOT touch `AGENTS.md` for standard business or feature specs (zero merge-conflict hotspot & zero prompt pollution).
     2. Constitutional Changes (Governance Layer):
        Automatically detected when the change modifies governance policies, SDLC rules,
-       or workflow contracts (`.sdlc/policy.yaml`, `openspec/config.yaml`, `AGENTS.md`, `governance/**`).
+       or workflow contracts (`.sdd/policy.yaml`, `openspec/config.yaml`, `AGENTS.md`, `governance/**`).
        In these cases, `AGENTS.md` is automatically refreshed so all agent IDE sessions
        immediately adhere to the updated constitution.
 

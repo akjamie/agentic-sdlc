@@ -181,7 +181,7 @@ function isAsdlcPr(pr) {
 
 /**
  * Fetches and aggregates ASDLC PR metrics from GitHub (`gh pr list`) so metrics work
- * even when local `.sdlc/events.jsonl` or `openspec/changes/archive` are incomplete.
+ * even when local `.asdlc/events.jsonl` or `openspec/changes/archive` are incomplete.
  * Fail-silent: returns null if `gh` is unavailable, offline, or non-GitHub repo.
  */
 export function computeGitHubPrMetrics(repoRoot, { days = 30, githubPrs = null, skipRemote = false } = {}) {
@@ -418,7 +418,7 @@ export function computeTeamMetrics(repoRoot, { days = 30, githubPrs = null, skip
     }
   }
 
-  // 4. Local Friction Ranking from .sdlc/events.jsonl
+  // 4. Local Friction Ranking from .asdlc/events.jsonl (and legacy .sdlc/events.jsonl)
   const localEvents = readLocalEvents(repoRoot, { stage: 'verify' });
   const lintEvents = readLocalEvents(repoRoot, { stage: 'lint' });
   const allFails = [...localEvents, ...lintEvents].filter((e) => e.type === 'gate.evaluated' && e.status === 'fail');
@@ -511,7 +511,7 @@ export function renderMetricsDashboard(metrics) {
   lines.push(`📅 Data Source: ${sourceLabel}`);
   lines.push('');
 
-  lines.push('1. 🚦 Gate Friction Leaderboard (Local .sdlc/ Retries)');
+  lines.push('1. 🚦 Gate Friction Leaderboard (Local .asdlc/ Retries)');
   lines.push('   Rank | Gate                  | Stage  | Fails | Top Failure Pattern');
   lines.push('   --------------------------------------------------------------------------');
   if (metrics.frictionLeaderboard.length === 0) {

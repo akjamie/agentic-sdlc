@@ -61,11 +61,11 @@ Follow this strict discovery sequence:
    - Note the **Architectural Hubs (god nodes)** that this change touches.
    - Review existing functions, types, and exported symbols. Never guess: ground internal assumptions in real paths from `explore.md`.
 2. **Policy Guard & Targeted External Search (Enabled by Default)**:
-   - **Enterprise Egress Policy Guard**: Check `.sdlc/policy.yaml` before executing any external web or API doc search.
-     - **Default is ENABLED (`allow`)**: External web search is enabled by default. If `web_search` is omitted, unspecified, or set to `allow` in `.sdlc/policy.yaml`, search is permitted and encouraged for grounding 3rd-party APIs, vendor SDKs, and specs.
-     - **Strict Egress Deny**: Search is blocked **ONLY if `.sdlc/policy.yaml` explicitly sets `web_search: deny`** (for air-gapped / offline enterprise environments).
+   - **Enterprise Egress Policy Guard**: Check `.sdd/policy.yaml` before executing any external web or API doc search.
+     - **Default is ENABLED (`allow`)**: External web search is enabled by default. If `web_search` is omitted, unspecified, or set to `allow` in `.sdd/policy.yaml`, search is permitted and encouraged for grounding 3rd-party APIs, vendor SDKs, and specs.
+     - **Strict Egress Deny**: Search is blocked **ONLY if `.sdd/policy.yaml` explicitly sets `web_search: deny`** (for air-gapped / offline enterprise environments).
        In that case, emit:
-       `[POLICY] External search disabled by .sdlc/policy.yaml (web_search: deny); proceeding with local context only.`
+       `[POLICY] External search disabled by .sdd/policy.yaml (web_search: deny); proceeding with local context only.`
        Tag any external API assumptions in `clarifications.md` and `design.md` with `[UNVERIFIED: policy_denied]`.
    - **Authoritative Fact Lookup** (when search is allowed / default):
      If the requirement references 3rd-party APIs, vendor SDKs, protocols, or external library specs (e.g. Amap, Weather APIs, Maps, Payment Gateways):

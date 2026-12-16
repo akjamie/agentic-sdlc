@@ -17,7 +17,7 @@ This skill executes **Stage 1 (Init)** of the Agentic SDLC. It transitions an un
    - Zero-intrusion bundled OpenSpec runtime with stateless schema validation
    - Graphify code knowledge graph engine
    - Enterprise managed schema (`agentic-repo-change`)
-   - Platform governance policy (`.sdlc/policy.yaml`)
+   - Platform governance policy (`.sdd/policy.yaml`)
    - Bundled IDE skills (`grilling`, `asdlc-apply`, and `/asdlc:*` suite)
    - Context routing layer (`AGENTS.md`)
 4. **Validates Health**: Automatically runs `asdlc doctor` to ensure zero configuration drifts.
@@ -52,7 +52,7 @@ Verify that all checks are `[PASS]`:
 - Node version >= 20.19
 - OpenSpec CLI present
 - Managed schema installed centrally (or bundled stateless)
-- `.sdlc/policy.yaml` present
+- `.sdd/policy.yaml` present
 - `AGENTS.md` routing valid
 
 ### Step 3: Next Steps Orientation
