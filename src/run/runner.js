@@ -35,9 +35,10 @@ import {
   cleanupRunWorktrees,
   checkWorktreeScope,
   mergeTaskNoFf,
+  taskBranchName,
 } from './worktree.js';
 import { selectReadyTasks } from './scheduler.js';
-import { checkGreenNoTestEdits, runTrustedTestInWorktree } from './testing.js';
+import { checkGreenNoTestEdits, runTrustedTestInWorktree, getDirtyWorktreePaths } from './testing.js';
 
 function sha256Text(text) {
   return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
@@ -281,7 +282,15 @@ export async function runChangeDag(changeId, opts = {}) {
         });
 
         const attempt = (retryCounts.get(task.id) || 0) + 1;
-        wt = createTaskWorktree(repoRoot, slug, runId, task.id, { fromRef: intWt.branch, attempt });
+        if (concurrency === 1) {
+          const taskBranch = taskBranchName(slug, runId, task.id, attempt);
+          const baseSha = git(['rev-parse', intWt.branch], intWt.worktreePath, { allowFail: true })?.trim()
+            || git(['rev-parse', 'HEAD'], intWt.worktreePath).trim();
+          git(['checkout', '-B', taskBranch, baseSha], intWt.worktreePath);
+          wt = { worktreePath: intWt.worktreePath, branch: taskBranch, baseSha, sharedIntegration: true };
+        } else {
+          wt = createTaskWorktree(repoRoot, slug, runId, task.id, { fromRef: intWt.branch, attempt });
+        }
         const workerId = `worker-${workerSlot.target}`;
 
         emit(appendEvent(repoRoot, slug, {
@@ -462,6 +471,9 @@ export async function runChangeDag(changeId, opts = {}) {
               resolveMerge();
               return;
             }
+            if (wt.sharedIntegration) {
+              git(['checkout', '-q', intWt.branch], intWt.worktreePath);
+            }
             const merged = result?.alreadySatisfied
               ? { ok: true, mergeCommit: result.greenCommit }
               : mergeTaskNoFf(intWt.worktreePath, wt.branch, task.id);
@@ -576,7 +588,19 @@ export async function runChangeDag(changeId, opts = {}) {
       } finally {
         if (timer) clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onParentAbort);
-        if (wt) removeTaskWorktree(repoRoot, wt.worktreePath, preserveTaskBranch ? null : wt.branch);
+        if (wt) {
+          if (wt.sharedIntegration) {
+            git(['checkout', '-f', '-q', intWt.branch], intWt.worktreePath, { allowFail: true });
+            for (const rel of getDirtyWorktreePaths(intWt.worktreePath)) {
+              try { fs.rmSync(path.join(intWt.worktreePath, rel), { recursive: true, force: true }); } catch { /* ignore */ }
+            }
+            if (!preserveTaskBranch && wt.branch) {
+              git(['branch', '-D', wt.branch], repoRoot, { allowFail: true });
+            }
+          } else {
+            removeTaskWorktree(repoRoot, wt.worktreePath, preserveTaskBranch ? null : wt.branch);
+          }
+        }
         if (workerSlot) releaseLock(workerSlot);
       }
     };
