@@ -5,18 +5,20 @@ import { requireRepo, deriveChangeSlug, extractRequirementTerms, isAgentRuntime,
 import { ensureGraphify, ensureFreshGraph, graphifyQuery } from '../lib/graphify.js';
 import { runOpenspec } from '../lib/openspec.js';
 import { runShell } from '../lib/exec.js';
-import { lastCommitTouching, resolveDefaultBranch } from '../lib/git.js';
+import { git, lastCommitTouching, resolveDefaultBranch, safeCommit } from '../lib/git.js';
 import { fail, AsdlcError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { Option } from 'commander';
-import { inferInitialLevel } from '../lib/level.js';
-import { resolveWorkflowMode } from '../lib/config.js';
+import { inferInitialLevel, resolveTopology } from '../lib/level.js';
+import { resolveWorkflowMode, resolveRunnerMode } from '../lib/config.js';
 import { resolveLanguage } from '../lib/i18n.js';
 import { ingestIntakeSources, extractIntakeContext } from '../lib/intake.js';
 import { recordEvent } from '../lib/telemetry.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
 import { triagePullRequest, isBotOrSelfAuthor } from '../lib/triage.js';
 import { runLint } from './lint.js';
+import { createPR } from './pr.js';
+import { executeApply } from './apply.js';
 import { driveSpecAuthoring } from '../run/planner.js';
 
 function collectOption(val, prev = []) {
@@ -30,6 +32,20 @@ function normalizeMultiOpt(...values) {
     else if (v) out.push(v);
   }
   return out;
+}
+
+function ensureFeatureBranch(repoRoot, branchName, baseBranch) {
+  const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+  if (curBranch !== baseBranch) return;
+  const existsBranch = git(['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], repoRoot, { allowFail: true }) !== null;
+  const res = git(existsBranch ? ['checkout', branchName] : ['checkout', '-b', branchName], repoRoot, { allowFail: true });
+  const after = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+  if (res === null || after !== branchName) {
+    fail(`Failed to switch from '${baseBranch}' to '${branchName}'`, {
+      code: 'BRANCH_CHECKOUT_FAILED',
+      hint: `Commit or resolve conflicting changes, then run \`git checkout ${branchName}\`.`,
+    });
+  }
 }
 
 // STAGE 1 of the spec (v10: explore + propose are ONE step).
@@ -517,6 +533,10 @@ export function register(program) {
     .option('--json', 'output machine-readable JSON (for --from-pr)')
     .option('--scaffold-only', 'only scaffold change directory and explore.md in terminal without an AI agent')
     .option('--resume', 'resume grilling or spec authoring on an existing unapproved draft change')
+    .option('--auto-pr', 'automatically open Spec PR for L2/L3 (Dual-PR) changes after lint passes')
+    .option('--no-auto-pr', 'disable automatic Spec PR creation')
+    .option('--no-auto-go', 'stop after spec authoring & lint even in goal mode')
+    .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')
     .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())
     .addOption(new Option('--level <level>', 'internal governance level override (hidden)').hideHelp())
     .option('--repo-root <path>')
@@ -543,6 +563,37 @@ export function register(program) {
       const repoRoot = resolveRepoRoot(opts);
       const slug = newChange(requirement, { ...opts, standaloneDrive: true });
       const effectiveRequirement = requirement || slug;
-      process.exitCode = await driveSpecAuthoring({ repoRoot, slug, requirement: effectiveRequirement, opts });
+      const lintCode = await driveSpecAuthoring({ repoRoot, slug, requirement: effectiveRequirement, opts });
+      process.exitCode = lintCode;
+      if (lintCode === 0 && !opts.json) {
+        const baseBranch = resolveDefaultBranch(repoRoot).replace(/^origin\//, '');
+        const topo = resolveTopology({ repoRoot, slug, baseRef: baseBranch, cliMode: opts.mode });
+        const runnerMode = resolveRunnerMode({ repoRoot, baseRef: baseBranch, riskLevel: topo?.effectiveLevel });
+        if (!topo.isSinglePr) {
+          log.info(`Governance level: ${topo.effectiveLevel} (Dual-PR required before implementation).`);
+          const shouldAutoSpecPr = (opts.autoPr === true || (runnerMode === 'goal' && opts.autoPr !== false))
+            && !process.env.NODE_TEST_CONTEXT
+            && !opts.dryRun;
+          if (shouldAutoSpecPr) {
+            ensureFeatureBranch(repoRoot, `spec/${slug}`, baseBranch);
+            await createPR(slug, baseBranch, { type: 'spec', mode: opts.mode, org: opts.org, repoRoot });
+          } else {
+            log.info(`Next: \`git checkout -b spec/${slug}; asdlc pr ${slug}\` to open the Spec PR.`);
+          }
+        } else {
+          if (topo.mode === 'auto' && runnerMode === 'goal' && opts.autoGo !== false && !process.env.NODE_TEST_CONTEXT && !opts.dryRun) {
+            log.info(`Governance level: ${topo.effectiveLevel} (Single-PR · workflow.mode=auto) — continuing into \`asdlc go ${slug}\`...`);
+            ensureFeatureBranch(repoRoot, `impl/${slug}`, baseBranch);
+            git(['add', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
+            const pendingSpec = git(['status', '--porcelain', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
+            if (pendingSpec && pendingSpec.trim()) {
+              safeCommit(repoRoot, `spec(${slug}): author initial spec`);
+            }
+            process.exitCode = await executeApply(slug, { ...opts, targetBranch: baseBranch, runnerMode: 'goal' });
+          } else {
+            log.info(`Governance level: ${topo.effectiveLevel} (Single-PR) — Next: run \`asdlc go ${slug}\`.`);
+          }
+        }
+      }
     });
 }
