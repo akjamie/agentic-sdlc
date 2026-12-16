@@ -696,6 +696,7 @@ export async function runV2ApplyPipeline({
 export function register(program) {
   program
     .command('apply <changeId>')
+    .alias('go')
     .description('guard before implementing: the spec must be approved on the protected branch')
     .option('--protected-branch <ref>', 'branch the approved spec must be merged into', 'origin/main')
     .option('--target-branch <ref>', 'target branch to merge into')

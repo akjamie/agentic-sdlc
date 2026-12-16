@@ -118,10 +118,10 @@ export function renderProgressBar(done, total, width = 12, { stream = process.st
   return `${bar} ${safeDone}/${safeTotal} (${pct}%)`;
 }
 
-export function renderLogo({ subtitle = 'Agentic SDLC · v2', stream = process.stdout } = {}) {
+export function renderLogo({ subtitle = 'Spec-to-Code Engine', stream = process.stdout } = {}) {
   const c = makePainters(stream);
-  const line1 = c.cyan(c.bold('▄▀█ █▀ █▀▄ █   █▀▀'));
-  const line2 = `${c.cyan(c.bold('█▀█ ▄█ █▄▀ █▄▄ █▄▄'))}${subtitle ? `  ${c.dim(subtitle)}` : ''}`;
+  const line1 = c.cyan(c.bold('█▀ █▀█ █▀▀ █▀▀ ▀█ █▀▀ █▀█ █▀▄ █▀▀'));
+  const line2 = `${c.cyan(c.bold('▄█ █▀▀ ██▄ █▄▄ █▄ █▄▄ █▄█ █▄▀ ██▄'))}${subtitle ? `  ${c.dim(subtitle)}` : ''}`;
   return [line1, line2];
 }
 
