@@ -619,7 +619,7 @@ export function createHarnessExecutor({
         commandOverride: testCommandOverride,
         requireClean: true,
       });
-      if (baselineTestRun.report.passed) {
+      if (baselineTestRun?.report?.passed) {
         return {
           redCommit: null,
           greenCommit: baseSha,
