@@ -12,10 +12,11 @@ This skill opens a **Spec PR** (Stage 3) or an **Implementation PR** (Stage 6.5)
 ## Command
 
 ```powershell
-asdlc pr <CHANGE_ID> [targetBranch]
+asdlc pr <CHANGE_ID> [targetBranch] [--org <org>]
 ```
 
 - `[targetBranch]`: Target branch to merge into (e.g. `main`, `master`, `develop`). Optional — defaults to `.openspec.yaml`'s `targetBranch` or the repository's default branch (`resolveDefaultBranch`).
+- `[--org <org>]`: Optional GitHub organization / GitLab group override when auto-creating a missing `origin` remote (precedence: `--org` > `ASDLC_GIT_ORG` > `~/.asdlc/config.yaml` `git.org` > personal account).
 - Zero manual flags: `asdlc pr` automatically detects whether to open a Spec PR (Track A) or an Implementation / Single PR (Track A/B).
 
 ---
@@ -58,7 +59,7 @@ asdlc pr <CHANGE_ID> [targetBranch]
      - Automatically skips crash dumps and logs (`*.hprof`, `*.dmp`, `core.*`, `*.log`).
      - Automatically skips oversized untracked binaries (`> 50MB`).
      - Emits visible `[WARN]` diagnostics without breaking unattended automation.
-     - Safely stages legitimate tracked edits and untracked code/spec files, commits with standard prefix, and pushes branch to origin.
+     - Safely stages legitimate tracked edits and untracked code/spec files, commits with standard prefix, auto-creates a private GitHub repository if `origin` is missing (under `git.org` / `--org` if set, otherwise personal account) and pushes `<targetBranch>`, then pushes the feature branch to `origin`.
 
 5. **Creation Strategy & Self-Healing Label Guarantee**:
    - **JIT Label Provisioning**: Before creating or editing the PR, `asdlc pr` provisions required governance labels on remote (`asdlc:spec-review` + `spec` or `asdlc:impl-review` + `impl`).

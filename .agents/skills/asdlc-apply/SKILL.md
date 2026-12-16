@@ -21,11 +21,12 @@ This skill executes **Stage 5 (Apply)** of the Agentic SDLC. It enforces strict 
 ### Step 1: Run Apply (V2 DAG Runner or V1 Guard-Only)
 
 - **V2 DAG Runner (Default when `proposal.md` has `## Impact` + Spec ACs or `.sdd/changes/<CHANGE_ID>/tasks.yaml` exists):**
-  Run without `--guard-only`:
+  Run without `--guard-only` (`asdlc go` is an alias for `asdlc apply`):
   ```powershell
-  asdlc apply <CHANGE_ID> [--auto-pr] [--runner-mode guided|goal] [--concurrency <N>] [--target-branch <ref>]
+  asdlc apply <CHANGE_ID> [--auto-pr|--no-auto-pr] [--runner-mode guided|goal] [--concurrency <N>] [--target-branch <ref>] [--org <org>]
+  asdlc go <CHANGE_ID> [options]
   ```
-  `asdlc apply` verifies the apply guard (`approvedSha`, `specSha`, tamper defense), compiles `.sdd/changes/<CHANGE_ID>/tasks.yaml` automatically if absent, and executes the worktree-isolated DAG + TDD + independent review loop (`runner.harness` / `runner.review.harness`). (V2 omits `--agent` because the CLI drives the runner directly without `requireAgentRuntime`.)
+  `asdlc apply` / `asdlc go` verifies the apply guard (`approvedSha`, `specSha`, tamper defense), compiles `.sdd/changes/<CHANGE_ID>/tasks.yaml` automatically if absent, and executes the worktree-isolated DAG + TDD + independent review loop (`runner.harness` / `runner.review.harness`). (V2 omits `--agent` because the CLI drives the runner directly without `requireAgentRuntime`.)
   - If `asdlc apply` exits `0` at a `guided` checkpoint (`checkpoint_wave_completed`, `checkpoint_pre_review`, or `risk_escalated_to_guided:*`), summarize the checkpoint state and resume with the same command when ready — **do NOT** start a duplicate manual TDD loop.
 
 - **V1 Guard-Only / In-Session TDD or PR Triage (`--guard-only` / `--from-pr`):**
@@ -39,7 +40,9 @@ This skill executes **Stage 5 (Apply)** of the Agentic SDLC. It enforces strict 
 2. **Change State Machine (`ready_for_impl`)**: Confirms `.openspec.yaml` has been transitioned to `status: ready_for_impl` (via `asdlc approve <ID>`).
 3. **Spec Fingerprint Integrity (`specSha`)**: Verifies that the declared `specSha` in `.openspec.yaml` exactly matches the `approvedSha` on the protected branch.
 4. **Working Tree Tamper Defense**: Ensures that locked spec files (`proposal.md`, `specs/**`) have no uncommitted local modifications.
-5. **PR Authority Delegation (`--auto-pr`)**: By default, `apply` operates in **local-only mode** (`autoPr: false`). Supplying `--auto-pr` explicitly delegates authority to automatically create an Implementation PR after verification passes (persisted to `.openspec.yaml`).
+5. **PR Authority Delegation (IDE Host vs CLI `goal` Mode)**:
+   - **IDE Host Mode (`--guard-only --agent`)**: By default, operates in **local-only mode** (`autoPr: false`). Supplying `--auto-pr` explicitly delegates authority to automatically create an Implementation PR after verification passes (persisted to `.openspec.yaml`).
+   - **CLI `goal` Mode (`--runner-mode goal`)**: Automatically verifies, creates a missing `origin` remote repo (`git.org` / `--org` or personal account), and opens the Implementation PR by default once all tasks and independent review pass (pass `--no-auto-pr` to keep local-only).
 
 - If `asdlc apply` fails: **STOP immediately**. Follow the provided hint (e.g. merge Spec PR or run `asdlc approve`).
 - If `asdlc apply` succeeds: Proceed to Step 2.

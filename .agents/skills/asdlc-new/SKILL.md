@@ -144,5 +144,7 @@ Once `## Open questions` in `clarifications.md` is empty, author the change docu
 
 ### Step 5: Transition to Implementation / Review (Two-Track Lifecycle)
 Once artifacts are written, guide the developer based on the change's governance level (`asdlc status <SLUG>`):
-- **Track A (L2 / L3 or `spec-first`)**: Run `/asdlc:lint <SLUG>` to verify BDD scenarios and open a Spec PR (`asdlc pr <SLUG>`). After merge, run `asdlc approve <SLUG>`.
-- **Track B (L0 / L1 under supervised/auto)**: Draft `tasks.md` and proceed directly to `/asdlc:apply <SLUG>` to begin the TDD loop (standalone Spec PR and `asdlc approve` are waived; combined PR opened after verify).
+- **Track A (L2 / L3 or `spec-first`)**:
+  - **IDE Skills Mode**: Complete `grill-me` conversationally with the author, run `/asdlc:lint <SLUG>` to verify BDD scenarios, and guide the user to open a Spec PR (`asdlc pr <SLUG>`). After merge, run `asdlc approve <SLUG>`.
+  - **CLI Standalone Mode (`runner.mode = goal`)**: Once `asdlc lint <SLUG>` passes, `asdlc new` automatically cuts `spec/<SLUG>`, creates a missing `origin` remote repo (`git.org` or personal account), and opens the Spec PR (pass `--no-auto-pr` to disable).
+- **Track B (L0 / L1 under supervised/auto)**: Draft `tasks.md` and proceed directly to `/asdlc:apply <SLUG>` (or `asdlc go <SLUG>` in CLI) to begin the TDD loop (standalone Spec PR and `asdlc approve` are waived; combined PR opened after verify).
