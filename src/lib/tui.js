@@ -106,6 +106,18 @@ function formatIdList(items, limit = 8) {
   return `${ids.slice(0, limit).join(', ')}, +${ids.length - limit} more`;
 }
 
+export function renderProgressBar(done, total, width = 12, { stream = process.stdout } = {}) {
+  const c = makePainters(stream);
+  const safeTotal = Math.max(0, Number(total) || 0);
+  const safeDone = Math.min(safeTotal, Math.max(0, Number(done) || 0));
+  const ratio = safeTotal > 0 ? safeDone / safeTotal : 0;
+  const filled = Math.round(ratio * width);
+  const empty = Math.max(0, width - filled);
+  const pct = Math.round(ratio * 100);
+  const bar = `${c.green('█'.repeat(filled))}${c.dim('░'.repeat(empty))}`;
+  return `${bar} ${safeDone}/${safeTotal} (${pct}%)`;
+}
+
 export function renderLogo({ subtitle = 'Agentic SDLC · v2', stream = process.stdout } = {}) {
   const c = makePainters(stream);
   const line1 = c.cyan(c.bold('▄▀█ █▀ █▀▄ █   █▀▀'));
@@ -208,8 +220,8 @@ export function createApplyTui({
     clearSpinner();
     const counts = getLiveCounts();
     const elapsedTotal = formatDuration(Date.now() - runStartedAt);
+    const bar = renderProgressBar(counts.done, counts.total, 12, { stream });
     const parts = [
-      `${counts.done}/${counts.total} done`,
       counts.running ? `${counts.running} running` : null,
       counts.retryable ? `${counts.retryable} retryable` : null,
       counts.blocked ? `${counts.blocked} blocked` : null,
@@ -221,12 +233,12 @@ export function createApplyTui({
       const frame = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
       spinnerTick += 1;
       const elapsedTask = Math.max(0, Math.round((Date.now() - activeStartedAt) / 1000));
-      const top = `${c.cyan('╭─')} ${c.bold(`Overall (${slug})`)} ${c.dim(`· ${parts}`)}`;
+      const top = `${c.cyan('╭─')} ${c.bold(`Overall (${slug})`)}  ${bar} ${c.dim(`· ${parts}`)}`;
       const bottom = `${c.cyan('╰─')} ${c.dim(`${frame} [${activeTaskId}] ${activeTaskLabel} (${elapsedTask}s)`)}`;
       stream.write(`${top}\n${bottom}`);
       panelLines = 2;
     } else {
-      const top = `${c.cyan('──')} ${c.bold(`Overall (${slug})`)} ${c.dim(`· ${parts}`)}`;
+      const top = `${c.cyan('──')} ${c.bold(`Overall (${slug})`)}  ${bar} ${c.dim(`· ${parts}`)}`;
       stream.write(top);
       panelLines = 1;
     }
@@ -277,12 +289,16 @@ export function createApplyTui({
     ].filter(Boolean).join(' · ');
 
     writeLine('');
-    for (const logoLine of renderLogo({ stream })) {
-      writeLine(logoLine);
+    if (!process.env.CI) {
+      for (const logoLine of renderLogo({ stream })) {
+        writeLine(`  ${logoLine}`);
+      }
+      writeLine('');
     }
-    writeLine(`${c.cyan('┌')} ${c.bold(`asdlc apply · ${slug}`)}`);
-    if (meta) writeLine(`${c.cyan('│')} ${c.dim(meta)}`);
-    if (init.total > 0) writeLine(`${c.cyan('└')} ${c.dim(counts)}`);
+    const header = [c.bold(slug), meta || null].filter(Boolean).join(` ${c.dim('·')} `);
+    writeLine(`  ${header}`);
+    if (init.total > 0) writeLine(`  ${c.dim(counts)}`);
+    writeLine(`  ${c.dim('─'.repeat(64))}`);
     panelEnabled = true;
     renderPanel();
   };
