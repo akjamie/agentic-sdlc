@@ -4,8 +4,6 @@
   "description": "Enterprise Agentic SDLC governance CLI: a 7-stage spec-driven flow on top of OpenSpec + Graphify, enforced by CI.",
   "type": "module",
   "bin": {
-    "spec2code": "bin/asdlc.js",
-    "s2c": "bin/asdlc.js",
     "asdlc": "bin/asdlc.js"
   },
   "exports": {
