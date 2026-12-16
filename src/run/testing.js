@@ -28,9 +28,32 @@ function detectGreenfieldAllowlistedTest(worktreePath) {
   ) {
     return 'pytest';
   }
-  const hasTestDir = fs.existsSync(path.join(worktreePath, 'test')) || fs.existsSync(path.join(worktreePath, 'tests'));
-  if (hasTestDir || fs.existsSync(path.join(worktreePath, 'package.json'))) {
+  const pkgPath = path.join(worktreePath, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (pkg?.scripts?.test && !/no test specified/i.test(pkg.scripts.test)) {
+        return 'npm test';
+      }
+    } catch { /* ignore invalid json */ }
     return 'node --test';
+  }
+  const hasTestDir = fs.existsSync(path.join(worktreePath, 'test')) || fs.existsSync(path.join(worktreePath, 'tests'));
+  if (hasTestDir) {
+    return 'node --test';
+  }
+  for (const wsRoot of ['packages', 'apps']) {
+    const wsDir = path.join(worktreePath, wsRoot);
+    if (!fs.existsSync(wsDir)) continue;
+    try {
+      for (const ent of fs.readdirSync(wsDir, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        const sub = path.join(wsDir, ent.name);
+        if (fs.existsSync(path.join(sub, 'package.json')) || fs.existsSync(path.join(sub, 'test')) || fs.existsSync(path.join(sub, 'tests'))) {
+          return 'node --test';
+        }
+      }
+    } catch { /* ignore */ }
   }
   return null;
 }
@@ -38,9 +61,9 @@ function detectGreenfieldAllowlistedTest(worktreePath) {
 /**
  * Resolve trusted test command strictly from `baseRef` (never from `--runner` or modified workspace config).
  * In greenfield repos where `baseRef` has no test runner configured yet, falls back to strictly
- * allowlisted stack commands detected in `worktreePath`.
+ * allowlisted stack commands detected in `worktreePath` (or `fallbackWorktreePath`).
  */
-export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD', worktreePath = null } = {}) {
+export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD', worktreePath = null, fallbackWorktreePath = null } = {}) {
   const pol = loadPolicyFromRef(repoRoot, baseRef);
   if (pol?.test?.runner && typeof pol.test.runner === 'string') {
     const cmd = pol.test.runner.trim();
@@ -70,8 +93,9 @@ export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD', worktree
     } catch { /* ignore */ }
   }
 
-  if (worktreePath) {
-    const allowlisted = detectGreenfieldAllowlistedTest(worktreePath);
+  for (const candidateWt of [worktreePath, fallbackWorktreePath]) {
+    if (!candidateWt) continue;
+    const allowlisted = detectGreenfieldAllowlistedTest(candidateWt);
     if (allowlisted) {
       return { command: allowlisted, commandHash: sha256(allowlisted), source: 'greenfield:allowlisted' };
     }
@@ -224,16 +248,21 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
   }
 
   // Unstructured output: reject missing structured report unless policy explicitly allows exit-code-only
-  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(`${out}\n${err}`) || ENV_SPAWN_RE.test(`${out}\n${err}`);
+  const combinedText = `${out}\n${err}`;
+  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(combinedText) || ENV_SPAWN_RE.test(combinedText);
   const passed = Boolean(allowUnstructured && exitCode === 0 && !hasCompileOrEnvErr);
+  const isUnstructuredAssertionRed = Boolean(
+    allowUnstructured && exitCode !== 0 && !hasCompileOrEnvErr
+    && /(?:AssertionError|FAIL\b|expected\b.*\bto\b|\d+\s+failed)/i.test(combinedText)
+  );
   return {
     format: 'unstructured',
     passed,
     total: 0,
     failures: passed ? 0 : 1,
-    errors: passed ? 0 : 1,
-    isValidRed: false,
-    errorKind: passed ? null : (hasCompileOrEnvErr ? 'compile_or_env' : 'missing_structured_report'),
+    errors: passed ? 0 : (isUnstructuredAssertionRed ? 0 : 1),
+    isValidRed: isUnstructuredAssertionRed,
+    errorKind: passed ? null : (hasCompileOrEnvErr ? 'compile_or_env' : (isUnstructuredAssertionRed ? 'assertion' : 'missing_structured_report')),
     reportDigest: sha256(JSON.stringify({ format: 'unstructured', exitCode, passed })),
   };
 }
@@ -324,6 +353,7 @@ export function isWorktreeClean(worktreePath) {
 export async function runTrustedTestInWorktree({
   repoRoot,
   worktreePath,
+  fallbackWorktreePath = null,
   baseRef = 'HEAD',
   taskId = 'integration',
   runId = 'run',
@@ -342,11 +372,10 @@ export async function runTrustedTestInWorktree({
   }
 
   const pol = loadPolicyFromRef(repoRoot, baseRef);
-  const effectiveAllowUnstructured = allowUnstructured ?? Boolean(pol?.test?.allow_unstructured);
-
   const { command, commandHash, source } = commandOverride
     ? { command: commandOverride, commandHash: sha256(commandOverride), source: 'trusted-override' }
-    : resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath });
+    : resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath, fallbackWorktreePath });
+  const effectiveAllowUnstructured = allowUnstructured ?? (Boolean(pol?.test?.allow_unstructured) || source === 'greenfield:allowlisted');
 
   const testSlot = await acquireSlot(repoRoot, 'test', {
     capacity: testSlotCapacity,

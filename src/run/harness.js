@@ -693,6 +693,7 @@ export function createHarnessExecutor({
         const redRun = await runTrustedTestInWorktree({
           repoRoot,
           worktreePath: redWtPath,
+          fallbackWorktreePath: worktreePath,
           baseRef,
           taskId: `${task.id}-red`,
           runId: effectiveRunId,
@@ -701,13 +702,16 @@ export function createHarnessExecutor({
           commandOverride: testCommandOverride,
           requireClean: true,
         });
-        if (!redRun.report.isValidRed) {
+        const isGreenfieldBootstrapRed = redRun.source === 'greenfield:allowlisted'
+          && !fs.existsSync(path.join(redWtPath, 'package.json'))
+          && fs.existsSync(path.join(worktreePath, 'package.json'));
+        if (!redRun.report.isValidRed && !isGreenfieldBootstrapRed) {
           return {
             blocked: true,
             reason: `invalid_red_report:${redRun.report.errorKind || 'not_assertion_failure'}`,
           };
         }
-        redReportDigest = redRun.report.reportDigest;
+        redReportDigest = redRun.report.isValidRed ? redRun.report.reportDigest : null;
       } finally {
         for (const p of linkedNodeModules) {
           try { fs.rmSync(p, { recursive: true, force: true }); } catch { /* ignore */ }
