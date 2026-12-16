@@ -43,7 +43,7 @@ export function parseJsonOutput(stdout) {
     const parsed = JSON.parse(trimmed);
     return {
       text: parsed.result || parsed.response || parsed.text || trimmed,
-      sessionId: parsed.session_id || parsed.sessionId || parsed.sessionID || parsed.conversationId || null,
+      sessionId: parsed.session_id || parsed.sessionId || parsed.sessionID || parsed.conversation_id || parsed.conversationId || null,
       json: parsed,
     };
   } catch { /* try NDJSON / JSONL stream */ }
@@ -60,8 +60,8 @@ export function parseJsonOutput(stdout) {
       const obj = JSON.parse(l);
       parsedAny = true;
       lastJson = obj;
-      if (obj.session_id || obj.sessionId || obj.sessionID || obj.conversationId) {
-        sessionId = obj.session_id || obj.sessionId || obj.sessionID || obj.conversationId;
+      if (obj.session_id || obj.sessionId || obj.sessionID || obj.conversation_id || obj.conversationId) {
+        sessionId = obj.session_id || obj.sessionId || obj.sessionID || obj.conversation_id || obj.conversationId;
       }
       if (obj.result || obj.response || obj.text) {
         textParts.push(obj.result || obj.response || obj.text);
@@ -646,10 +646,7 @@ export function createHarnessExecutor({
 
     if (redCommit) {
       const redWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${effectiveRunId}-red-${task.id}`);
-      if (fs.existsSync(redWtPath)) {
-        git(['worktree', 'remove', '--force', redWtPath], repoRoot, { allowFail: true });
-        fs.rmSync(redWtPath, { recursive: true, force: true });
-      }
+      removeTaskWorktree(repoRoot, redWtPath);
       fs.mkdirSync(path.dirname(redWtPath), { recursive: true });
       try {
         const wtOut = git(['worktree', 'add', '--detach', redWtPath, redCommit], repoRoot, { allowFail: true });
@@ -675,10 +672,7 @@ export function createHarnessExecutor({
         }
         redReportDigest = redRun.report.reportDigest;
       } finally {
-        if (fs.existsSync(redWtPath)) {
-          git(['worktree', 'remove', '--force', redWtPath], repoRoot, { allowFail: true });
-          fs.rmSync(redWtPath, { recursive: true, force: true });
-        }
+        removeTaskWorktree(repoRoot, redWtPath);
       }
     }
 
@@ -787,6 +781,7 @@ export async function invokeReviewSession({
   const prompt = [
     `You are an independent code reviewer (Player != Referee) for change '${slug}'.`,
     `Review the full diff below for spec conformance, correctness, security, and test fidelity.`,
+    `You are in a read-only environment with NO shell/command execution permissions. Do NOT invoke Bash or any shell/command tool — base your review strictly on the diff below (and read-only file reads if needed).`,
     `End your response with a single JSON object {"verdict": "APPROVE"} or {"verdict": "REQUEST_CHANGES"}, or a standalone final line 'verdict: APPROVE' / 'verdict: REQUEST_CHANGES'.`,
     '',
     '```diff',
@@ -818,10 +813,7 @@ export async function invokeReviewSession({
       adapterOverride,
     });
   } finally {
-    if (fs.existsSync(reviewWtPath)) {
-      git(['worktree', 'remove', '--force', reviewWtPath], repoRoot, { allowFail: true });
-      fs.rmSync(reviewWtPath, { recursive: true, force: true });
-    }
+    removeTaskWorktree(repoRoot, reviewWtPath);
   }
 
   const verdict = parseReviewVerdict(out);
