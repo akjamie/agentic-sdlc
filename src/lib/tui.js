@@ -162,6 +162,8 @@ export function createApplyTui({
   runnerMode = '',
   harness = '',
   model = '',
+  reviewHarness = '',
+  reviewModel = '',
   tasksDoc = null,
   initialState = null,
   stream = process.stdout,
@@ -274,10 +276,21 @@ export function createApplyTui({
 
   const printBanner = () => {
     const init = summarizeDagTasks(tasksDoc, initialState);
+    const hasDistinctReview = Boolean(
+      (reviewHarness && reviewHarness !== harness) ||
+      (reviewModel && reviewModel !== model)
+    );
     const meta = [
       level || null,
       runnerMode ? `mode: ${runnerMode}` : null,
-      harness ? `harness: ${harness}${model ? ` (${model})` : ''}` : null,
+      harness
+        ? (hasDistinctReview
+          ? `impl: ${harness}${model ? ` (${model})` : ''}`
+          : `harness: ${harness}${model ? ` (${model})` : ''}`)
+        : null,
+      hasDistinctReview
+        ? `review: ${reviewHarness || harness}${reviewModel ? ` (${reviewModel})` : ''}`
+        : null,
     ].filter(Boolean).join(' · ');
 
     const counts = [
@@ -385,6 +398,14 @@ export function createApplyTui({
     }
   };
 
+  const printReviewStart = (rHarness = reviewHarness || harness, rModel = reviewModel || model) => {
+    stopTicker();
+    panelEnabled = false;
+    clearSpinner();
+    writeLine('');
+    writeLine(`${c.cyan('▸')} ${c.bold('[Review]')} ${rHarness}${rModel ? ` ${c.dim(`(${rModel})`)}` : ''}`);
+  };
+
   const printInterrupting = () => {
     stopTicker();
     panelEnabled = false;
@@ -431,6 +452,7 @@ export function createApplyTui({
     printBanner,
     handleProgress,
     handleEvent,
+    printReviewStart,
     printInterrupting,
     printSummary,
     clearSpinner,

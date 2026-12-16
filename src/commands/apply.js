@@ -568,6 +568,8 @@ export async function runV2ApplyPipeline({
     runnerMode,
     harness: hCfg.harness,
     model: hCfg.implModel,
+    reviewHarness: hCfg.reviewHarness,
+    reviewModel: hCfg.reviewModel,
     tasksDoc: tasksDocForTui,
     initialState: initialStateForTui,
   });
@@ -638,7 +640,7 @@ export async function runV2ApplyPipeline({
 
     if (res.status === 'completed' && !ac.signal.aborted) {
       if (!opts.json) {
-        log.info(`[${slug}] Running independent review via ${hCfg.reviewHarness}${hCfg.reviewModel ? ` (${hCfg.reviewModel})` : ''}...`);
+        tui.printReviewStart(hCfg.reviewHarness, hCfg.reviewModel);
       }
       const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
       reviewLoopResult = await runReviewFixLoop({

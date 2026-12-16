@@ -54,6 +54,8 @@ test('createApplyTui deduplicates files, caps inline file lines, and prints summ
     runnerMode: 'guided',
     harness: 'opencode',
     model: 'deepseek-v4.1-flash',
+    reviewHarness: 'agy',
+    reviewModel: 'gemini-4-hydrogen',
     tasksDoc,
     initialState,
     stream,
@@ -67,6 +69,7 @@ test('createApplyTui deduplicates files, caps inline file lines, and prints summ
   }
   tui.handleProgress({ type: 'harness_done', taskId: 'T2', durationSec: '12.3', commitCount: 2 });
   tui.handleEvent({ type: 'merged', taskId: 'T2' });
+  tui.printReviewStart();
   tui.printSummary({
     status: 'completed',
     durationMs: 15000,
@@ -79,6 +82,8 @@ test('createApplyTui deduplicates files, caps inline file lines, and prints summ
     assert.match(out, /Agentic Engineering Engine/);
   }
   assert.match(out, /demo · L1/);
+  assert.match(out, /impl: opencode \(deepseek-v4\.1-flash\) · review: agy \(gemini-4-hydrogen\)/);
+  assert.match(out, /\[Review\] agy \(gemini-4-hydrogen\)/);
   assert.match(out, /\[T2\] Task Two \(AC2\)/);
   assert.match(out, /\+2 more file\(s\)/);
   assert.match(out, /TDD red → green → merged\s+\[2\/2 done\]/);
