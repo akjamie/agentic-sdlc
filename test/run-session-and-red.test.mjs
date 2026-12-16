@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { parseStructuredTestReport } from '../src/run/testing.js';
 import { parseJsonOutput, getHarnessAdapter } from '../src/run/harness.js';
 import { resolveRunnerMode } from '../src/lib/config.js';
 import { isRetryableBlockReason, humanizeReason } from '../src/lib/tui.js';
 import { spawnSupervised } from '../src/run/process.js';
+import { ensureOriginRemote } from '../src/commands/pr.js';
 
 test('parseTestReport treats ENOENT inside failing node-spec/TAP assertion as valid TDD red', () => {
   const specOut = [
@@ -104,4 +109,34 @@ test('agy adapter uses --input-format text and spawnSupervised handles early std
     shell: false,
   });
   assert.equal(res.exitCode, 1);
+});
+
+test('ensureOriginRemote uses git.org when provided and personal account otherwise', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-origin-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: tmp, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmp, 'README.md'), '# demo\n');
+    execFileSync('git', ['add', '-A'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'init'], { cwd: tmp, stdio: 'ignore' });
+
+    const calls = [];
+    const mockExec = (cmd, args) => {
+      calls.push([cmd, ...args]);
+    };
+    const rOrg = ensureOriginRemote(tmp, { targetBranch: 'main', cliOrg: 'my-org', execFn: mockExec });
+    assert.equal(rOrg.targetSlug, `my-org/${path.basename(tmp)}`);
+    assert.equal(calls[0][0], 'gh');
+    assert.equal(calls[0][3], `my-org/${path.basename(tmp)}`);
+
+    const callsPersonal = [];
+    const rPersonal = ensureOriginRemote(tmp, {
+      targetBranch: 'main',
+      cliOrg: null,
+      execFn: (cmd, args) => callsPersonal.push([cmd, ...args]),
+    });
+    assert.equal(rPersonal.targetSlug, path.basename(tmp));
+    assert.equal(callsPersonal[0][3], path.basename(tmp));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

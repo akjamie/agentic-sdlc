@@ -26,6 +26,7 @@ import { recordEvent } from '../lib/telemetry.js';
 import { generateTasksFromSpecs } from '../lib/tasks-gen.js';
 import { parseTaskItems } from '../lib/tdd.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
+import { createPR } from './pr.js';
 
 function loadPrCommitMessages(repoRoot, branch, emitWarn) {
   let raw = git(['log', `${branch}..HEAD`, '--format=%B'], repoRoot, { allowFail: true });
@@ -692,7 +693,24 @@ export async function runV2ApplyPipeline({
     }
   }
   const reviewOk = !reviewLoopResult || reviewLoopResult.ok;
-  return { exitCode: res.status === 'completed' && reviewOk ? 0 : 1, res, reviewLoopResult };
+  let prResult = null;
+  if (res.status === 'completed' && reviewOk && opts.autoPr !== false) {
+    const metaPath = path.join(changeDir(repoRoot, slug), '.openspec.yaml');
+    const metaText = exists(metaPath) ? readText(metaPath) : '';
+    const shouldAutoPr = opts.autoPr === true || /^\s*autoPr:\s*['"]?true['"]?\s*$/m.test(metaText);
+    if (shouldAutoPr && res.integrationBranch) {
+      const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+      if (curBranch !== res.integrationBranch) {
+        git(['checkout', res.integrationBranch], repoRoot, { allowFail: true });
+      }
+      const cleanTarget = String(baseBranch || 'main').replace(/^origin\//, '');
+      prResult = await createPR(slug, cleanTarget, { mode: opts.mode, org: opts.org, repoRoot });
+      res.pr = prResult;
+    } else if (!opts.json) {
+      log.info(`  Next: run \`asdlc verify ${slug}\` and \`asdlc pr ${slug}\` (or pass \`--auto-pr\`).`);
+    }
+  }
+  return { exitCode: res.status === 'completed' && reviewOk ? 0 : 1, res, reviewLoopResult, prResult };
 }
 
 export function register(program) {
@@ -718,6 +736,7 @@ export function register(program) {
     .option('--json', 'output triage or resolution plan as structured JSON')
     .option('--auto-pr', 'explicitly delegate authority to automatically open Implementation PR after verification passes')
     .option('--no-auto-pr', 'disable automatic Implementation PR creation (default)')
+    .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')
     .option('--guard-only', 'only run pre-implementation guard checks in terminal without starting the AI TDD loop')
     .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())
     .option('--repo-root <path>')
