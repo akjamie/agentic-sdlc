@@ -4,6 +4,7 @@ import { parseStructuredTestReport } from '../src/run/testing.js';
 import { parseJsonOutput, getHarnessAdapter } from '../src/run/harness.js';
 import { resolveRunnerMode } from '../src/lib/config.js';
 import { isRetryableBlockReason, humanizeReason } from '../src/lib/tui.js';
+import { spawnSupervised } from '../src/run/process.js';
 
 test('parseTestReport treats ENOENT inside failing node-spec/TAP assertion as valid TDD red', () => {
   const specOut = [
@@ -88,4 +89,19 @@ test('resolveRunnerMode respects goal mode independently of governance risk/conf
   );
   assert.equal(isRetryableBlockReason('harness_produced_no_commits'), true);
   assert.match(humanizeReason('harness_produced_no_commits'), /no new commits/);
+});
+
+test('agy adapter uses --input-format text and spawnSupervised handles early stdin close', async () => {
+  const agy = getHarnessAdapter('agy');
+  assert.deepEqual(
+    agy.buildArgs({ model: 'gemini-4-hydrogen', role: 'review' }),
+    ['--input-format', 'text', '--output-format', 'json', '--new-project', '--mode', 'plan', '--model', 'gemini-4-hydrogen']
+  );
+
+  const res = await spawnSupervised(process.execPath, ['-e', 'process.exit(1)'], {
+    input: 'x'.repeat(256 * 1024),
+    timeoutMs: 5000,
+    shell: false,
+  });
+  assert.equal(res.exitCode, 1);
 });
