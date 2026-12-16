@@ -121,7 +121,9 @@ export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD', worktree
  */
 export function computeTestFileTreeHash(worktreePath) {
   const tracked = (git(['ls-files'], worktreePath, { allowFail: true }) || '').split(/\r?\n/);
-  const untracked = (git(['ls-files', '--others', '--exclude-standard'], worktreePath, { allowFail: true }) || '').split(/\r?\n/);
+  const untracked = (git(['ls-files', '--others', '--exclude-standard'], worktreePath, { allowFail: true }) || '')
+    .split(/\r?\n/)
+    .filter((f) => f && !isIgnoredUntrackedArtifact(f));
   const all = [...new Set([...tracked, ...untracked])]
     .map((f) => f.trim().replace(/\\/g, '/'))
     .filter((f) => f && isTestFile(f))
@@ -311,6 +313,12 @@ const IGNORED_UNTRACKED_DIR_NAMES = new Set([
 const IGNORED_UNTRACKED_DIRS_RE = /(?:^|\/)(?:node_modules|\.pnpm-store|\.npm|\.yarn|\.venv|venv|\.gradle|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.next|\.nuxt|\.vite|\.vitest|\.jest-cache|\.parcel-cache|\.svelte-kit|\.cache|dist|build|out|target|coverage|playwright-report|test-results|tmp|temp)(?:\/|$)/;
 const IGNORED_UNTRACKED_FILE_RE = /(?:\.tsbuildinfo|\.eslintcache|\.log|\.DS_Store|Thumbs\.db)$/i;
 
+export function isIgnoredUntrackedArtifact(relPath) {
+  const norm = String(relPath || '').trim().replace(/\\/g, '/').replace(/^"(.*)"$/, '$1');
+  if (!norm) return false;
+  return IGNORED_UNTRACKED_DIRS_RE.test(norm) || IGNORED_UNTRACKED_FILE_RE.test(norm);
+}
+
 function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
   let entries;
   try {
@@ -427,7 +435,10 @@ export function checkGreenNoTestEdits(worktreePath, redCommit) {
   if (!redCommit) return { ok: true, modifiedTests: [] };
   const committed = git(['diff', '--name-only', redCommit, 'HEAD'], worktreePath, { allowFail: true }) || '';
   const unstaged = git(['diff', '--name-only'], worktreePath, { allowFail: true }) || '';
-  const untracked = git(['ls-files', '--others', '--exclude-standard'], worktreePath, { allowFail: true }) || '';
+  const untracked = (git(['ls-files', '--others', '--exclude-standard'], worktreePath, { allowFail: true }) || '')
+    .split(/\r?\n/)
+    .filter((f) => f && !isIgnoredUntrackedArtifact(f))
+    .join('\n');
 
   const changed = new Set();
   for (const block of [committed, unstaged, untracked]) {

@@ -362,12 +362,14 @@ export async function runChangeDag(changeId, opts = {}) {
         // Scope guard on worktree diff
         const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, task.scope);
         if (!scopeCheck.ok) {
+          const preview = scopeCheck.violations.slice(0, 5);
+          const more = scopeCheck.violations.length > 5 ? ` (+${scopeCheck.violations.length - 5} more)` : '';
           emit(appendEvent(repoRoot, slug, {
             runId,
             type: 'blocked',
             taskId: task.id,
             payload: {
-              reason: `scope_violation: ${scopeCheck.violations.join(', ')}`,
+              reason: `scope_violation: ${preview.join(', ')}${more}`,
             },
           }));
           return;
