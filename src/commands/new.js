@@ -5,7 +5,7 @@ import { requireRepo, deriveChangeSlug, extractRequirementTerms, isAgentRuntime,
 import { ensureGraphify, ensureFreshGraph, graphifyQuery } from '../lib/graphify.js';
 import { runOpenspec } from '../lib/openspec.js';
 import { runShell } from '../lib/exec.js';
-import { git, lastCommitTouching, resolveDefaultBranch } from '../lib/git.js';
+import { git, lastCommitTouching, resolveDefaultBranch, safeCommit } from '../lib/git.js';
 import { fail, AsdlcError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { Option } from 'commander';
@@ -572,9 +572,20 @@ export function register(program) {
             log.info(`Next: \`git checkout -b spec/${slug}; asdlc pr ${slug}\` to open the Spec PR.`);
           }
         } else {
-          if (runnerMode === 'goal' && opts.autoGo !== false && !process.env.NODE_TEST_CONTEXT && !opts.dryRun) {
-            log.info(`Governance level: ${topo.effectiveLevel} (Single-PR) — continuing automatically into \`asdlc go ${slug}\` (goal mode)...`);
-            process.exitCode = await executeApply(slug, { ...opts, runnerMode: 'goal' });
+          if (topo.mode === 'auto' && runnerMode === 'goal' && opts.autoGo !== false && !process.env.NODE_TEST_CONTEXT && !opts.dryRun) {
+            log.info(`Governance level: ${topo.effectiveLevel} (Single-PR · workflow.mode=auto) — continuing into \`asdlc go ${slug}\`...`);
+            const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+            if (curBranch === baseBranch) {
+              const implBranch = `impl/${slug}`;
+              const existsImpl = git(['show-ref', '--verify', '--quiet', `refs/heads/${implBranch}`], repoRoot, { allowFail: true }) !== null;
+              git(existsImpl ? ['checkout', implBranch] : ['checkout', '-b', implBranch], repoRoot);
+            }
+            git(['add', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
+            const pendingSpec = git(['status', '--porcelain', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
+            if (pendingSpec && pendingSpec.trim()) {
+              safeCommit(repoRoot, `spec(${slug}): author initial spec`);
+            }
+            process.exitCode = await executeApply(slug, { ...opts, targetBranch: baseBranch, runnerMode: 'goal' });
           } else {
             log.info(`Governance level: ${topo.effectiveLevel} (Single-PR) — Next: run \`asdlc go ${slug}\`.`);
           }
