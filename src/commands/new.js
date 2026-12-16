@@ -34,6 +34,20 @@ function normalizeMultiOpt(...values) {
   return out;
 }
 
+function ensureFeatureBranch(repoRoot, branchName, baseBranch) {
+  const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+  if (curBranch !== baseBranch) return;
+  const existsBranch = git(['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], repoRoot, { allowFail: true }) !== null;
+  const res = git(existsBranch ? ['checkout', branchName] : ['checkout', '-b', branchName], repoRoot, { allowFail: true });
+  const after = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+  if (res === null || after !== branchName) {
+    fail(`Failed to switch from '${baseBranch}' to '${branchName}'`, {
+      code: 'BRANCH_CHECKOUT_FAILED',
+      hint: `Commit or resolve conflicting changes, then run \`git checkout ${branchName}\`.`,
+    });
+  }
+}
+
 // STAGE 1 of the spec (v10: explore + propose are ONE step).
 //   1) scaffold the change through OpenSpec (derives canonical slug from requirement)
 //   2) refresh the knowledge graph (graphify, behind the scenes)
@@ -561,12 +575,7 @@ export function register(program) {
             && !process.env.NODE_TEST_CONTEXT
             && !opts.dryRun;
           if (shouldAutoSpecPr) {
-            const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
-            if (curBranch === baseBranch) {
-              const specBranch = `spec/${slug}`;
-              const existsSpec = git(['show-ref', '--verify', '--quiet', `refs/heads/${specBranch}`], repoRoot, { allowFail: true }) !== null;
-              git(existsSpec ? ['checkout', specBranch] : ['checkout', '-b', specBranch], repoRoot);
-            }
+            ensureFeatureBranch(repoRoot, `spec/${slug}`, baseBranch);
             await createPR(slug, baseBranch, { type: 'spec', mode: opts.mode, org: opts.org, repoRoot });
           } else {
             log.info(`Next: \`git checkout -b spec/${slug}; asdlc pr ${slug}\` to open the Spec PR.`);
@@ -574,12 +583,7 @@ export function register(program) {
         } else {
           if (topo.mode === 'auto' && runnerMode === 'goal' && opts.autoGo !== false && !process.env.NODE_TEST_CONTEXT && !opts.dryRun) {
             log.info(`Governance level: ${topo.effectiveLevel} (Single-PR · workflow.mode=auto) — continuing into \`asdlc go ${slug}\`...`);
-            const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
-            if (curBranch === baseBranch) {
-              const implBranch = `impl/${slug}`;
-              const existsImpl = git(['show-ref', '--verify', '--quiet', `refs/heads/${implBranch}`], repoRoot, { allowFail: true }) !== null;
-              git(existsImpl ? ['checkout', implBranch] : ['checkout', '-b', implBranch], repoRoot);
-            }
+            ensureFeatureBranch(repoRoot, `impl/${slug}`, baseBranch);
             git(['add', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
             const pendingSpec = git(['status', '--porcelain', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
             if (pendingSpec && pendingSpec.trim()) {

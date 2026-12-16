@@ -56,6 +56,35 @@ function loadSpecAcsForChange(cdir) {
 }
 
 /**
+ * Resolve the base ref for creating a run's integration worktree.
+ * Prefers the most recent existing integration branch that actually has commits ahead of
+ * `baseRef`; falls back to `HEAD` when the current branch is ahead of `baseRef`, and
+ * otherwise uses `baseRef`.
+ */
+export function resolveIntegrationBaseRef(repoRoot, { baseRef = 'HEAD', existingEvents = [], state = null } = {}) {
+  const effectiveBaseRef = baseRef || 'HEAD';
+  const candidateBranches = [];
+  if (state?.run?.integrationBranch) candidateBranches.push(state.run.integrationBranch);
+  for (let i = existingEvents.length - 1; i >= 0; i -= 1) {
+    const b = existingEvents[i]?.payload?.integrationBranch;
+    if (b && !candidateBranches.includes(b)) candidateBranches.push(b);
+  }
+  for (const b of candidateBranches) {
+    const existsInGit = git(['show-ref', '--verify', '--quiet', `refs/heads/${b}`], repoRoot, { allowFail: true }) !== null;
+    if (!existsInGit) continue;
+    const aheadCount = Number(git(['rev-list', '--count', `${effectiveBaseRef}..${b}`], repoRoot, { allowFail: true }) || 0);
+    if (aheadCount > 0) {
+      return b;
+    }
+  }
+  const headAhead = Number(git(['rev-list', '--count', `${effectiveBaseRef}..HEAD`], repoRoot, { allowFail: true }) || 0);
+  if (headAhead > 0) {
+    return 'HEAD';
+  }
+  return effectiveBaseRef;
+}
+
+/**
  * Execute a Change's `tasks.yaml` DAG using isolated worktrees, cross-process
  * locks/slots, hash-chained event ledger, and deterministic `merge --no-ff`.
  */
@@ -161,28 +190,7 @@ export async function runChangeDag(changeId, opts = {}) {
     const rec = reconcileWithGit(state, repoRoot);
 
     const effectiveBaseRef = baseRef || 'HEAD';
-    let intBaseRef = effectiveBaseRef;
-    const candidateBranches = [];
-    if (state.run.integrationBranch) candidateBranches.push(state.run.integrationBranch);
-    for (let i = existingEvents.length - 1; i >= 0; i -= 1) {
-      const b = existingEvents[i]?.payload?.integrationBranch;
-      if (b && !candidateBranches.includes(b)) candidateBranches.push(b);
-    }
-    for (const b of candidateBranches) {
-      const existsInGit = git(['show-ref', '--verify', '--quiet', `refs/heads/${b}`], repoRoot, { allowFail: true }) !== null;
-      if (!existsInGit) continue;
-      const aheadCount = Number(git(['rev-list', '--count', `${effectiveBaseRef}..${b}`], repoRoot, { allowFail: true }) || 0);
-      if (aheadCount > 0 || intBaseRef === effectiveBaseRef) {
-        intBaseRef = b;
-        if (aheadCount > 0) break;
-      }
-    }
-    if (intBaseRef === effectiveBaseRef) {
-      const headAhead = Number(git(['rev-list', '--count', `${effectiveBaseRef}..HEAD`], repoRoot, { allowFail: true }) || 0);
-      if (headAhead > 0) {
-        intBaseRef = 'HEAD';
-      }
-    }
+    const intBaseRef = resolveIntegrationBaseRef(repoRoot, { baseRef: effectiveBaseRef, existingEvents, state });
 
     const intWt = ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef: intBaseRef });
 

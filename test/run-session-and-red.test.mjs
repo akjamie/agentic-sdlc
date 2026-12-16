@@ -10,6 +10,7 @@ import { resolveRunnerMode } from '../src/lib/config.js';
 import { isRetryableBlockReason, humanizeReason } from '../src/lib/tui.js';
 import { spawnSupervised } from '../src/run/process.js';
 import { ensureOriginRemote } from '../src/commands/pr.js';
+import { resolveIntegrationBaseRef } from '../src/run/runner.js';
 
 test('parseTestReport treats ENOENT inside failing node-spec/TAP assertion as valid TDD red', () => {
   const specOut = [
@@ -136,6 +137,51 @@ test('ensureOriginRemote uses git.org when provided and personal account otherwi
     });
     assert.equal(rPersonal.targetSlug, path.basename(tmp));
     assert.equal(callsPersonal[0][3], path.basename(tmp));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveIntegrationBaseRef ignores 0-ahead candidate branches and prefers commits ahead of baseRef', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-int-base-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: tmp, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmp, 'README.md'), '# init\n');
+    execFileSync('git', ['add', '-A'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'init'], { cwd: tmp, stdio: 'ignore' });
+
+    // Create a stale 0-ahead integration branch on main
+    execFileSync('git', ['branch', 'asdlc/int/demo/run-empty', 'main'], { cwd: tmp, stdio: 'ignore' });
+
+    // Advance HEAD on a feature branch ahead of main
+    execFileSync('git', ['checkout', '-b', 'spec/demo'], { cwd: tmp, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmp, 'spec.md'), '# spec\n');
+    execFileSync('git', ['add', '-A'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'add spec'], { cwd: tmp, stdio: 'ignore' });
+
+    // 0-ahead candidate branch must NOT shadow HEAD when HEAD is ahead of main
+    const resZeroCandidate = resolveIntegrationBaseRef(tmp, {
+      baseRef: 'main',
+      existingEvents: [{ payload: { integrationBranch: 'asdlc/int/demo/run-empty' } }],
+    });
+    assert.equal(resZeroCandidate, 'HEAD');
+
+    // A candidate branch that actually has commits ahead of main IS preferred over HEAD
+    execFileSync('git', ['branch', 'asdlc/int/demo/run-real', 'HEAD'], { cwd: tmp, stdio: 'ignore' });
+    const resRealCandidate = resolveIntegrationBaseRef(tmp, {
+      baseRef: 'main',
+      state: { run: { integrationBranch: 'asdlc/int/demo/run-real' } },
+      existingEvents: [{ payload: { integrationBranch: 'asdlc/int/demo/run-empty' } }],
+    });
+    assert.equal(resRealCandidate, 'asdlc/int/demo/run-real');
+
+    // When neither candidate nor HEAD is ahead of main, falls back to baseRef
+    execFileSync('git', ['checkout', 'main'], { cwd: tmp, stdio: 'ignore' });
+    const resBase = resolveIntegrationBaseRef(tmp, {
+      baseRef: 'main',
+      existingEvents: [{ payload: { integrationBranch: 'asdlc/int/demo/run-empty' } }],
+    });
+    assert.equal(resBase, 'main');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

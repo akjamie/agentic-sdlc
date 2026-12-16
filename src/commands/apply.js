@@ -694,16 +694,25 @@ export async function runV2ApplyPipeline({
   }
   const reviewOk = !reviewLoopResult || reviewLoopResult.ok;
   let prResult = null;
-  if (res.status === 'completed' && reviewOk && opts.autoPr !== false) {
+  if (res.status === 'completed' && reviewOk) {
     const metaPath = path.join(changeDir(repoRoot, slug), '.openspec.yaml');
     const metaText = exists(metaPath) ? readText(metaPath) : '';
-    const shouldAutoPr = opts.autoPr === true
+    const shouldAutoPr = opts.autoPr !== false && (
+      opts.autoPr === true
       || /^\s*autoPr:\s*['"]?true['"]?\s*$/m.test(metaText)
-      || (runnerMode === 'goal' && opts.autoPr !== false && !process.env.NODE_TEST_CONTEXT);
+      || (runnerMode === 'goal' && !process.env.NODE_TEST_CONTEXT)
+    );
     if (shouldAutoPr && res.integrationBranch) {
       const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
       if (curBranch !== res.integrationBranch) {
         git(['checkout', res.integrationBranch], repoRoot, { allowFail: true });
+        const afterCheckout = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+        if (afterCheckout !== res.integrationBranch) {
+          fail(`Failed to switch to integration branch '${res.integrationBranch}' before auto-PR (current HEAD: '${afterCheckout || 'unknown'}')`, {
+            code: 'AUTO_PR_CHECKOUT_FAILED',
+            hint: `Commit or stash local changes, then run: git checkout ${res.integrationBranch} && asdlc pr ${slug}`,
+          });
+        }
       }
       const cleanTarget = String(baseBranch || 'main').replace(/^origin\//, '');
       prResult = await createPR(slug, cleanTarget, { mode: opts.mode, org: opts.org, repoRoot });
