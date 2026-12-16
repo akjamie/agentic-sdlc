@@ -41,11 +41,11 @@ function hasUiSurface(designText, specEntries) {
  * Idempotent: never overwrites an existing non-empty `tasks.md`.
  * Fails closed (`generated: false`) if no valid ACs exist in specs.
  */
-export function generateTasksFromSpecs(repoRoot, slug) {
+export function generateTasksFromSpecs(repoRoot, slug, { force = false } = {}) {
   const cdir = changeDir(repoRoot, slug);
   const tasksPath = path.join(cdir, 'tasks.md');
 
-  if (exists(tasksPath) && readText(tasksPath).trim().length > 0) {
+  if (!force && exists(tasksPath) && readText(tasksPath).trim().length > 0) {
     return { generated: false, reason: 'already_exists', path: tasksPath };
   }
 

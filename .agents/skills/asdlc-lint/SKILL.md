@@ -42,6 +42,8 @@ Parse the JSON output:
 - `results`: Detailed breakdown per rule and artifact file.
 
 ### Step 2: Handle Blocking Findings (If Failed)
+> **IDE Agent vs Standalone CLI boundary**: In an IDE agent session, inspect the `--json` output and apply fixes **directly in the workspace** (do NOT invoke `asdlc lint --fix`, which spawns an external planning harness subprocess). In standalone CLI usage, `asdlc new` runs bounded self-healing automatically and `asdlc lint <CHANGE_ID> --fix` repairs existing specs.
+
 If `pass` is false:
 1. Group findings by file (`specs/<capability>/spec.md` or `review.md`).
 2. For each blocking finding:

@@ -365,20 +365,33 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
     cliImplModel: opts.model,
     repoRoot,
   });
+  const probe = await probeHarness(hCfg.harness, { adapterOverride: opts.adapterOverride });
+  if (!probe.ok) {
+    fail(`Harness '${hCfg.harness}' is not available for lint auto-repair`, {
+      code: 'HARNESS_UNAVAILABLE',
+      hint: `Install/authenticate '${probe.command}' or fix the lint blockers manually.`,
+    });
+  }
+
   const pol = loadPolicy(repoRoot);
   const allowAutoApprove = pol?.runner?.allow_auto_approve !== false;
   const maxRepairRounds = Math.max(1, Number(opts.lintRepairRounds ?? 2));
   const planTimeoutMs = Number(opts.planTimeoutMs) || 600000;
   let currentResults = [...initialResults];
   let lintCode = currentResults.some((r) => r.status === 'fail') ? 1 : 0;
+  let repairedAny = false;
 
   for (let round = 1; round <= maxRepairRounds && lintCode !== 0; round += 1) {
     const blockers = currentResults
-      .filter((r) => r.status === 'fail')
+      .filter((r) => r.status === 'fail' && r.name !== 'clarifications')
       .map((r) => `- [${r.name}] ${r.detail || 'failed'}`);
     if (blockers.length === 0) break;
 
-    log.warn(`[standalone] lint found ${blockers.length} blocker(s); running self-heal round ${round}/${maxRepairRounds} via '${hCfg.harness}'...`);
+    const repairLogPath = path.join(sddRunDir(repoRoot, slug, 'plan'), `lint-fix-${round}.log`);
+    if (!opts.json) {
+      log.warn(`[standalone] lint found ${blockers.length} blocker(s); running self-heal round ${round}/${maxRepairRounds} via '${hCfg.harness}'...`);
+      log.info(`[standalone]   live log: ${path.relative(repoRoot, repairLogPath)}`);
+    }
     const prompt = [
       `You are repairing deterministic \`asdlc lint\` blockers for OpenSpec change \`${slug}\` under \`openspec/changes/${slug}/\`.`,
       `Fix ONLY the following lint failures while preserving settled decisions in \`clarifications.md\` and existing requirements:`,
@@ -386,10 +399,9 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
       `Rules:`,
       `- For R5-scenario-coverage: ensure every \`#### Scenario:\` block has a corresponding Acceptance Criterion in the same \`spec.md\` file (1:1 coverage).`,
       `- For Impact envelope: ensure every path in \`proposal.md\` \`## Impact\` resides under an existing parent directory or is a valid root file.`,
-      `- Do NOT introduce new \`[OPEN]\` questions in \`clarifications.md\`.`,
+      `- Do NOT modify or auto-settle \`[OPEN]\` questions in \`clarifications.md\`.`,
     ].join('\n');
 
-    const repairLogPath = path.join(sddRunDir(repoRoot, slug, 'plan'), `lint-fix-${round}.log`);
     await invokeHarness({
       harness: hCfg.harness,
       role: 'impl',
@@ -402,11 +414,19 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
       adapterOverride: opts.adapterOverride,
     });
 
-    const native = generateTasksFromSpecs(repoRoot, slug);
-    if (native.generated) log.ok(`refreshed native tasks.md (${native.taskCount} TDD task(s))`);
+    const native = generateTasksFromSpecs(repoRoot, slug, { force: true });
+    if (native.generated && !opts.json) log.ok(`refreshed native tasks.md (${native.taskCount} TDD task(s))`);
 
     currentResults = [];
-    lintCode = runLint(slug, { repoRoot, outResults: currentResults });
+    lintCode = runLint(slug, {
+      repoRoot,
+      json: false,
+      quiet: Boolean(opts.json),
+      outResults: currentResults,
+    });
+  }
+  if (opts.json) {
+    lintCode = runLint(slug, { repoRoot, json: true });
   }
   return lintCode;
 }

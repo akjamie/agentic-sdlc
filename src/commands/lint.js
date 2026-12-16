@@ -67,11 +67,15 @@ export function hasUnresolvedClarifications(text) {
   return Boolean(body) && !/^\(?\s*none\s*\)?\.?$/i.test(body);
 }
 
-function finish(results, { json, changeId, repoRoot, startTime, iteration, outResults }) {
+function finish(results, { json, quiet, changeId, repoRoot, startTime, iteration, outResults }) {
   if (Array.isArray(outResults)) {
     outResults.push(...results);
   }
   const blockers = results.filter((r) => r.status === 'fail');
+
+  if (quiet) {
+    return blockers.length ? 1 : 0;
+  }
 
   // Telemetry Fail-Silent Logging (Harness Observability)
   try {
@@ -299,7 +303,7 @@ export function runLint(changeId, opts = {}) {
     }
   }
 
-  return finish(results, { json: opts.json, changeId: slug, repoRoot, startTime, iteration, outResults: opts.outResults });
+  return finish(results, { json: opts.json, quiet: opts.quiet, changeId: slug, repoRoot, startTime, iteration, outResults: opts.outResults });
 }
 
 export function register(program) {
@@ -313,7 +317,7 @@ export function register(program) {
     .option('--json', 'stable JSON output for CI')
     .action(async (changeId, opts) => {
       const outResults = [];
-      let code = runLint(changeId, { ...opts, outResults });
+      let code = runLint(changeId, { ...opts, quiet: Boolean(opts.fix && opts.json), outResults });
       if (code !== 0 && opts.fix) {
         const repoRoot = requireRepo(opts);
         const slug = normalizeChangeId(changeId);
