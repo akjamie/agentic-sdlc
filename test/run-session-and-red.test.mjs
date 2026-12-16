@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseStructuredTestReport } from '../src/run/testing.js';
-import { parseJsonOutput, getHarnessAdapter } from '../src/run/harness.js';
+import { parseJsonOutput, getHarnessAdapter, parseReviewVerdict } from '../src/run/harness.js';
 import { resolveRunnerMode } from '../src/lib/config.js';
 import { isRetryableBlockReason, humanizeReason } from '../src/lib/tui.js';
 import { spawnSupervised } from '../src/run/process.js';
@@ -104,4 +104,8 @@ test('agy adapter uses --input-format text and spawnSupervised handles early std
     shell: false,
   });
   assert.equal(res.exitCode, 1);
+
+  assert.equal(parseReviewVerdict({ text: '### Review\n\n{"verdict": "REQUEST_CHANGES"}\n' }), 'REQUEST_CHANGES');
+  assert.equal(parseReviewVerdict({ text: 'Looks good.\n{"verdict": "APPROVE"}' }), 'APPROVE');
+  assert.equal(parseReviewVerdict({ text: '{"verdict": "APPROVE"}\n{"verdict": "REQUEST_CHANGES"}' }), null);
 });

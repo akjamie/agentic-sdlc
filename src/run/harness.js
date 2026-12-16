@@ -724,6 +724,19 @@ export function parseReviewVerdict(out) {
 
   const found = new Set();
   for (const line of String(out?.text ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj?.verdict !== undefined && obj.verdict !== null) {
+          const v = String(obj.verdict).toUpperCase().trim();
+          if (v === 'APPROVE' || v === 'REQUEST_CHANGES') {
+            found.add(v);
+            continue;
+          }
+        }
+      } catch { /* not valid JSON */ }
+    }
     const m = line.match(/^\s*(?:verdict\s*:\s*)?(APPROVE|REQUEST_CHANGES)\s*$/i);
     if (m) {
       found.add(m[1].toUpperCase());

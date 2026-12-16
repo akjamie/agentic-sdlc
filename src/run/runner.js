@@ -160,16 +160,25 @@ export async function runChangeDag(changeId, opts = {}) {
     const state = deriveState(existingEvents, tasksDoc);
     const rec = reconcileWithGit(state, repoRoot);
 
-    let effectiveBaseRef = baseRef;
-    if (!effectiveBaseRef && state.run.integrationBranch) {
-      const prevExists = git(['show-ref', '--verify', '--quiet', `refs/heads/${state.run.integrationBranch}`], repoRoot, { allowFail: true }) !== null;
-      if (prevExists) {
-        effectiveBaseRef = state.run.integrationBranch;
+    const effectiveBaseRef = baseRef || 'HEAD';
+    let intBaseRef = effectiveBaseRef;
+    const candidateBranches = [];
+    if (state.run.integrationBranch) candidateBranches.push(state.run.integrationBranch);
+    for (let i = existingEvents.length - 1; i >= 0; i -= 1) {
+      const b = existingEvents[i]?.payload?.integrationBranch;
+      if (b && !candidateBranches.includes(b)) candidateBranches.push(b);
+    }
+    for (const b of candidateBranches) {
+      const existsInGit = git(['show-ref', '--verify', '--quiet', `refs/heads/${b}`], repoRoot, { allowFail: true }) !== null;
+      if (!existsInGit) continue;
+      const aheadCount = Number(git(['rev-list', '--count', `${effectiveBaseRef}..${b}`], repoRoot, { allowFail: true }) || 0);
+      if (aheadCount > 0 || intBaseRef === effectiveBaseRef) {
+        intBaseRef = b;
+        if (aheadCount > 0) break;
       }
     }
-    if (!effectiveBaseRef) effectiveBaseRef = 'HEAD';
 
-    const intWt = ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef: effectiveBaseRef });
+    const intWt = ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef: intBaseRef });
 
     const emit = (ev) => {
       if (onEvent) onEvent(ev);
