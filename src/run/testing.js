@@ -252,14 +252,24 @@ const IGNORED_UNTRACKED_DIR_NAMES = new Set([
   '.next',
   '.nuxt',
   '.vite',
+  '.vitest',
+  '.jest-cache',
+  '.parcel-cache',
+  '.svelte-kit',
+  '.cache',
   'dist',
   'build',
   'out',
   'target',
   'coverage',
+  'playwright-report',
+  'test-results',
+  'tmp',
+  'temp',
 ]);
 
-const IGNORED_UNTRACKED_DIRS_RE = /(?:^|\/)(?:node_modules|\.pnpm-store|\.npm|\.yarn|\.venv|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.next|\.nuxt|\.vite|dist|build|out|target|coverage)(?:\/|$)|\.tsbuildinfo$/i;
+const IGNORED_UNTRACKED_DIRS_RE = /(?:^|\/)(?:node_modules|\.pnpm-store|\.npm|\.yarn|\.venv|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.next|\.nuxt|\.vite|\.vitest|\.jest-cache|\.parcel-cache|\.svelte-kit|\.cache|dist|build|out|target|coverage|playwright-report|test-results|tmp|temp)(?:\/|$)/;
+const IGNORED_UNTRACKED_FILE_RE = /(?:\.tsbuildinfo|\.eslintcache|\.log|\.DS_Store|Thumbs\.db)$/i;
 
 function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
   let entries;
@@ -273,7 +283,7 @@ function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
     const rel = `${relPrefix}/${ent.name}`;
     if (ent.isDirectory()) {
       hasNonIgnoredFilesInDir(path.join(absDir, ent.name), rel, outDirty);
-    } else {
+    } else if (!IGNORED_UNTRACKED_FILE_RE.test(ent.name)) {
       outDirty.push(rel);
     }
   }
@@ -281,8 +291,8 @@ function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
 
 /**
  * Return non-ignored dirty paths from `git status --porcelain`.
- * Untracked package-manager dependency/cache directories (e.g. `node_modules/`) are
- * excluded so greenfield repos without a full `.gitignore` do not false-fail.
+ * Untracked package-manager dependency/cache/build directories (e.g. `node_modules/`, `dist/`)
+ * and tool cache files are excluded so greenfield repos without a full `.gitignore` do not false-fail.
  */
 export function getDirtyWorktreePaths(worktreePath) {
   const raw = git(['status', '--porcelain'], worktreePath, { allowFail: true }) ?? '';
@@ -292,7 +302,7 @@ export function getDirtyWorktreePaths(worktreePath) {
     const code = line.slice(0, 2);
     const filePath = line.slice(3).trim().replace(/^"(.*)"$/, '$1').replace(/\\/g, '/');
     if (code === '??') {
-      if (IGNORED_UNTRACKED_DIRS_RE.test(filePath)) continue;
+      if (IGNORED_UNTRACKED_DIRS_RE.test(filePath) || IGNORED_UNTRACKED_FILE_RE.test(filePath)) continue;
       if (filePath.endsWith('/')) {
         const cleanRel = filePath.replace(/\/+$/, '');
         hasNonIgnoredFilesInDir(path.join(worktreePath, cleanRel), cleanRel, dirty);

@@ -388,7 +388,10 @@ export function createApplyTui({
       if (taskId) statusByTask.set(taskId, retryable ? 'retryable' : 'blocked');
       const icon = retryable ? c.yellow('↻') : c.red('✗');
       const prefix = taskId && !getTaskRt(taskId).headerPrinted ? `${c.bold(`[${taskId}]`)} ` : '  ';
-      writeLine(`${prefix}${icon} ${reason}`);
+      const dirtyHint = Array.isArray(ev.payload?.dirtyPaths) && ev.payload.dirtyPaths.length > 0
+        ? c.dim(` (${ev.payload.dirtyPaths.slice(0, 3).join(', ')})`)
+        : '';
+      writeLine(`${prefix}${icon} ${reason}${dirtyHint}`);
       return;
     }
     if (ev.type === 'run.paused' || ev.type === 'run.finished') {

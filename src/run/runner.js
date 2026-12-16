@@ -352,7 +352,10 @@ export async function runChangeDag(changeId, opts = {}) {
             runId,
             type: 'blocked',
             taskId: task.id,
-            payload: { reason: result.reason || 'blocked' },
+            payload: {
+              reason: result.reason || 'blocked',
+              ...(Array.isArray(result.dirtyPaths) && result.dirtyPaths.length > 0 ? { dirtyPaths: result.dirtyPaths } : {}),
+            },
           }));
           return;
         }
