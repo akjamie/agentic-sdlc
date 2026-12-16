@@ -7,6 +7,7 @@ import {
   summarizeDagTasks,
   renderDagStatusLines,
   createApplyTui,
+  createPlanTui,
 } from '../src/lib/tui.js';
 
 function makeBufferStream(isTTY = false) {
@@ -144,4 +145,29 @@ test('createApplyTui renders live Overall parent panel in TTY mode with updating
   const out = stream.text();
   assert.match(out, /Overall \(demo\).*0\/2 \(0%\).*1 running · 1 pending/);
   assert.match(out, /Overall \(demo\).*1\/2 \(50%\).*1 pending/);
+});
+
+test('createPlanTui renders ASDLC header with level/track and round progress', () => {
+  const stream = makeBufferStream(false);
+  const tui = createPlanTui({
+    slug: 'demo-plan',
+    level: 'L2',
+    track: 'dual-pr',
+    harness: 'opencode',
+    model: 'deepseek-v4.1-flash',
+    intakeAttached: 'openspec/changes/demo-plan/intake/',
+    stream,
+  });
+
+  tui.printBanner();
+  tui.startRound(1, 3, '.sdd/changes/demo-plan/runs/plan/round-1.log');
+  tui.handleFile('created', 'proposal.md', '4.2');
+  tui.finishRound(1, 3, '45.0');
+
+  const out = stream.text();
+  assert.match(out, /demo-plan · L2 \(dual-pr\) · harness: opencode \(deepseek-v4\.1-flash\)/);
+  assert.match(out, /intake: openspec\/changes\/demo-plan\/intake\//);
+  assert.match(out, /\[Spec Round 1\/3\]/);
+  assert.match(out, /\+ proposal\.md \(4\.2 KB\)/);
+  assert.match(out, /round 1\/3 completed in 45\.0s/);
 });

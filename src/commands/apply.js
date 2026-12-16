@@ -697,7 +697,9 @@ export async function runV2ApplyPipeline({
   if (res.status === 'completed' && reviewOk && opts.autoPr !== false) {
     const metaPath = path.join(changeDir(repoRoot, slug), '.openspec.yaml');
     const metaText = exists(metaPath) ? readText(metaPath) : '';
-    const shouldAutoPr = opts.autoPr === true || /^\s*autoPr:\s*['"]?true['"]?\s*$/m.test(metaText);
+    const shouldAutoPr = opts.autoPr === true
+      || /^\s*autoPr:\s*['"]?true['"]?\s*$/m.test(metaText)
+      || (runnerMode === 'goal' && opts.autoPr !== false && !process.env.NODE_TEST_CONTEXT);
     if (shouldAutoPr && res.integrationBranch) {
       const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
       if (curBranch !== res.integrationBranch) {

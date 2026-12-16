@@ -458,3 +458,117 @@ export function createApplyTui({
     clearSpinner,
   };
 }
+
+export function createPlanTui({
+  slug,
+  level = '',
+  track = '',
+  harness = '',
+  model = '',
+  intakeAttached = '',
+  stream = process.stdout,
+} = {}) {
+  const c = makePainters(stream);
+  let spinnerActive = false;
+  let spinnerTick = 0;
+  let ticker = null;
+  let activeLabel = '';
+  let activeStartedAt = 0;
+  let lastIdleLogged = 0;
+
+  const clearSpinner = () => {
+    if (!spinnerActive) return;
+    if (c.isTTY) stream.write('\r\u001b[2K');
+    spinnerActive = false;
+  };
+
+  const renderSpinner = () => {
+    if (!c.isTTY || !activeLabel) return;
+    const frame = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
+    spinnerTick += 1;
+    spinnerActive = true;
+    const elapsedSec = Math.max(0, Math.round((Date.now() - activeStartedAt) / 1000));
+    stream.write(`\r\u001b[2K  ${c.dim(`${frame} ${activeLabel} (${elapsedSec}s)`)}`);
+  };
+
+  const writeLine = (line = '') => {
+    clearSpinner();
+    stream.write(`${line}\n`);
+    if (c.isTTY && activeLabel) renderSpinner();
+  };
+
+  const stop = () => {
+    if (ticker) {
+      clearInterval(ticker);
+      ticker = null;
+    }
+    activeLabel = '';
+    clearSpinner();
+  };
+
+  const printBanner = () => {
+    const levelLabel = level ? `${level}${track ? ` (${track})` : ''}` : null;
+    const meta = [
+      levelLabel,
+      harness ? `harness: ${harness}${model ? ` (${model})` : ''}` : null,
+    ].filter(Boolean).join(' · ');
+
+    writeLine('');
+    if (!process.env.CI) {
+      for (const logoLine of renderLogo({ stream })) {
+        writeLine(`  ${logoLine}`);
+      }
+      writeLine('');
+    }
+    const header = [c.bold(slug), meta || null].filter(Boolean).join(` ${c.dim('·')} `);
+    writeLine(`  ${header}`);
+    if (intakeAttached) {
+      writeLine(`  ${c.dim(`intake: ${intakeAttached}`)}`);
+    }
+    writeLine(`  ${c.dim('─'.repeat(64))}`);
+  };
+
+  const startRound = (round, maxRounds, logPath) => {
+    lastIdleLogged = 0;
+    writeLine('');
+    writeLine(`${c.cyan('▸')} ${c.bold(`[Spec Round ${round}/${maxRounds}]`)} authoring spec...`);
+    writeLine(`  ${c.dim(`log: ${logPath}`)}`);
+    activeLabel = `running '${harness}'...`;
+    activeStartedAt = Date.now();
+    if (c.isTTY) {
+      if (ticker) clearInterval(ticker);
+      renderSpinner();
+      ticker = setInterval(renderSpinner, 1000);
+      ticker?.unref?.();
+    }
+  };
+
+  const handleFile = (action, file, sizeKb) => {
+    const sym = action === 'created' ? c.green('+') : c.yellow('~');
+    writeLine(`  ${sym} ${file} ${c.dim(`(${sizeKb} KB)`)}`);
+  };
+
+  const handleIdle = (idleSec, totalSec) => {
+    if (c.isTTY) {
+      activeLabel = `waiting on '${harness}' (idle ${idleSec}s)`;
+      renderSpinner();
+    } else if (idleSec >= 60 && idleSec - lastIdleLogged >= 60) {
+      lastIdleLogged = idleSec;
+      writeLine(`  ${c.dim(`… waiting on '${harness}' (idle ${idleSec}s · total ${totalSec}s)`)}`);
+    }
+  };
+
+  const finishRound = (round, maxRounds, elapsedSec) => {
+    stop();
+    writeLine(`  ${c.green('✓')} round ${round}/${maxRounds} completed in ${elapsedSec}s`);
+  };
+
+  return {
+    printBanner,
+    startRound,
+    handleFile,
+    handleIdle,
+    finishRound,
+    stop,
+  };
+}

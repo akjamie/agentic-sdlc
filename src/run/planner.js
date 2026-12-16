@@ -12,6 +12,8 @@ import { parseSpecAcceptanceCriteria, generateTasksFromSpecs } from '../lib/task
 import { parseImpactPaths, validateTasksDag } from './tasks-schema.js';
 import { probeHarness, invokeHarness } from './harness.js';
 import { stringifyYaml } from '../lib/yaml.js';
+import { resolveTopology } from '../lib/level.js';
+import { createPlanTui } from '../lib/tui.js';
 
 /**
  * Extract `- [OPEN] <question>` lines from clarifications.md.
@@ -231,9 +233,17 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
     return snap;
   };
 
-  log.info(`[standalone] Driving planning harness '${hCfg.harness}'${hCfg.implModel ? ` (model: ${hCfg.implModel})` : ''} to author the spec for '${slug}'...`);
-  if (intakeNote) {
-    log.info(`[standalone] intake attached: openspec/changes/${slug}/intake/`);
+  const topo = resolveTopology({ repoRoot, slug, cliMode: opts.mode });
+  const tui = createPlanTui({
+    slug,
+    level: topo?.effectiveLevel || '',
+    track: topo?.isSinglePr ? 'single-pr' : 'dual-pr',
+    harness: hCfg.harness,
+    model: hCfg.implModel,
+    intakeAttached: intakeNote ? `openspec/changes/${slug}/intake/` : '',
+  });
+  if (!opts.json) {
+    tui.printBanner();
   }
 
   for (let round = 1; round <= maxRounds; round += 1) {
@@ -246,11 +256,11 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
       answered: settledHistory,
     });
     const roundLogPath = path.join(sddRunDir(repoRoot, slug, 'plan'), `round-${round}.log`);
-    log.info(`[standalone] round ${round}/${maxRounds}: invoking '${hCfg.harness}' (timeout: ${Math.round(planTimeoutMs / 1000)}s)...`);
-    log.info(`[standalone]   live log: ${path.relative(repoRoot, roundLogPath)}`);
+    if (!opts.json) {
+      tui.startRound(round, maxRounds, path.relative(repoRoot, roundLogPath));
+    }
     const startedAt = Date.now();
     let lastActivityAt = startedAt;
-    let lastIdleLogAt = startedAt;
     let prevSnap = snapshotChangeFiles();
 
     const monitor = setInterval(() => {
@@ -260,18 +270,19 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
         const prev = prevSnap.get(rel);
         if (!prev || prev.sig !== info.sig) {
           const kb = (info.size / 1024).toFixed(1);
-          log.info(`  ▸ ${prev ? 'updated' : 'created'} ${rel} (${kb} KB)`);
+          if (!opts.json) {
+            tui.handleFile(prev ? 'updated' : 'created', rel, kb);
+          }
           lastActivityAt = now;
         }
       }
       prevSnap = curSnap;
 
       const idleMs = now - lastActivityAt;
-      if (idleMs >= idleHeartbeatMs && (now - lastIdleLogAt) >= idleHeartbeatMs) {
+      if (idleMs >= idleHeartbeatMs && !opts.json) {
         const idleSec = Math.round(idleMs / 1000);
         const totalSec = Math.round((now - startedAt) / 1000);
-        log.info(`  ⏳ waiting on '${hCfg.harness}' (idle ${idleSec}s, total ${totalSec}s)...`);
-        lastIdleLogAt = now;
+        tui.handleIdle(idleSec, totalSec);
       }
     }, 2000);
     monitor.unref?.();
@@ -291,9 +302,12 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
       });
     } finally {
       clearInterval(monitor);
+      if (!opts.json) tui.stop();
     }
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
-    log.ok(`[standalone] round ${round}/${maxRounds} harness completed in ${elapsedSec}s`);
+    if (!opts.json) {
+      tui.finishRound(round, maxRounds, elapsedSec);
+    }
 
     const clarPath = path.join(cdir, 'clarifications.md');
     const open = exists(clarPath) ? extractOpenQuestions(readText(clarPath)) : [];
