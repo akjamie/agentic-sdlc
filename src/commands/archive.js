@@ -15,6 +15,7 @@ import { recordEvent } from '../lib/telemetry.js';
 
 export const CONSTITUTIONAL_PATHS = [
   'AGENTS.md',
+  '.sdd/policy.yaml',
   '.sdlc/policy.yaml',
   'openspec/config.yaml',
 ];

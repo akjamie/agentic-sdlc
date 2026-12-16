@@ -31,7 +31,7 @@ function trimEventsFileIfNeeded(targetFile) {
 }
 
 /**
- * Records an immutable lifecycle/gate telemetry event into .sdlc/events.jsonl.
+ * Records an immutable lifecycle/gate telemetry event into .asdlc/events.jsonl.
  * Fail-silent contract: Any I/O error is swallowed; never throws and never affects command execution.
  */
 export function recordEvent(type, payload = {}, { repoRoot = process.cwd() } = {}) {
@@ -39,13 +39,13 @@ export function recordEvent(type, payload = {}, { repoRoot = process.cwd() } = {
     if (!repoRoot || typeof repoRoot !== 'string') return;
     if (process.env.ASDLC_NO_TELEMETRY === '1') return;
     if (process.env.NODE_TEST_CONTEXT && path.resolve(repoRoot) === path.resolve(process.cwd())) return;
-    const sdlcDir = path.join(repoRoot, '.sdlc');
-    if (!fs.existsSync(sdlcDir)) {
-      fs.mkdirSync(sdlcDir, { recursive: true });
+    const asdlcDir = path.join(repoRoot, '.asdlc');
+    if (!fs.existsSync(asdlcDir)) {
+      fs.mkdirSync(asdlcDir, { recursive: true });
     }
 
-    // Physical anti-leak defense: automatically ensure .sdlc/.gitignore exists
-    const gitignorePath = path.join(sdlcDir, '.gitignore');
+    // Physical anti-leak defense: automatically ensure .asdlc/.gitignore exists
+    const gitignorePath = path.join(asdlcDir, '.gitignore');
     if (!fs.existsSync(gitignorePath)) {
       try {
         fs.writeFileSync(gitignorePath, GITIGNORE_CONTENT, 'utf8');
@@ -68,7 +68,7 @@ export function recordEvent(type, payload = {}, { repoRoot = process.cwd() } = {
       ...payload,
     };
 
-    const targetFile = path.join(sdlcDir, 'events.jsonl');
+    const targetFile = path.join(asdlcDir, 'events.jsonl');
     fs.appendFileSync(targetFile, JSON.stringify(event) + '\n', 'utf8');
     trimEventsFileIfNeeded(targetFile);
   } catch {
@@ -77,24 +77,29 @@ export function recordEvent(type, payload = {}, { repoRoot = process.cwd() } = {
 }
 
 /**
- * Safely reads local telemetry events from .sdlc/events.jsonl with optional filters.
+ * Safely reads local telemetry events from .asdlc/events.jsonl (and legacy .sdlc/events.jsonl) with optional filters.
  */
 export function readLocalEvents(repoRoot, { change = null, stage = null, type = null } = {}) {
   try {
-    const targetFile = path.join(repoRoot, '.sdlc', 'events.jsonl');
-    if (!fs.existsSync(targetFile)) return [];
-    const content = fs.readFileSync(targetFile, 'utf8');
-    const lines = content.split(/\r?\n/).filter(Boolean);
+    const candidates = [
+      path.join(repoRoot, '.sdlc', 'events.jsonl'),
+      path.join(repoRoot, '.asdlc', 'events.jsonl'),
+    ];
     const events = [];
-    for (const line of lines) {
-      try {
-        const ev = JSON.parse(line);
-        if (change && ev.change !== change) continue;
-        if (stage && ev.stage !== stage) continue;
-        if (type && ev.type !== type) continue;
-        events.push(ev);
-      } catch {
-        // skip corrupt lines
+    for (const targetFile of candidates) {
+      if (!fs.existsSync(targetFile)) continue;
+      const content = fs.readFileSync(targetFile, 'utf8');
+      const lines = content.split(/\r?\n/).filter(Boolean);
+      for (const line of lines) {
+        try {
+          const ev = JSON.parse(line);
+          if (change && ev.change !== change) continue;
+          if (stage && ev.stage !== stage) continue;
+          if (type && ev.type !== type) continue;
+          events.push(ev);
+        } catch {
+          // skip corrupt lines
+        }
       }
     }
     return events;

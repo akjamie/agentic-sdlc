@@ -16,7 +16,7 @@ export function isSourceFile(file) {
   const normalized = String(file).replace(/\\/g, '/');
   if (isTestFile(normalized)) return false;
   // Ignore governance, docs, config, openspec change specs
-  if (/^(?:openspec|\.sdlc|docs|\.githooks|jenkins)\//i.test(normalized)) return false;
+  if (/^(?:openspec|\.sdd|\.sdlc|docs|\.githooks|jenkins)\//i.test(normalized)) return false;
   if (/\.(?:md|markdown|json|ya?ml|toml|lock|gitignore|editorconfig|png|jpg|svg|ico)$/i.test(normalized)) return false;
   // Source code files
   return (
