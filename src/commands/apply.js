@@ -715,6 +715,66 @@ export async function runV2ApplyPipeline({
   return { exitCode: res.status === 'completed' && reviewOk ? 0 : 1, res, reviewLoopResult, prResult };
 }
 
+export async function executeApply(changeId, opts = {}) {
+  const maybeRoot = resolveRepoRoot(opts);
+  const slug = toChangeSlug(changeId);
+  const hasProject = exists(openspecDir(maybeRoot));
+  const hasChange = hasProject && exists(changeDir(maybeRoot, slug));
+  const proposalPath = hasChange ? path.join(changeDir(maybeRoot, slug), 'proposal.md') : null;
+  const proposalText = proposalPath && exists(proposalPath) ? readText(proposalPath) : '';
+  const hasTasksYaml = hasChange && exists(resolveTasksYamlPath(maybeRoot, slug));
+  let repoRunnerMode = null;
+  if (hasProject) {
+    try {
+      repoRunnerMode = loadPolicy(maybeRoot)?.runner?.mode ?? null;
+    } catch { /* ignore */ }
+  }
+  const explicitV2 = Boolean(opts.runnerMode || process.env.ASDLC_RUNNER_MODE || repoRunnerMode);
+  const routing = classifyApplyRoute({ proposalText, hasTasksYaml, explicitV2 });
+
+  if (!hasProject || !hasChange || routing.route === 'guard' || opts.guardOnly || opts.fromPr || opts.resolveThread) {
+    requireAgentRuntime('apply', opts);
+    if (hasChange && routing.route === 'guard' && routing.impact?.sectionFound && !opts.json && !opts.guardOnly && !opts.fromPr && !opts.resolveThread) {
+      log.warn(`[${slug}] ## Impact has no fenced \`\`\`yaml paths: block — falling back to V1 guard-only (pass --runner-mode to enforce V2 DAG).`);
+    }
+    return applyGuard(changeId, opts);
+  }
+
+  const repoRoot = requireRepo(opts);
+  // Validate V2 Impact precondition before applyGuard prints READY FOR IMPLEMENTATION
+  if (!hasTasksYaml && (!routing.impact.found || routing.impact.error)) {
+    fail(`Invalid ## Impact envelope for '${slug}': ${routing.impact.error || 'missing ```yaml paths block'}`, {
+      code: 'TASKS_YAML_INVALID',
+      hint: 'Add a fenced ```yaml paths: block under ## Impact in proposal.md, or omit --runner-mode for V1.',
+    });
+  }
+
+  const guardCode = applyGuard(changeId, { ...opts, v2Dag: true });
+  if (guardCode !== 0) {
+    return guardCode;
+  }
+
+  const dagPrep = ensureTasksYamlForApply(repoRoot, slug, { requireV2: explicitV2 });
+  if (!dagPrep.ready || !dagPrep.path) {
+    fail(`Cannot start V2 DAG runner for '${slug}': ${dagPrep.reason || 'tasks.yaml unavailable'}`, {
+      code: 'TASKS_YAML_INVALID',
+      hint: 'Ensure proposal.md has a valid ## Impact YAML paths block and spec ACs, or pass --guard-only for V1.',
+    });
+  }
+  if (dagPrep.message && !opts.json) {
+    log.ok(dagPrep.message);
+  }
+
+  const out = await runV2ApplyPipeline({
+    changeId,
+    repoRoot,
+    slug,
+    tasksYamlPath: dagPrep.path,
+    opts,
+  });
+  return out.exitCode;
+}
+
 export function register(program) {
   program
     .command('apply <changeId>')
@@ -744,66 +804,7 @@ export function register(program) {
     .option('--repo-root <path>')
     .action(async (changeId, opts) => {
       try {
-        const maybeRoot = resolveRepoRoot(opts);
-        const slug = toChangeSlug(changeId);
-        const hasProject = exists(openspecDir(maybeRoot));
-        const hasChange = hasProject && exists(changeDir(maybeRoot, slug));
-        const proposalPath = hasChange ? path.join(changeDir(maybeRoot, slug), 'proposal.md') : null;
-        const proposalText = proposalPath && exists(proposalPath) ? readText(proposalPath) : '';
-        const hasTasksYaml = hasChange && exists(resolveTasksYamlPath(maybeRoot, slug));
-        let repoRunnerMode = null;
-        if (hasProject) {
-          try {
-            repoRunnerMode = loadPolicy(maybeRoot)?.runner?.mode ?? null;
-          } catch { /* ignore */ }
-        }
-        const explicitV2 = Boolean(opts.runnerMode || process.env.ASDLC_RUNNER_MODE || repoRunnerMode);
-        const routing = classifyApplyRoute({ proposalText, hasTasksYaml, explicitV2 });
-
-        if (!hasProject || !hasChange || routing.route === 'guard' || opts.guardOnly || opts.fromPr || opts.resolveThread) {
-          requireAgentRuntime('apply', opts);
-          if (hasChange && routing.route === 'guard' && routing.impact?.sectionFound && !opts.json && !opts.guardOnly && !opts.fromPr && !opts.resolveThread) {
-            log.warn(`[${slug}] ## Impact has no fenced \`\`\`yaml paths: block — falling back to V1 guard-only (pass --runner-mode to enforce V2 DAG).`);
-          }
-          process.exitCode = applyGuard(changeId, opts);
-          return;
-        }
-
-        const repoRoot = requireRepo(opts);
-        // Validate V2 Impact precondition before applyGuard prints READY FOR IMPLEMENTATION
-        if (!hasTasksYaml && (!routing.impact.found || routing.impact.error)) {
-          fail(`Invalid ## Impact envelope for '${slug}': ${routing.impact.error || 'missing ```yaml paths block'}`, {
-            code: 'TASKS_YAML_INVALID',
-            hint: 'Add a fenced ```yaml paths: block under ## Impact in proposal.md, or omit --runner-mode for V1.',
-          });
-        }
-
-        const guardCode = applyGuard(changeId, { ...opts, v2Dag: true });
-        if (guardCode !== 0) {
-          process.exitCode = guardCode;
-          return;
-        }
-
-        const dagPrep = ensureTasksYamlForApply(repoRoot, slug, { requireV2: explicitV2 });
-        if (!dagPrep.ready || !dagPrep.path) {
-          fail(`Cannot start V2 DAG runner for '${slug}': ${dagPrep.reason || 'tasks.yaml unavailable'}`, {
-            code: 'TASKS_YAML_INVALID',
-            hint: 'Ensure proposal.md has a valid ## Impact YAML paths block and spec ACs, or pass --guard-only for V1.',
-          });
-        }
-        if (dagPrep.message && !opts.json) {
-          log.ok(dagPrep.message);
-        }
-
-        const out = await runV2ApplyPipeline({
-          changeId,
-          repoRoot,
-          slug,
-          tasksYamlPath: dagPrep.path,
-          opts,
-        });
-        process.exitCode = out.exitCode;
-        return;
+        process.exitCode = await executeApply(changeId, opts);
       } catch (err) {
         log.error(err?.message || String(err));
         if (err?.hint) log.info(`hint: ${err.hint}`);

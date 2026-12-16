@@ -18,6 +18,7 @@ import { createForgeAdapter } from '../lib/forge/index.js';
 import { triagePullRequest, isBotOrSelfAuthor } from '../lib/triage.js';
 import { runLint } from './lint.js';
 import { createPR } from './pr.js';
+import { executeApply } from './apply.js';
 import { driveSpecAuthoring } from '../run/planner.js';
 
 function collectOption(val, prev = []) {
@@ -520,6 +521,7 @@ export function register(program) {
     .option('--resume', 'resume grilling or spec authoring on an existing unapproved draft change')
     .option('--auto-pr', 'automatically open Spec PR for L2/L3 (Dual-PR) changes after lint passes')
     .option('--no-auto-pr', 'disable automatic Spec PR creation')
+    .option('--no-auto-go', 'stop after spec authoring & lint even in goal mode')
     .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')
     .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())
     .addOption(new Option('--level <level>', 'internal governance level override (hidden)').hideHelp())
@@ -570,7 +572,12 @@ export function register(program) {
             log.info(`Next: \`git checkout -b spec/${slug}; asdlc pr ${slug}\` to open the Spec PR.`);
           }
         } else {
-          log.info(`Governance level: ${topo.effectiveLevel} (Single-PR) — Next: run \`asdlc go ${slug}\`.`);
+          if (runnerMode === 'goal' && opts.autoGo !== false && !process.env.NODE_TEST_CONTEXT && !opts.dryRun) {
+            log.info(`Governance level: ${topo.effectiveLevel} (Single-PR) — continuing automatically into \`asdlc go ${slug}\` (goal mode)...`);
+            process.exitCode = await executeApply(slug, { ...opts, runnerMode: 'goal' });
+          } else {
+            log.info(`Governance level: ${topo.effectiveLevel} (Single-PR) — Next: run \`asdlc go ${slug}\`.`);
+          }
         }
       }
     });
