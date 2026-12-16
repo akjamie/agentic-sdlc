@@ -13,6 +13,7 @@ import { log } from '../lib/log.js';
 import { assess, renderLabels, renderPRComment } from '../assess/index.js';
 import { readEffectiveLevel, resolveTopology } from '../lib/level.js';
 import { resolveLanguage } from '../lib/i18n.js';
+import { resolveGitOrg } from '../lib/config.js';
 
 const SAFE_ENV_TEMPLATE_RE = /(^|\/)\.env\.(example|sample|template|defaults|schema)$/i;
 const SENSITIVE_OR_DUMP_PATTERNS = [
@@ -149,6 +150,41 @@ export function ensureRemoteLabels(repoRoot, labelNames = Object.keys(ASDLC_LABE
   }
 }
 
+/**
+ * Ensure an `origin` git remote exists; when missing, auto-create a private GitHub repository
+ * under `git.org` (if configured) or the user's personal account, and push `targetBranch`.
+ */
+export function ensureOriginRemote(repoRoot, { targetBranch = 'main', cliOrg = null, execFn = execFileSync } = {}) {
+  const existing = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+  if (existing) return { created: false, remoteUrl: existing, targetSlug: null };
+
+  const org = resolveGitOrg({ cliOrg, repoRoot });
+  const rawName = path.basename(path.resolve(repoRoot));
+  const repoName = rawName.replace(/[^A-Za-z0-9._-]/g, '-') || 'asdlc-project';
+  const targetSlug = org ? `${org}/${repoName}` : repoName;
+
+  log.step(`no origin remote found; creating private GitHub repo '${targetSlug}'...`);
+  try {
+    execFn('gh', ['repo', 'create', targetSlug, '--private', '--source=.', '--remote=origin'], {
+      cwd: repoRoot,
+      stdio: 'inherit',
+    });
+    const base = String(targetBranch || 'main').replace(/^origin\//, '');
+    const hasBase = git(['rev-parse', '--verify', base], repoRoot, { allowFail: true }) !== null;
+    if (hasBase) {
+      execFn('git', ['push', '-u', 'origin', base], { cwd: repoRoot, stdio: 'inherit' });
+    }
+    const createdUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+    if (createdUrl) {
+      log.ok(`created remote repo '${targetSlug}' -> ${createdUrl}`);
+    }
+    return { created: Boolean(createdUrl), remoteUrl: createdUrl, targetSlug };
+  } catch (err) {
+    log.warn(`auto-create remote repo '${targetSlug}' skipped: ${err?.message || err}`);
+    return { created: false, remoteUrl: null, targetSlug, error: err?.message || String(err) };
+  }
+}
+
 export async function createPR(changeId, targetBranch, opts = {}) {
   const repoRoot = requireRepo(opts);
   if (!isGitRepo(repoRoot)) fail('not a git repository');
@@ -282,8 +318,17 @@ export async function createPR(changeId, targetBranch, opts = {}) {
     if (raw) title = `${isSpec ? 'spec' : 'impl'}(${slug}): ${raw}`;
   }
 
-  // 4. Push to remote (fail fast if origin is configured and push fails)
-  const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+  // 4. Push to remote (auto-create origin if missing; fail fast if origin exists and push fails)
+  let remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+  const allowAutoRepo = !opts.dryRun
+    && opts.autoCreateRepo !== false
+    && !process.env.NODE_TEST_CONTEXT
+    && !process.execArgv.includes('--test')
+    && !process.env.ASDLC_NO_AUTO_REPO;
+  if (!remoteUrl && allowAutoRepo) {
+    const ensured = ensureOriginRemote(repoRoot, { targetBranch, cliOrg: opts.org });
+    remoteUrl = ensured.remoteUrl;
+  }
   const remoteInfo = parseRemoteUrl(remoteUrl);
   if (remoteUrl) {
     log.step(`pushing branch '${currentBranch}' to origin...`);
@@ -603,6 +648,7 @@ export function register(program) {
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
     .option('--lang <lang>', 'PR summary language: en (default) | zh-CN')
     .option('--draft', 'open a Draft Spec PR (asdlc:needs-grill) when clarifications.md still has [OPEN] items')
+    .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')
     .option('--repo-root <path>')
     .action(async (changeId, targetBranch, opts) => {
       await createPR(changeId, targetBranch, opts);
