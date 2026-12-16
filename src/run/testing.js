@@ -238,9 +238,67 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
   };
 }
 
+const IGNORED_UNTRACKED_DIR_NAMES = new Set([
+  'node_modules',
+  '.pnpm-store',
+  '.npm',
+  '.yarn',
+  '.venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.turbo',
+  'coverage',
+]);
+
+const IGNORED_UNTRACKED_DIRS_RE = /(?:^|\/)(?:node_modules|\.pnpm-store|\.npm|\.yarn|\.venv|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|coverage)(?:\/|$)/;
+
+function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
+  let entries;
+  try {
+    entries = fs.readdirSync(absDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const ent of entries) {
+    if (IGNORED_UNTRACKED_DIR_NAMES.has(ent.name)) continue;
+    const rel = `${relPrefix}/${ent.name}`;
+    if (ent.isDirectory()) {
+      hasNonIgnoredFilesInDir(path.join(absDir, ent.name), rel, outDirty);
+    } else {
+      outDirty.push(rel);
+    }
+  }
+}
+
+/**
+ * Return non-ignored dirty paths from `git status --porcelain`.
+ * Untracked package-manager dependency/cache directories (e.g. `node_modules/`) are
+ * excluded so greenfield repos without a full `.gitignore` do not false-fail.
+ */
+export function getDirtyWorktreePaths(worktreePath) {
+  const raw = git(['status', '--porcelain'], worktreePath, { allowFail: true }) ?? '';
+  const dirty = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const code = line.slice(0, 2);
+    const filePath = line.slice(3).trim().replace(/^"(.*)"$/, '$1').replace(/\\/g, '/');
+    if (code === '??') {
+      if (IGNORED_UNTRACKED_DIRS_RE.test(filePath)) continue;
+      if (filePath.endsWith('/')) {
+        const cleanRel = filePath.replace(/\/+$/, '');
+        hasNonIgnoredFilesInDir(path.join(worktreePath, cleanRel), cleanRel, dirty);
+        continue;
+      }
+    }
+    dirty.push(filePath || line.trim());
+  }
+  return dirty;
+}
+
 export function isWorktreeClean(worktreePath) {
-  const status = (git(['status', '--porcelain'], worktreePath, { allowFail: true }) ?? '').trim();
-  return status.length === 0;
+  return getDirtyWorktreePaths(worktreePath).length === 0;
 }
 
 /**
