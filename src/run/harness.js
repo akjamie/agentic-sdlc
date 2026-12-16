@@ -603,12 +603,37 @@ export function createHarnessExecutor({
       durationSec: ((Date.now() - startedAt) / 1000).toFixed(1),
       commitCount: commits.length,
     });
-    if (commits.length === 0) {
-      return { blocked: true, reason: 'harness_produced_no_commits' };
-    }
-
     if (!isWorktreeClean(worktreePath)) {
       return { blocked: true, reason: 'dirty_worktree_before_test' };
+    }
+
+    if (commits.length === 0) {
+      const baselineTestRun = await runTrustedTestInWorktree({
+        repoRoot,
+        worktreePath,
+        baseRef,
+        taskId: task.id,
+        runId: effectiveRunId,
+        testSlotCapacity,
+        signal,
+        commandOverride: testCommandOverride,
+        requireClean: true,
+      });
+      if (baselineTestRun?.report?.passed) {
+        return {
+          redCommit: null,
+          greenCommit: baseSha,
+          alreadySatisfied: true,
+          redReport: null,
+          reportDigest: baselineTestRun.report.reportDigest,
+          redReportDigest: null,
+          greenReportDigest: baselineTestRun.report.reportDigest,
+          testCmdHash: baselineTestRun.testCmdHash,
+          testFileTreeHash: baselineTestRun.testFileTreeHash,
+          sessionId: out.sessionId,
+        };
+      }
+      return { blocked: true, reason: 'harness_produced_no_commits' };
     }
 
     const greenCommit = commits[commits.length - 1];

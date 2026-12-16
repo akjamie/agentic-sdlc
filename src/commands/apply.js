@@ -64,39 +64,24 @@ function printTriageThreads(triage, prRef) {
 function createMidRunRiskCheck(repoRoot, slug, baseBranch) {
   return async ({ mergedCount }) => {
     try {
-      const levelInfo = readEffectiveLevel(repoRoot, slug, { baseRef: baseBranch });
-      const level = levelInfo?.effectiveLevel || null;
-      let confidence = null;
-      let mhr = false;
-      try {
-        const latest = loadLatestAssessment(repoRoot, slug);
-        if (latest) {
-          confidence = latest.risk?.confidence || null;
-          mhr = Boolean(latest.governance?.mandatory_human_review);
-        }
-      } catch { /* ignore */ }
-
-      const rank = { L0: 0, L1: 1, L2: 2, L3: 3 };
-      const forbidden = !level || (rank[level] ?? 9) >= 2 || confidence === 'low' || mhr;
-      if (forbidden) {
-        return { escalate: true, reason: `risk_escalated_to_guided:level=${level || 'unknown'}` };
-      }
-
-      // Diff-size escalation signal: accumulated integration diff beyond policy threshold
+      // Only escalate mid-run when an explicit diff_escalation_lines cap is configured in policy.
+      // Governance level/confidence controls PR & approval gates, not goal-mode execution.
       if (mergedCount > 0) {
-        const events = loadLedger(repoRoot, slug);
-        const state = deriveState(events);
-        const intBranch = state.run.integrationBranch;
-        if (intBranch) {
-          const stat = git(['diff', '--numstat', `${baseBranch}..${intBranch}`], repoRoot, { allowFail: true }) || '';
-          const totalLines = stat.split(/\r?\n/).filter(Boolean).reduce((acc, l) => {
-            const m = l.split(/\t/);
-            return acc + (Number(m[0]) || 0) + (Number(m[1]) || 0);
-          }, 0);
-          const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
-          const limit = pol?.runner?.diff_escalation_lines ?? 1000;
-          if (totalLines > limit) {
-            return { escalate: true, reason: `risk_escalated_to_guided:diff_lines_${totalLines}` };
+        const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
+        const limit = Number(pol?.runner?.diff_escalation_lines);
+        if (Number.isFinite(limit) && limit > 0) {
+          const events = loadLedger(repoRoot, slug);
+          const state = deriveState(events);
+          const intBranch = state.run.integrationBranch;
+          if (intBranch) {
+            const stat = git(['diff', '--numstat', `${baseBranch}..${intBranch}`], repoRoot, { allowFail: true }) || '';
+            const totalLines = stat.split(/\r?\n/).filter(Boolean).reduce((acc, l) => {
+              const m = l.split(/\t/);
+              return acc + (Number(m[0]) || 0) + (Number(m[1]) || 0);
+            }, 0);
+            if (totalLines > limit) {
+              return { escalate: true, reason: `risk_escalated_to_guided:diff_lines_${totalLines}` };
+            }
           }
         }
       }

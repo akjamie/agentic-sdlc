@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { parseStructuredTestReport } from '../src/run/testing.js';
 import { parseJsonOutput, getHarnessAdapter } from '../src/run/harness.js';
 import { resolveRunnerMode } from '../src/lib/config.js';
+import { isRetryableBlockReason, humanizeReason } from '../src/lib/tui.js';
 
 test('parseTestReport treats ENOENT inside failing node-spec/TAP assertion as valid TDD red', () => {
   const specOut = [
@@ -85,4 +86,6 @@ test('resolveRunnerMode respects goal mode independently of governance risk/conf
     }),
     'goal'
   );
+  assert.equal(isRetryableBlockReason('harness_produced_no_commits'), true);
+  assert.match(humanizeReason('harness_produced_no_commits'), /no new commits/);
 });
