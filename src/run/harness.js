@@ -702,9 +702,9 @@ export function createHarnessExecutor({
           commandOverride: testCommandOverride,
           requireClean: true,
         });
+        const bootstrapManifests = ['package.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'go.mod', 'Cargo.toml', 'pyproject.toml'];
         const isGreenfieldBootstrapRed = redRun.source === 'greenfield:allowlisted'
-          && !fs.existsSync(path.join(redWtPath, 'package.json'))
-          && fs.existsSync(path.join(worktreePath, 'package.json'));
+          && bootstrapManifests.some((m) => !fs.existsSync(path.join(redWtPath, m)) && fs.existsSync(path.join(worktreePath, m)));
         if (!redRun.report.isValidRed && !isGreenfieldBootstrapRed) {
           return {
             blocked: true,

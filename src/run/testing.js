@@ -18,7 +18,16 @@ function sha256(text) {
 
 function detectGreenfieldAllowlistedTest(worktreePath) {
   if (!worktreePath || !fs.existsSync(worktreePath)) return null;
-  if (fs.existsSync(path.join(worktreePath, 'pom.xml'))) return 'mvn test';
+  if (fs.existsSync(path.join(worktreePath, 'pom.xml'))) {
+    if (process.platform === 'win32' && fs.existsSync(path.join(worktreePath, 'mvnw.cmd'))) return 'mvnw.cmd test';
+    if (fs.existsSync(path.join(worktreePath, 'mvnw'))) return './mvnw test';
+    return 'mvn test';
+  }
+  if (fs.existsSync(path.join(worktreePath, 'build.gradle')) || fs.existsSync(path.join(worktreePath, 'build.gradle.kts'))) {
+    if (process.platform === 'win32' && fs.existsSync(path.join(worktreePath, 'gradlew.bat'))) return 'gradlew.bat test';
+    if (fs.existsSync(path.join(worktreePath, 'gradlew'))) return './gradlew test';
+    return 'gradle test';
+  }
   if (fs.existsSync(path.join(worktreePath, 'go.mod'))) return 'go test ./...';
   if (fs.existsSync(path.join(worktreePath, 'Cargo.toml'))) return 'cargo test';
   if (
@@ -253,7 +262,7 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
   const passed = Boolean(allowUnstructured && exitCode === 0 && !hasCompileOrEnvErr);
   const isUnstructuredAssertionRed = Boolean(
     allowUnstructured && exitCode !== 0 && !hasCompileOrEnvErr
-    && /(?:AssertionError|FAIL\b|expected\b.*\bto\b|\d+\s+failed)/i.test(combinedText)
+    && /(?:AssertionError|FAIL(?:ED)?\b|BUILD FAILED|expected\b.*\bto\b|Failures:\s*[1-9]|\d+\s+failed)/i.test(combinedText)
   );
   return {
     format: 'unstructured',
@@ -273,6 +282,8 @@ const IGNORED_UNTRACKED_DIR_NAMES = new Set([
   '.npm',
   '.yarn',
   '.venv',
+  'venv',
+  '.gradle',
   '__pycache__',
   '.pytest_cache',
   '.mypy_cache',
@@ -297,7 +308,7 @@ const IGNORED_UNTRACKED_DIR_NAMES = new Set([
   'temp',
 ]);
 
-const IGNORED_UNTRACKED_DIRS_RE = /(?:^|\/)(?:node_modules|\.pnpm-store|\.npm|\.yarn|\.venv|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.next|\.nuxt|\.vite|\.vitest|\.jest-cache|\.parcel-cache|\.svelte-kit|\.cache|dist|build|out|target|coverage|playwright-report|test-results|tmp|temp)(?:\/|$)/;
+const IGNORED_UNTRACKED_DIRS_RE = /(?:^|\/)(?:node_modules|\.pnpm-store|\.npm|\.yarn|\.venv|venv|\.gradle|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.next|\.nuxt|\.vite|\.vitest|\.jest-cache|\.parcel-cache|\.svelte-kit|\.cache|dist|build|out|target|coverage|playwright-report|test-results|tmp|temp)(?:\/|$)/;
 const IGNORED_UNTRACKED_FILE_RE = /(?:\.tsbuildinfo|\.eslintcache|\.log|\.DS_Store|Thumbs\.db)$/i;
 
 function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
