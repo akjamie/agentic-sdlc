@@ -74,7 +74,11 @@ test('createApplyTui deduplicates files, caps inline file lines, and prints summ
   });
 
   const out = stream.text();
-  assert.match(out, /asdlc apply · demo/);
+  if (!process.env.CI) {
+    assert.match(out, /▄▀█ █▀ █▀▄ █   █▀▀/);
+    assert.match(out, /Agentic Engineering Engine/);
+  }
+  assert.match(out, /demo · L1/);
   assert.match(out, /\[T2\] Task Two \(AC2\)/);
   assert.match(out, /\+2 more file\(s\)/);
   assert.match(out, /TDD red → green → merged\s+\[2\/2 done\]/);
@@ -133,6 +137,6 @@ test('createApplyTui renders live Overall parent panel in TTY mode with updating
   tui.printSummary({ status: 'paused', pausedReason: 'checkpoint_wave_completed', durationMs: 5000, state: { tasks: { T1: { status: 'done' }, T2: { status: 'pending' } } } });
 
   const out = stream.text();
-  assert.match(out, /Overall \(demo\).*0\/2 done · 1 running · 1 pending/);
-  assert.match(out, /Overall \(demo\).*1\/2 done · 1 pending/);
+  assert.match(out, /Overall \(demo\).*0\/2 \(0%\).*1 running · 1 pending/);
+  assert.match(out, /Overall \(demo\).*1\/2 \(50%\).*1 pending/);
 });
