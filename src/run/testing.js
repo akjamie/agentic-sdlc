@@ -249,10 +249,17 @@ const IGNORED_UNTRACKED_DIR_NAMES = new Set([
   '.mypy_cache',
   '.ruff_cache',
   '.turbo',
+  '.next',
+  '.nuxt',
+  '.vite',
+  'dist',
+  'build',
+  'out',
+  'target',
   'coverage',
 ]);
 
-const IGNORED_UNTRACKED_DIRS_RE = /(?:^|\/)(?:node_modules|\.pnpm-store|\.npm|\.yarn|\.venv|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|coverage)(?:\/|$)/;
+const IGNORED_UNTRACKED_DIRS_RE = /(?:^|\/)(?:node_modules|\.pnpm-store|\.npm|\.yarn|\.venv|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.next|\.nuxt|\.vite|dist|build|out|target|coverage)(?:\/|$)|\.tsbuildinfo$/i;
 
 function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
   let entries;

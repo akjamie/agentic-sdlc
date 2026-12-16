@@ -197,6 +197,8 @@ test('isWorktreeClean ignores untracked node_modules but flags untracked source 
 
     fs.mkdirSync(path.join(tmp, 'packages', 'rules', 'node_modules', 'vitest'), { recursive: true });
     fs.writeFileSync(path.join(tmp, 'packages', 'rules', 'node_modules', 'vitest', 'index.js'), '');
+    fs.mkdirSync(path.join(tmp, 'packages', 'rules', 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'packages', 'rules', 'dist', 'index.js'), '');
     assert.equal(isWorktreeClean(tmp), true);
     assert.deepEqual(getDirtyWorktreePaths(tmp), []);
 
