@@ -320,7 +320,7 @@ export function register(program) {
       let code = runLint(changeId, { ...opts, quiet: Boolean(opts.fix && opts.json), outResults });
       if (code !== 0 && opts.fix) {
         const repoRoot = requireRepo(opts);
-        const slug = normalizeChangeId(changeId);
+        const slug = toChangeSlug(changeId);
         const { repairLintWithHarness } = await import('../run/planner.js');
         code = await repairLintWithHarness({ repoRoot, slug, initialResults: outResults, opts });
       }
