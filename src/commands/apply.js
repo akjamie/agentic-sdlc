@@ -11,7 +11,7 @@ import { isSinglePrLevel, readEffectiveLevel, resolveTopology } from '../lib/lev
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
-import { createHarnessExecutor, runReviewFixLoop, probeHarness } from '../run/harness.js';
+import { createHarnessExecutor, runReviewFixLoop, probeHarness, invokeHarness } from '../run/harness.js';
 import { parseTasksYaml, parseImpactPaths } from '../run/tasks-schema.js';
 import { loadLedger, deriveState } from '../run/ledger.js';
 import { computePlanDrift, renderPlanDriftSummary } from '../run/plan-evolution.js';
@@ -725,7 +725,66 @@ export async function runV2ApplyPipeline({
         }
       }
       const cleanTarget = String(baseBranch || 'main').replace(/^origin\//, '');
-      prResult = await createPR(slug, cleanTarget, { mode: opts.mode, org: opts.org, repoRoot });
+      const prOpts = { mode: opts.mode, org: opts.org, repoRoot };
+      const isVerifyFailure = (err) => String(err?.message || '').includes('implementation verification failed');
+      try {
+        prResult = await createPR(slug, cleanTarget, prOpts);
+      } catch (err) {
+        if (runnerMode !== 'goal' || !isVerifyFailure(err)) {
+          throw err;
+        }
+        log.warn(`[${slug}] auto-PR verify gate failed in goal mode; retrying once...`);
+        try {
+          prResult = await createPR(slug, cleanTarget, prOpts);
+        } catch (retryErr) {
+          if (!isVerifyFailure(retryErr) || ac.signal.aborted) {
+            throw retryErr;
+          }
+          log.warn(`[${slug}] verify gate still failing; invoking ${hCfg.harness} to self-heal in goal mode...`);
+          const preFixHead = headSha(repoRoot);
+          await invokeHarness({
+            harness: hCfg.harness,
+            role: 'impl',
+            model: hCfg.implModel,
+            cwd: repoRoot,
+            signal: ac.signal,
+            adapterOverride,
+            prompt: [
+              `Goal-mode auto-PR pre-flight verification failed for change '${slug}'.`,
+              `Run \`asdlc verify ${slug}\` (and \`asdlc test ${slug}\` if acceptance-tests failed) to inspect the exact failure.`,
+              'Fix the root cause in the implementation without weakening tests, deleting assertions, or modifying locked files under openspec/.',
+              'Commit your fixes before finishing.',
+            ].join('\n'),
+          });
+          const statusOut = (git(['status', '--porcelain'], repoRoot, { allowFail: true }) || '').trim();
+          if (statusOut) {
+            git(['add', '-A'], repoRoot);
+            git(['commit', '-m', `fix(${slug}): resolve goal-mode verify gate failure`], repoRoot, { allowFail: true });
+          }
+          if (headSha(repoRoot) !== preFixHead) {
+            const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
+            reviewLoopResult = await runReviewFixLoop({
+              implHarness: hCfg.harness,
+              implModel: hCfg.implModel,
+              reviewHarness: hCfg.reviewHarness,
+              reviewModel: hCfg.reviewModel,
+              repoRoot,
+              slug,
+              runId: res.runId,
+              integrationBranch: res.integrationBranch,
+              baseRef: baseBranch,
+              tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
+              signal: ac.signal,
+              inPlace: Boolean(opts.inPlace),
+              implAdapterOverride: adapterOverride,
+              reviewAdapterOverride: adapterOverride,
+            });
+            res.review = reviewLoopResult.review;
+            res.reviewFixRounds = (res.reviewFixRounds || 0) + reviewLoopResult.rounds;
+          }
+          prResult = await createPR(slug, cleanTarget, prOpts);
+        }
+      }
       res.pr = prResult;
     } else if (!opts.json) {
       log.info(`  Next: run \`asdlc verify ${slug}\` and \`asdlc pr ${slug}\` (or pass \`--auto-pr\`).`);

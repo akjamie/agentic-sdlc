@@ -80,7 +80,7 @@ export function runTests(changeId, opts = {}) {
   const runnerCmd = opts.runner ?? configuredRunner ?? detectTestRunner(repoRoot, uniqueTestPaths);
 
   const res = runShell(runnerCmd, repoRoot, {
-    env: { NODE_TEST_CONTEXT: undefined },
+    env: { NODE_TEST_CONTEXT: undefined, CI: 'true' },
     stdio: 'pipe',
   });
   const passed = res.status === 0;
