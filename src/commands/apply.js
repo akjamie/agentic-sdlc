@@ -641,6 +641,13 @@ export async function runV2ApplyPipeline({
     }
 
     if (res.status === 'completed' && !ac.signal.aborted) {
+      if (opts.inPlace && res.integrationBranch) {
+        const metaChanges = git(['status', '--porcelain', `openspec/changes/${slug}`], repoRoot, { allowFail: true }) || '';
+        if (metaChanges.trim()) {
+          git(['add', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
+          git(['commit', '-m', `chore(${slug}): sync tasks checklist and change metadata`], repoRoot, { allowFail: true });
+        }
+      }
       if (!opts.json) {
         tui.printReviewStart(hCfg.reviewHarness, hCfg.reviewModel);
       }
