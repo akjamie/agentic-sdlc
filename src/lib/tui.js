@@ -575,3 +575,61 @@ export function createPlanTui({
     stop,
   };
 }
+
+/**
+ * Renders gate results (lint / verify) with progressive disclosure:
+ * - Default: compact 1-line pass summary; expands only FAIL / WARN items.
+ * - Verbose: aligned table of every gate.
+ */
+export function printGateReport({ title, results = [], verbose = false, stream = process.stdout } = {}) {
+  const c = makePainters(stream);
+  const write = (line = '') => stream.write(`${line}\n`);
+
+  const passed = results.filter((r) => r.status === 'pass').length;
+  const failed = results.filter((r) => r.status === 'fail');
+  const warned = results.filter((r) => r.status === 'warn');
+  const skipped = results.filter((r) => r.status === 'skip').length;
+  const total = results.length;
+
+  if (verbose) {
+    const nameWidth = Math.min(28, Math.max(12, ...results.map((r) => String(r.name || '').length)));
+    write('');
+    for (const r of results) {
+      const icon = {
+        pass: c.green('✓ PASS'),
+        fail: c.red('× FAIL'),
+        warn: c.yellow('! WARN'),
+        skip: c.dim('- SKIP'),
+      }[r.status] || String(r.status).toUpperCase();
+      const label = String(r.name || '').padEnd(nameWidth);
+      const detail = r.detail ? `  ${c.dim(r.detail)}` : '';
+      write(`  ${icon}  ${label}${detail}`);
+    }
+    write('');
+  } else if (failed.length > 0 || warned.length > 0) {
+    write('');
+    if (passed > 0) {
+      write(`  ${c.green('✓')} ${passed}/${total} ${title} check(s) passed${skipped ? c.dim(` (${skipped} skipped)`) : ''}`);
+    }
+    for (const r of [...failed, ...warned]) {
+      const mark = r.status === 'fail' ? c.red('×') : c.yellow('!');
+      const detail = r.detail ? ` ${c.dim('—')} ${r.detail}` : '';
+      write(`  ${mark} ${c.bold(r.name)}${detail}`);
+    }
+    write('');
+  }
+
+  if (failed.length > 0) {
+    const hint = verbose ? '' : c.dim(' (run with --verbose to see all checks)');
+    write(`${c.red('×')} ${title} failed: ${failed.length} check(s)${hint}`);
+    return 1;
+  }
+
+  const parts = [`${passed}/${total} checks`];
+  if (warned.length > 0) parts.push(`${warned.length} warning(s)`);
+  if (skipped > 0) parts.push(`${skipped} skipped`);
+  const humanGate = !verbose && results.find((r) => r.name === 'human-gate' && /auto-merge DENIED/i.test(String(r.detail || '')));
+  const suffix = humanGate ? c.dim(' · human-gate: auto-merge DENIED') : '';
+  write(`${c.green('✓')} ${title} passed (${parts.join(', ')})${suffix}`);
+  return 0;
+}

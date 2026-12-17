@@ -20,7 +20,8 @@ import { assess, renderCheckSummary, loadRiskHistory } from '../assess/index.js'
 import { checkTestPresence, checkTaskEvidence, isTestFile } from '../lib/tdd.js';
 import { runTests, parseSpecAcceptanceCriteria } from './test.js';
 import { verdictOf, reviewedShaOf, hasBlockingFindings } from './lint.js';
-import { log, dim } from '../lib/log.js';
+import { log } from '../lib/log.js';
+import { printGateReport } from '../lib/tui.js';
 import { recordEvent, getChangeIteration, writeGitHubStepSummary } from '../lib/telemetry.js';
 import { extractAddressedThreadIds } from '../lib/triage.js';
 
@@ -205,16 +206,7 @@ ${tableRows}
     return failed ? 1 : 0;
   }
 
-  log.info('');
-  for (const r of processed) {
-    const badge = { pass: 'PASS', fail: 'FAIL', warn: 'WARN', skip: 'SKIP' }[r.status];
-    log.plain(`  [${badge}] ${r.name}`);
-    if (r.detail) log.plain(`        ${dim(r.detail)}`);
-  }
-  log.info('');
-  if (failed) { log.plain(`verify failed: ${failed} check(s)`); return 1; }
-  log.plain('verify passed');
-  return 0;
+  return printGateReport({ title: 'verify', results: processed, verbose: Boolean(opts.verbose) });
 }
 
 function intent(cdir) {
@@ -833,8 +825,12 @@ export function runVerify(changeId, opts = {}) {
           const capture = {};
           const testExit = runTests(slug, { repoRoot, silent: true, captureOutput: capture });
           const rawDetail = (capture.stderr || capture.stdout || '').trim();
-          const detail = rawDetail
-            ? rawDetail.split(/\r?\n/).filter(Boolean).slice(-2).join(' | ').slice(0, 300)
+          const lines = rawDetail.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
+          const meaningful = lines.filter((l) => !/^[\s│|⎯─\-[\]\d/]+$/.test(l));
+          const errorLines = meaningful.filter((l) => /\b(FAIL|Error|AssertionError|Expected|Received|×)\b/.test(l));
+          const picked = (errorLines.length > 0 ? errorLines.slice(-2) : meaningful.slice(-2));
+          const detail = picked.length > 0
+            ? picked.join(' | ').slice(0, 300)
             : 'one or more spec-mapped acceptance tests failed';
           add('acceptance-tests', testExit === 0 ? 'pass' : 'fail',
             testExit === 0 ? 'all spec-mapped acceptance tests passed' : detail);
@@ -925,6 +921,7 @@ export function register(program) {
     .option('--skip-openspec', 'skip openspec validation')
     .option('--skip-external', 'skip external checks from config')
     .option('--report <path>', 'export verification audit report to a Markdown file')
+    .option('--verbose', 'print all checks instead of compact summary')
     .option('--json', 'print output in structured JSON')
     .action((changeId, opts) => {
       process.exitCode = runVerify(changeId, opts);

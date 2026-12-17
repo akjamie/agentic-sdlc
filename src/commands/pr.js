@@ -67,7 +67,6 @@ export function stageImplementationChanges(repoRoot, opts = {}) {
     if (extraIgnoreGlobs.length > 0 && matchesAny(norm, extraIgnoreGlobs)) {
       const reason = 'matched policy.staging.ignore_patterns';
       skipped.push({ file: norm, reason });
-      log.warn(`[WARN] Skipped untracked sensitive/artifact file: ${norm} (${reason})`);
       continue;
     }
 
@@ -75,7 +74,6 @@ export function stageImplementationChanges(repoRoot, opts = {}) {
       const matchedRule = SENSITIVE_OR_DUMP_PATTERNS.find((r) => r.re.test(norm));
       if (matchedRule) {
         skipped.push({ file: norm, reason: matchedRule.reason });
-        log.warn(`[WARN] Skipped untracked sensitive/artifact file: ${norm} (${matchedRule.reason})`);
         continue;
       }
     }
@@ -86,7 +84,6 @@ export function stageImplementationChanges(repoRoot, opts = {}) {
         const sizeMb = (stat.size / (1024 * 1024)).toFixed(1);
         const reason = `size ${sizeMb}MB exceeds ${maxMb}MB limit`;
         skipped.push({ file: norm, reason });
-        log.warn(`[WARN] Skipped untracked sensitive/artifact file: ${norm} (${reason})`);
         continue;
       }
     } catch { /* ignore stat race */ }
@@ -95,7 +92,28 @@ export function stageImplementationChanges(repoRoot, opts = {}) {
       git(['add', '--', rel], repoRoot);
       staged.push(norm);
     } catch (err) {
-      log.warn(`[WARN] Failed to stage file: ${norm} (${err.message})`);
+      log.warn(`failed to stage file: ${norm} (${err.message})`);
+    }
+  }
+
+  if (skipped.length > 0) {
+    if (skipped.length <= 3) {
+      for (const s of skipped) {
+        log.warn(`skipped untracked file: ${s.file} (${s.reason})`);
+      }
+    } else {
+      const groupCounts = new Map();
+      for (const s of skipped) {
+        const segs = s.file.split('/');
+        const bucket = segs.length > 1 ? `${segs.slice(0, Math.min(2, segs.length - 1)).join('/')}/` : s.file;
+        groupCounts.set(bucket, (groupCounts.get(bucket) || 0) + 1);
+      }
+      const topGroups = [...groupCounts.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 4)
+        .map(([k, count]) => `${k} (${count})`);
+      const more = groupCounts.size > 4 ? `, +${groupCounts.size - 4} more` : '';
+      log.warn(`skipped ${skipped.length} untracked artifact/sensitive file(s): ${topGroups.join(', ')}${more}`);
     }
   }
 
