@@ -627,7 +627,7 @@ export async function runV2ApplyPipeline({
       onRiskCheck: runnerMode === 'goal' ? createMidRunRiskCheck(repoRoot, slug, baseBranch) : null,
       integrationTestEvery: integrationEvery,
       testSlotCapacity: testSlots,
-      defaultTimeoutMs: Number(pol?.runner?.task_timeout_ms) || 600000,
+      defaultTimeoutMs: Number(pol?.runner?.task_timeout_ms) || 900000,
       signal: ac.signal,
       onEvent: (ev) => {
         if (opts.json) return;
@@ -637,6 +637,7 @@ export async function runV2ApplyPipeline({
         harness: hCfg.harness,
         model: hCfg.implModel,
         repoRoot,
+        mode: runnerMode,
         slug,
         reuseSession: (opts.concurrency ?? 1) === 1,
         adapterOverride,

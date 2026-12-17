@@ -431,7 +431,7 @@ export async function runTrustedTestInWorktree({
   try {
     const res = await spawnSupervised(command, {
       cwd: worktreePath,
-      env: { ASDLC_TASK_ID: taskId, NODE_TEST_CONTEXT: undefined },
+      env: { ASDLC_TASK_ID: taskId, NODE_TEST_CONTEXT: undefined, CI: 'true' },
       timeoutMs,
       signal,
     });

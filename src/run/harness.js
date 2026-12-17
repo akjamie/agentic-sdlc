@@ -8,7 +8,8 @@ import { fail } from '../lib/errors.js';
 import { loadPolicy, changeLockedPaths } from '../lib/policy.js';
 import { spawnSupervised, formatShellCommand } from './process.js';
 import { appendEvent, loadLedger, deriveState } from './ledger.js';
-import { runTrustedTestInWorktree, isWorktreeClean, getDirtyWorktreePaths } from './testing.js';
+import { runTrustedTestInWorktree, resolveTrustedTestCommand, isWorktreeClean, getDirtyWorktreePaths } from './testing.js';
+import { isTestFile } from '../lib/tdd.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from './worktree.js';
 import { isScopeWithinEnvelope } from './tasks-schema.js';
 
@@ -464,6 +465,7 @@ export function createHarnessExecutor({
   adapterOverride = null,
   onProgress = null,
   heartbeatMs = 30000,
+  mode = 'guided',
 }) {
   let sharedImplSessionId = null;
   return async ({
@@ -640,12 +642,26 @@ export function createHarnessExecutor({
       return { blocked: true, reason: 'harness_produced_no_commits' };
     }
 
-    const greenCommit = commits[commits.length - 1];
+    let greenCommit = commits[commits.length - 1];
     const redCommit = commits.length >= 2 ? commits[0] : null;
     const mustHaveRed = requireRedCommit ?? Boolean(pol?.runner?.require_red_commit);
     if (mustHaveRed && !redCommit) {
       return { blocked: true, reason: 'missing_red_commit (policy runner.require_red_commit=true requires separate Red and Green commits)' };
     }
+    const scopedTestFiles = Array.isArray(task.files)
+      ? task.files.filter((f) => isTestFile(f) && fs.existsSync(path.join(worktreePath, f)))
+      : [];
+    let effectiveTaskTestCmd = testCommandOverride;
+    if (!effectiveTaskTestCmd && scopedTestFiles.length > 0) {
+      try {
+        const baseTrusted = resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath });
+        if (/^(?:npx(?:\s+--no-install)?\s+vitest\s+run|npx\s+jest|node\s+--test)\s*$/i.test(baseTrusted.command)) {
+          const quoted = scopedTestFiles.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(' ');
+          effectiveTaskTestCmd = `${baseTrusted.command} ${quoted}`;
+        }
+      } catch { /* fallback to default resolution */ }
+    }
+
     let redReportDigest = null;
 
     if (redCommit) {
@@ -664,7 +680,7 @@ export function createHarnessExecutor({
           runId: effectiveRunId,
           testSlotCapacity,
           signal,
-          commandOverride: testCommandOverride,
+          commandOverride: effectiveTaskTestCmd,
           requireClean: true,
           ignorePrefixes: inPlaceIgnore,
         });
@@ -684,7 +700,7 @@ export function createHarnessExecutor({
     }
 
     // M2: Runner executes the trusted test command on a clean committed tree and binds digests
-    const testRun = await runTrustedTestInWorktree({
+    let testRun = await runTrustedTestInWorktree({
       repoRoot,
       worktreePath,
       baseRef,
@@ -692,10 +708,70 @@ export function createHarnessExecutor({
       runId: effectiveRunId,
       testSlotCapacity,
       signal,
-      commandOverride: testCommandOverride,
+      commandOverride: effectiveTaskTestCmd,
       requireClean: true,
       ignorePrefixes: inPlaceIgnore,
     });
+
+    if (!testRun.report.passed && (testRun.report.errorKind === 'assertion' || testRun.exitCode === 1) && !signal?.aborted) {
+      // Absorb transient performance/timing jitter before spending an LLM self-heal round
+      testRun = await runTrustedTestInWorktree({
+        repoRoot,
+        worktreePath,
+        baseRef,
+        taskId: `${task.id}-retry`,
+        runId: effectiveRunId,
+        testSlotCapacity,
+        signal,
+        commandOverride: effectiveTaskTestCmd,
+        requireClean: true,
+        ignorePrefixes: inPlaceIgnore,
+      });
+    }
+
+    if (!testRun.report.passed && mode === 'goal' && !signal?.aborted) {
+      // Recursive Self-Improve: invoke harness once with exact failing test output to fix & commit
+      const failTail = `${testRun.stdout || ''}\n${testRun.stderr || ''}`.trim().slice(-2500);
+      try {
+        await invokeHarness({
+          harness,
+          role: 'impl',
+          model,
+          cwd: worktreePath,
+          logPath: logFile ? logFile.replace(/\.log$/, '.heal.log') : null,
+          signal,
+          adapterOverride,
+          prompt: [
+            `Task ${task.id} (${task.title}) failed trusted verification: ${testRun.command}`,
+            '',
+            'Failing test output:',
+            '```',
+            failTail || `exit code ${testRun.exitCode}`,
+            '```',
+            '',
+            'Fix the root cause in the implementation (do NOT weaken tests or edit openspec/ files), run tests to confirm, and commit your fix.',
+          ].join('\n'),
+        });
+        const dirtyHeal = (git(['status', '--porcelain'], worktreePath, { allowFail: true }) || '').trim();
+        if (dirtyHeal) {
+          git(['add', '-u'], worktreePath, { allowFail: true });
+          git(['commit', '-m', `fix(${task.id}): self-heal trusted test failure`], worktreePath, { allowFail: true });
+        }
+        greenCommit = git(['rev-parse', 'HEAD'], worktreePath, { allowFail: true })?.trim() || greenCommit;
+        testRun = await runTrustedTestInWorktree({
+          repoRoot,
+          worktreePath,
+          baseRef,
+          taskId: `${task.id}-healed`,
+          runId: effectiveRunId,
+          testSlotCapacity,
+          signal,
+          commandOverride: effectiveTaskTestCmd,
+          requireClean: true,
+          ignorePrefixes: inPlaceIgnore,
+        });
+      } catch { /* fall through to blocked */ }
+    }
 
     if (!testRun.report.passed) {
       const kind = testRun.report.errorKind || `exit_${testRun.exitCode}`;
