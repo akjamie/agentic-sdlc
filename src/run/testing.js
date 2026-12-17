@@ -45,6 +45,15 @@ function detectGreenfieldAllowlistedTest(worktreePath) {
         return 'npm test';
       }
     } catch { /* ignore invalid json */ }
+  }
+  const hasVitestConfig = ['vitest.config.ts', 'vitest.config.mts', 'vitest.config.js', 'vitest.config.mjs']
+    .some((f) => fs.existsSync(path.join(worktreePath, f)));
+  const hasVitestBin = fs.existsSync(path.join(worktreePath, 'node_modules', '.bin', 'vitest'))
+    || fs.existsSync(path.join(worktreePath, 'node_modules', '.bin', 'vitest.cmd'));
+  if (hasVitestConfig || hasVitestBin) {
+    return 'npx --no-install vitest run';
+  }
+  if (fs.existsSync(pkgPath)) {
     return 'node --test';
   }
   const hasTestDir = fs.existsSync(path.join(worktreePath, 'test')) || fs.existsSync(path.join(worktreePath, 'tests'));
@@ -58,6 +67,9 @@ function detectGreenfieldAllowlistedTest(worktreePath) {
       for (const ent of fs.readdirSync(wsDir, { withFileTypes: true })) {
         if (!ent.isDirectory()) continue;
         const sub = path.join(wsDir, ent.name);
+        if (['vitest.config.ts', 'vitest.config.mts', 'vitest.config.js', 'vitest.config.mjs'].some((f) => fs.existsSync(path.join(sub, f)))) {
+          return 'npx --no-install vitest run';
+        }
         if (fs.existsSync(path.join(sub, 'package.json')) || fs.existsSync(path.join(sub, 'test')) || fs.existsSync(path.join(sub, 'tests'))) {
           return 'node --test';
         }

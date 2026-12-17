@@ -246,6 +246,11 @@ test('resolveTrustedTestCommand detects Gradle, Maven, and npm test scripts on g
     fs.mkdirSync(npmWt, { recursive: true });
     fs.writeFileSync(path.join(npmWt, 'package.json'), JSON.stringify({ scripts: { test: 'vitest run' } }));
     assert.equal(resolveTrustedTestCommand(tmp, { baseRef: 'main', worktreePath: npmWt }).command, 'npm test');
+
+    const vitestWt = path.join(tmp, 'wt-vitest');
+    fs.mkdirSync(path.join(vitestWt, 'packages', 'rules'), { recursive: true });
+    fs.writeFileSync(path.join(vitestWt, 'packages', 'rules', 'vitest.config.ts'), '');
+    assert.equal(resolveTrustedTestCommand(tmp, { baseRef: 'main', worktreePath: vitestWt }).command, 'npx --no-install vitest run');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
