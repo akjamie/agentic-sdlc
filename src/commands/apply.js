@@ -402,7 +402,7 @@ export function applyGuard(changeId, opts = {}) {
       return 0;
     }
 
-    log.info(`[PR #${prRef}] Triaged review feedback (Round ${triage.round}/${triage.maxRounds}): ${triage.actionableThreads.length} actionable, ${triage.questionThreads.length} question(s), ${triage.suggestionThreads.length} suggestion(s).`);
+    log.info(`[PR #${prRef}] Triaged review feedback (Round ${triage.round}/${triage.maxRounds}): ${triage.actionableThreads.length} actionable, ${triage.questionThreads.length} question(s), ${triage.suggestionThreads.length} suggestion(s), ${triage.topComments?.length || 0} PR comment(s).`);
     printTriageThreads(triage, prRef);
     if (opts._triageOut && typeof opts._triageOut === 'object') {
       opts._triageOut.prRef = prRef;
@@ -411,7 +411,11 @@ export function applyGuard(changeId, opts = {}) {
       opts._triageOut.repoRoot = repoRoot;
       opts._triageOut.forge = forge;
       opts._triageOut.triage = triage;
-      opts._triageOut.fixTargets = [...triage.actionableThreads, ...triage.suggestionThreads];
+      opts._triageOut.fixTargets = [
+        ...triage.actionableThreads,
+        ...triage.suggestionThreads,
+        ...(triage.topComments || []).filter((c) => c.classification?.requiresCodeOrSpecEdit !== false),
+      ];
     }
   }
 
@@ -940,7 +944,12 @@ export async function executeApply(changeId, opts = {}) {
 
     const finalSha = headSha(prRepoRoot);
     let resolvedCount = 0;
+    const addressedIssueComments = [];
     for (const t of fixTargets) {
+      if (t.isIssueComment) {
+        addressedIssueComments.push(t.id);
+        continue;
+      }
       try {
         const plan = buildThreadResolutionPlan(t, {
           commitSha: finalSha,
@@ -955,6 +964,17 @@ export async function executeApply(changeId, opts = {}) {
         }
       } catch (err) {
         log.warn(`[PR #${prRef}] Could not resolve thread ${t.id}: ${err.message}`);
+      }
+    }
+    if (addressedIssueComments.length > 0) {
+      try {
+        const refs = addressedIssueComments.map((id) => `\`${id}\``).join(', ');
+        forge.postComment({
+          pr: prRef,
+          body: `Addressed PR review findings (${refs}) in \`${finalSha.slice(0, 8)}\` via goal-mode auto-fix loop (verified & pushed).`,
+        });
+      } catch (err) {
+        log.warn(`[PR #${prRef}] Could not post summary comment: ${err.message}`);
       }
     }
 
