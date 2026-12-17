@@ -6,6 +6,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseStructuredTestReport, isWorktreeClean, getDirtyWorktreePaths, resolveTrustedTestCommand } from '../src/run/testing.js';
 import { checkWorktreeScope } from '../src/run/worktree.js';
+import { runChangeDag } from '../src/run/runner.js';
+import { sddChangeDir } from '../src/lib/paths.js';
 import { parseJsonOutput, getHarnessAdapter } from '../src/run/harness.js';
 import { resolveRunnerMode } from '../src/lib/config.js';
 import { isRetryableBlockReason, humanizeReason } from '../src/lib/tui.js';
@@ -266,6 +268,42 @@ test('checkWorktreeScope ignores untracked node_modules and dist artifacts', () 
     const res = checkWorktreeScope(tmp, baseSha, ['packages/rules/**']);
     assert.equal(res.ok, true);
     assert.deepEqual(res.violations, []);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runChangeDag with inPlace=true executes directly in repoRoot without .asdlc/worktrees', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-inplace-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 't@e.com'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'T'], { cwd: tmp, stdio: 'ignore' });
+    fs.mkdirSync(path.join(tmp, 'src', 'demo'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'openspec', 'changes', 'ip-demo', 'specs', 'core'), { recursive: true });
+    fs.mkdirSync(sddChangeDir(tmp, 'ip-demo'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'openspec', 'changes', 'ip-demo', 'proposal.md'), '# P\n## Impact\n```yaml\npaths:\n  - src/demo/**\n```\n');
+    fs.writeFileSync(path.join(tmp, 'openspec', 'changes', 'ip-demo', 'specs', 'core', 'spec.md'), '## Purpose\nDemo\n## ADDED Requirements\n### Requirement: Demo\nSHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: ok (test: src/demo/a.test.js)\n## Test Strategy\nUnit\n');
+    fs.writeFileSync(path.join(sddChangeDir(tmp, 'ip-demo'), 'tasks.yaml'), 'version: 1\ntasks:\n  - id: T1\n    title: Impl\n    ac: [AC1]\n    scope: [src/demo/**]\n');
+    execFileSync('git', ['add', '-A'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-qm', 'init'], { cwd: tmp, stdio: 'ignore' });
+
+    const res = await runChangeDag('ip-demo', {
+      repoRoot: tmp,
+      baseRef: 'main',
+      concurrency: 1,
+      inPlace: true,
+      executor: async ({ worktreePath }) => {
+        assert.equal(path.resolve(worktreePath), path.resolve(tmp));
+        fs.writeFileSync(path.join(worktreePath, 'src', 'demo', 'hello.js'), 'export const hi = 1;\n');
+        execFileSync('git', ['add', '-A'], { cwd: worktreePath, stdio: 'ignore' });
+        execFileSync('git', ['commit', '-qm', 'feat: hello'], { cwd: worktreePath, stdio: 'ignore' });
+        return { greenCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath, encoding: 'utf8' }).trim() };
+      },
+    });
+    assert.equal(res.status, 'completed');
+    assert.equal(fs.existsSync(path.join(tmp, 'src', 'demo', 'hello.js')), true);
+    assert.equal(fs.existsSync(path.join(tmp, '.asdlc', 'worktrees')), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

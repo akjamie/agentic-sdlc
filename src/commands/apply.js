@@ -599,6 +599,7 @@ export async function runV2ApplyPipeline({
     res = await runChangeDag(changeId, {
       repoRoot,
       concurrency: opts.concurrency,
+      inPlace: Boolean(opts.inPlace),
       baseRef: baseBranch,
       mode: runnerMode,
       guidedCheckpoints: runnerMode === 'guided',
@@ -798,6 +799,7 @@ export function register(program) {
     .option('--model <model>', 'override implementation model for the harness')
     .option('--review-model <model>', 'override review model (defaults to --model)')
     .option('--concurrency <n>', 'max concurrent DAG worker tasks (default: 1)', (v) => (/^\d+$/.test(String(v).trim()) ? Number(v) : NaN), 1)
+    .option('--in-place', 'execute serial tasks directly in the main workspace root instead of .asdlc/worktrees (CLI only; requires concurrency=1)')
     .option('--from-pr <pr>', 'triage review comments from a GitHub PR number or #N')
     .option('--resolve-thread <threadId>', 'reply and resolve a PR review thread (or escalate via --dispute)')
     .option('--commit <sha>', 'commit SHA to cite when resolving a review thread')

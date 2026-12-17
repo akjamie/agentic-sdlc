@@ -106,6 +106,7 @@ export async function runChangeDag(changeId, opts = {}) {
     testCommandOverride = null,
     signal = null,
     keepWorktrees = false,
+    inPlace = false,
     onEvent = null,
     executor = null,
     guidedCheckpoints = false,
@@ -117,6 +118,9 @@ export async function runChangeDag(changeId, opts = {}) {
   if (!repoRoot) fail('runChangeDag requires repoRoot', { code: 'INVALID_ARGS' });
   if (!Number.isInteger(concurrency) || concurrency < 1) {
     fail(`Invalid concurrency '${concurrency}': must be a positive integer`, { code: 'INVALID_ARGS' });
+  }
+  if (inPlace && concurrency > 1) {
+    fail(`--in-place cannot be combined with --concurrency ${concurrency} (requires concurrency=1)`, { code: 'INVALID_ARGS' });
   }
   if (typeof executor !== 'function') {
     fail('runChangeDag requires a task executor function', { code: 'EXECUTOR_MISSING' });
@@ -194,7 +198,39 @@ export async function runChangeDag(changeId, opts = {}) {
     const effectiveBaseRef = baseRef || 'HEAD';
     const intBaseRef = resolveIntegrationBaseRef(repoRoot, { baseRef: effectiveBaseRef, existingEvents, state });
 
-    const intWt = ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef: intBaseRef });
+    let intWt;
+    if (inPlace && concurrency === 1) {
+      const intBranch = integrationBranchName(slug, runId);
+      // Ensure local git exclude protects runtime .asdlc/ and .sdd/ ledger/locks during in-place execution
+      const excludePath = path.join(repoRoot, '.git', 'info', 'exclude');
+      try {
+        fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+        const curExclude = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+        const needed = [
+          '.asdlc/',
+          '.sdd/**/runner-events.jsonl',
+          '.sdd/**/dag-state.json',
+          '.sdd/**/runs/',
+          '.sdd/**/tasks.yaml',
+          `openspec/changes/${slug}/risk-assessment.yaml`,
+          `openspec/changes/${slug}/risk-history.jsonl`,
+        ].filter((p) => !curExclude.includes(p));
+        if (needed.length > 0) {
+          fs.appendFileSync(excludePath, `${curExclude && !curExclude.endsWith('\n') ? '\n' : ''}${needed.join('\n')}\n`, 'utf8');
+        }
+      } catch { /* ignore */ }
+      const co = git(['checkout', '-B', intBranch, intBaseRef], repoRoot, { allowFail: true });
+      if (co === null) {
+        fail(`Failed to check out integration branch '${intBranch}' from '${intBaseRef}' in '${repoRoot}'`, {
+          code: 'GIT_CHECKOUT_FAILED',
+          hint: 'Commit or stash uncommitted tracked changes before running asdlc apply/go --in-place.',
+        });
+      }
+      const headSha = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+      intWt = { worktreePath: repoRoot, branch: intBranch, headSha, inPlace: true };
+    } else {
+      intWt = ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef: intBaseRef });
+    }
 
     const emit = (ev) => {
       if (onEvent) onEvent(ev);
