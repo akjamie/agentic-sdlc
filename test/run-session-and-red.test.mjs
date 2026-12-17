@@ -48,6 +48,15 @@ test('parseTestReport treats ENOENT inside failing node-spec/TAP assertion as va
   );
   assert.equal(missingTargetModule.isValidRed, true);
   assert.equal(missingTargetModule.errorKind, 'assertion');
+
+  const vitestMissingImport = parseStructuredTestReport(
+    'FAIL  packages/rules/test/deal.test.ts\nError: Failed to resolve import "../src/index.js" from "packages/rules/test/deal.test.ts".',
+    '',
+    1,
+    { allowUnstructured: true }
+  );
+  assert.equal(vitestMissingImport.isValidRed, true);
+  assert.equal(vitestMissingImport.errorKind, 'assertion');
 });
 
 test('parseJsonOutput extracts sessionID and adapters pass sessionId only for non-review role', () => {
