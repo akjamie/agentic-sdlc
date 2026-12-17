@@ -603,7 +603,10 @@ export function createHarnessExecutor({
       durationSec: ((Date.now() - startedAt) / 1000).toFixed(1),
       commitCount: commits.length,
     });
-    const dirtyPaths = getDirtyWorktreePaths(worktreePath);
+    const inPlaceIgnore = path.resolve(worktreePath) === path.resolve(repoRoot)
+      ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/']
+      : [];
+    const dirtyPaths = getDirtyWorktreePaths(worktreePath, { ignorePrefixes: inPlaceIgnore });
     if (dirtyPaths.length > 0) {
       return { blocked: true, reason: 'dirty_worktree_before_test', dirtyPaths: dirtyPaths.slice(0, 10) };
     }
@@ -663,6 +666,7 @@ export function createHarnessExecutor({
           signal,
           commandOverride: testCommandOverride,
           requireClean: true,
+          ignorePrefixes: inPlaceIgnore,
         });
         const bootstrapManifests = ['package.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'go.mod', 'Cargo.toml', 'pyproject.toml'];
         const isGreenfieldBootstrapRed = redRun.source === 'greenfield:allowlisted'
@@ -690,6 +694,7 @@ export function createHarnessExecutor({
       signal,
       commandOverride: testCommandOverride,
       requireClean: true,
+      ignorePrefixes: inPlaceIgnore,
     });
 
     if (!testRun.report.passed) {
@@ -956,7 +961,10 @@ export async function runReviewFixLoop({
         }
       }
 
-      const fixDirtyPaths = getDirtyWorktreePaths(wt.worktreePath);
+      const fixIgnore = path.resolve(wt.worktreePath) === path.resolve(repoRoot)
+        ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/']
+        : [];
+      const fixDirtyPaths = getDirtyWorktreePaths(wt.worktreePath, { ignorePrefixes: fixIgnore });
       if (fixDirtyPaths.length > 0) {
         return { ok: false, rounds: round, reason: 'fix_dirty_worktree_before_test', dirtyPaths: fixDirtyPaths.slice(0, 10), review };
       }

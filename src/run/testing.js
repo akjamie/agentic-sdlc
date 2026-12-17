@@ -348,13 +348,18 @@ function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
  * Tracked/staged changes are always flagged; untracked files are flagged only when
  * they are source or test files outside dependency/build/cache directories.
  */
-export function getDirtyWorktreePaths(worktreePath) {
+export function getDirtyWorktreePaths(worktreePath, { ignorePrefixes = [] } = {}) {
   const raw = git(['status', '--porcelain'], worktreePath, { allowFail: true }) ?? '';
   const dirty = [];
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
-    const code = line.slice(0, 2);
-    const filePath = line.slice(3).trim().replace(/^"(.*)"$/, '$1').replace(/\\/g, '/');
+    // git() trims stdout, so the first line's leading status space may be stripped (e.g. "M path" instead of " M path")
+    const m = line.match(/^([ MARCUD?!]{1,2})\s+(.*)$/);
+    const code = m ? m[1].trim() : line.slice(0, 2).trim();
+    const filePath = (m ? m[2] : line.slice(3)).trim().replace(/^"(.*)"$/, '$1').replace(/\\/g, '/');
+    if (ignorePrefixes.some((p) => filePath === p.replace(/\/$/, '') || filePath.startsWith(p))) {
+      continue;
+    }
     if (code === '??') {
       if (IGNORED_UNTRACKED_DIRS_RE.test(filePath)) continue;
       if (filePath.endsWith('/')) {
@@ -369,8 +374,8 @@ export function getDirtyWorktreePaths(worktreePath) {
   return dirty;
 }
 
-export function isWorktreeClean(worktreePath) {
-  return getDirtyWorktreePaths(worktreePath).length === 0;
+export function isWorktreeClean(worktreePath, opts = {}) {
+  return getDirtyWorktreePaths(worktreePath, opts).length === 0;
 }
 
 /**
@@ -390,8 +395,9 @@ export async function runTrustedTestInWorktree({
   commandOverride = null,
   allowUnstructured = null,
   requireClean = false,
+  ignorePrefixes = [],
 }) {
-  if (requireClean && !isWorktreeClean(worktreePath)) {
+  if (requireClean && !isWorktreeClean(worktreePath, { ignorePrefixes })) {
     fail(`Worktree '${worktreePath}' has uncommitted or untracked changes; trusted test must run on a clean committed tree`, {
       code: 'DIRTY_WORKTREE',
     });
