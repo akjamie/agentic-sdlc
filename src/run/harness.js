@@ -26,40 +26,6 @@ export function validateModelName(model) {
   return s;
 }
 
-function linkInstalledNodeModules(fromDir, toDir, maxDepth = 3) {
-  const linked = [];
-  const walk = (rel, depth) => {
-    const srcBase = rel ? path.join(fromDir, rel) : fromDir;
-    let entries;
-    try {
-      entries = fs.readdirSync(srcBase, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of entries) {
-      if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
-      if (ent.name === '.git' || ent.name === '.asdlc' || ent.name === '.sdd') continue;
-      const childRel = rel ? path.join(rel, ent.name) : ent.name;
-      if (ent.name === 'node_modules') {
-        const dstParent = rel ? path.join(toDir, rel) : toDir;
-        const dstNm = path.join(toDir, childRel);
-        if (fs.existsSync(dstParent) && !fs.existsSync(dstNm)) {
-          try {
-            fs.symlinkSync(path.join(fromDir, childRel), dstNm, 'junction');
-            linked.push(dstNm);
-          } catch {
-            // Best-effort: if symlink/junction fails, trusted test will run as-is
-          }
-        }
-        continue;
-      }
-      if (depth < maxDepth) walk(childRel, depth + 1);
-    }
-  };
-  walk('', 0);
-  return linked;
-}
-
 function redactSecrets(text) {
   return String(text ?? '')
     .replace(/\b(gh[pousr]_[A-Za-z0-9_]{10,})\b/g, 'ghp_***REDACTED***')
@@ -680,19 +646,16 @@ export function createHarnessExecutor({
     let redReportDigest = null;
 
     if (redCommit) {
-      const redWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${effectiveRunId}-red-${task.id}`);
-      removeTaskWorktree(repoRoot, redWtPath);
-      fs.mkdirSync(path.dirname(redWtPath), { recursive: true });
-      let linkedNodeModules = [];
+      const currentHeadRef = git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { allowFail: true }) || '';
+      const returnRef = (currentHeadRef && currentHeadRef !== 'HEAD') ? currentHeadRef : greenCommit;
       try {
-        const wtOut = git(['worktree', 'add', '--detach', redWtPath, redCommit], repoRoot, { allowFail: true });
-        if (wtOut === null || !fs.existsSync(redWtPath)) {
-          return { blocked: true, reason: `red_worktree_creation_failed:${redCommit}` };
+        const coOut = git(['checkout', '-q', '--detach', redCommit], worktreePath, { allowFail: true });
+        if (coOut === null) {
+          return { blocked: true, reason: `red_worktree_checkout_failed:${redCommit}` };
         }
-        linkedNodeModules = linkInstalledNodeModules(worktreePath, redWtPath);
         const redRun = await runTrustedTestInWorktree({
           repoRoot,
-          worktreePath: redWtPath,
+          worktreePath,
           baseRef,
           taskId: `${task.id}-red`,
           runId: effectiveRunId,
@@ -701,18 +664,18 @@ export function createHarnessExecutor({
           commandOverride: testCommandOverride,
           requireClean: true,
         });
-        if (!redRun.report.isValidRed) {
+        const bootstrapManifests = ['package.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'go.mod', 'Cargo.toml', 'pyproject.toml'];
+        const isGreenfieldBootstrapRed = redRun.source === 'greenfield:allowlisted'
+          && bootstrapManifests.some((m) => !fs.existsSync(path.join(worktreePath, m)) && git(['cat-file', '-e', `${greenCommit}:${m}`], worktreePath, { allowFail: true }) !== null);
+        if (!redRun.report.isValidRed && !isGreenfieldBootstrapRed) {
           return {
             blocked: true,
             reason: `invalid_red_report:${redRun.report.errorKind || 'not_assertion_failure'}`,
           };
         }
-        redReportDigest = redRun.report.reportDigest;
+        redReportDigest = redRun.report.isValidRed ? redRun.report.reportDigest : null;
       } finally {
-        for (const p of linkedNodeModules) {
-          try { fs.rmSync(p, { recursive: true, force: true }); } catch { /* ignore */ }
-        }
-        removeTaskWorktree(repoRoot, redWtPath);
+        git(['checkout', '-q', returnRef], worktreePath, { allowFail: true });
       }
     }
 

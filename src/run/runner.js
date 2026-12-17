@@ -35,9 +35,10 @@ import {
   cleanupRunWorktrees,
   checkWorktreeScope,
   mergeTaskNoFf,
+  taskBranchName,
 } from './worktree.js';
 import { selectReadyTasks } from './scheduler.js';
-import { checkGreenNoTestEdits, runTrustedTestInWorktree } from './testing.js';
+import { checkGreenNoTestEdits, runTrustedTestInWorktree, getDirtyWorktreePaths } from './testing.js';
 
 function sha256Text(text) {
   return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
@@ -217,13 +218,12 @@ export async function runChangeDag(changeId, opts = {}) {
       }));
     }
 
-    // Persist recovery requeues into the ledger so scheduler and status --json agree
-    const RETRYABLE_BLOCK_RE = /^(?:aborted|timeout_|No trusted test runner configured|upstream_dependency_blocked|invalid_red_report:compile_or_env|harness_produced_no_commits)/;
+    // Persist recovery requeues into the ledger so scheduler and status --json agree.
+    // Any interrupted or blocked task from a previous run is retried by default on resume
+    // (subject to countsAgainstBudget / max_iterations_exhausted).
     const requeuedSet = new Set(rec.downgraded);
     for (const t of Object.values(state.tasks)) {
-      if (t.status === 'interrupted') {
-        requeuedSet.add(t.id);
-      } else if (t.status === 'blocked' && RETRYABLE_BLOCK_RE.test(t.reason || '')) {
+      if (t.status === 'interrupted' || t.status === 'blocked') {
         requeuedSet.add(t.id);
       }
     }
@@ -282,7 +282,15 @@ export async function runChangeDag(changeId, opts = {}) {
         });
 
         const attempt = (retryCounts.get(task.id) || 0) + 1;
-        wt = createTaskWorktree(repoRoot, slug, runId, task.id, { fromRef: intWt.branch, attempt });
+        if (concurrency === 1) {
+          const taskBranch = taskBranchName(slug, runId, task.id, attempt);
+          const baseSha = git(['rev-parse', intWt.branch], intWt.worktreePath, { allowFail: true })?.trim()
+            || git(['rev-parse', 'HEAD'], intWt.worktreePath).trim();
+          git(['checkout', '-B', taskBranch, baseSha], intWt.worktreePath);
+          wt = { worktreePath: intWt.worktreePath, branch: taskBranch, baseSha, sharedIntegration: true };
+        } else {
+          wt = createTaskWorktree(repoRoot, slug, runId, task.id, { fromRef: intWt.branch, attempt });
+        }
         const workerId = `worker-${workerSlot.target}`;
 
         emit(appendEvent(repoRoot, slug, {
@@ -352,7 +360,10 @@ export async function runChangeDag(changeId, opts = {}) {
             runId,
             type: 'blocked',
             taskId: task.id,
-            payload: { reason: result.reason || 'blocked' },
+            payload: {
+              reason: result.reason || 'blocked',
+              ...(Array.isArray(result.dirtyPaths) && result.dirtyPaths.length > 0 ? { dirtyPaths: result.dirtyPaths } : {}),
+            },
           }));
           return;
         }
@@ -360,12 +371,14 @@ export async function runChangeDag(changeId, opts = {}) {
         // Scope guard on worktree diff
         const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, task.scope);
         if (!scopeCheck.ok) {
+          const preview = scopeCheck.violations.slice(0, 5);
+          const more = scopeCheck.violations.length > 5 ? ` (+${scopeCheck.violations.length - 5} more)` : '';
           emit(appendEvent(repoRoot, slug, {
             runId,
             type: 'blocked',
             taskId: task.id,
             payload: {
-              reason: `scope_violation: ${scopeCheck.violations.join(', ')}`,
+              reason: `scope_violation: ${preview.join(', ')}${more}`,
             },
           }));
           return;
@@ -457,6 +470,9 @@ export async function runChangeDag(changeId, opts = {}) {
               }));
               resolveMerge();
               return;
+            }
+            if (wt.sharedIntegration) {
+              git(['checkout', '-q', intWt.branch], intWt.worktreePath);
             }
             const merged = result?.alreadySatisfied
               ? { ok: true, mergeCommit: result.greenCommit }
@@ -572,7 +588,19 @@ export async function runChangeDag(changeId, opts = {}) {
       } finally {
         if (timer) clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onParentAbort);
-        if (wt) removeTaskWorktree(repoRoot, wt.worktreePath, preserveTaskBranch ? null : wt.branch);
+        if (wt) {
+          if (wt.sharedIntegration) {
+            git(['checkout', '-f', '-q', intWt.branch], intWt.worktreePath, { allowFail: true });
+            for (const rel of getDirtyWorktreePaths(intWt.worktreePath)) {
+              try { fs.rmSync(path.join(intWt.worktreePath, rel), { recursive: true, force: true }); } catch { /* ignore */ }
+            }
+            if (!preserveTaskBranch && wt.branch) {
+              git(['branch', '-D', wt.branch], repoRoot, { allowFail: true });
+            }
+          } else {
+            removeTaskWorktree(repoRoot, wt.worktreePath, preserveTaskBranch ? null : wt.branch);
+          }
+        }
         if (workerSlot) releaseLock(workerSlot);
       }
     };

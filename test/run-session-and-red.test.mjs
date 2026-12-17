@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { parseStructuredTestReport, isWorktreeClean, getDirtyWorktreePaths } from '../src/run/testing.js';
+import { parseStructuredTestReport, isWorktreeClean, getDirtyWorktreePaths, resolveTrustedTestCommand } from '../src/run/testing.js';
+import { checkWorktreeScope } from '../src/run/worktree.js';
 import { parseJsonOutput, getHarnessAdapter } from '../src/run/harness.js';
 import { resolveRunnerMode } from '../src/lib/config.js';
 import { isRetryableBlockReason, humanizeReason } from '../src/lib/tui.js';
@@ -197,6 +198,9 @@ test('isWorktreeClean ignores untracked node_modules but flags untracked source 
 
     fs.mkdirSync(path.join(tmp, 'packages', 'rules', 'node_modules', 'vitest'), { recursive: true });
     fs.writeFileSync(path.join(tmp, 'packages', 'rules', 'node_modules', 'vitest', 'index.js'), '');
+    fs.mkdirSync(path.join(tmp, 'packages', 'rules', 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'packages', 'rules', 'dist', 'index.js'), '');
+    fs.writeFileSync(path.join(tmp, 'packages', 'rules', 'tsconfig.tsbuildinfo'), '{}');
     assert.equal(isWorktreeClean(tmp), true);
     assert.deepEqual(getDirtyWorktreePaths(tmp), []);
 
@@ -204,6 +208,55 @@ test('isWorktreeClean ignores untracked node_modules but flags untracked source 
     fs.writeFileSync(path.join(tmp, 'packages', 'rules', 'src', 'index.ts'), 'export {};\n');
     assert.equal(isWorktreeClean(tmp), false);
     assert.deepEqual(getDirtyWorktreePaths(tmp), ['packages/rules/src/index.ts']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveTrustedTestCommand detects Gradle, Maven, and npm test scripts on greenfield repos', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-polyglot-test-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: tmp, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmp, 'README.md'), '# init\n');
+    execFileSync('git', ['add', '-A'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'init'], { cwd: tmp, stdio: 'ignore' });
+
+    const gradleWt = path.join(tmp, 'wt-gradle');
+    fs.mkdirSync(gradleWt, { recursive: true });
+    fs.writeFileSync(path.join(gradleWt, 'build.gradle.kts'), '');
+    assert.equal(resolveTrustedTestCommand(tmp, { baseRef: 'main', worktreePath: gradleWt }).command, 'gradle test');
+
+    const mavenWt = path.join(tmp, 'wt-maven');
+    fs.mkdirSync(mavenWt, { recursive: true });
+    fs.writeFileSync(path.join(mavenWt, 'pom.xml'), '<project/>');
+    assert.equal(resolveTrustedTestCommand(tmp, { baseRef: 'main', worktreePath: mavenWt }).command, 'mvn test');
+
+    const npmWt = path.join(tmp, 'wt-npm');
+    fs.mkdirSync(npmWt, { recursive: true });
+    fs.writeFileSync(path.join(npmWt, 'package.json'), JSON.stringify({ scripts: { test: 'vitest run' } }));
+    assert.equal(resolveTrustedTestCommand(tmp, { baseRef: 'main', worktreePath: npmWt }).command, 'npm test');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('checkWorktreeScope ignores untracked node_modules and dist artifacts', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-scope-wt-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: tmp, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmp, 'README.md'), '# init\n');
+    execFileSync('git', ['add', '-A'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'init'], { cwd: tmp, stdio: 'ignore' });
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmp, encoding: 'utf8' }).trim();
+
+    fs.mkdirSync(path.join(tmp, 'node_modules', '.bin'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'node_modules', '.bin', 'esbuild'), '');
+    fs.mkdirSync(path.join(tmp, 'packages', 'rules', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'packages', 'rules', 'src', 'index.ts'), 'export {};\n');
+
+    const res = checkWorktreeScope(tmp, baseSha, ['packages/rules/**']);
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.violations, []);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

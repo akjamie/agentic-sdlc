@@ -3,6 +3,7 @@ import path from 'node:path';
 import { git } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
 import { isScopeWithinEnvelope, normalizeRepoRelPath } from './tasks-schema.js';
+import { isIgnoredUntrackedArtifact } from './testing.js';
 
 export function integrationBranchName(slug, runId) {
   return `asdlc/int/${slug}/${runId}`;
@@ -112,11 +113,15 @@ export function getWorktreeChangedFiles(worktreePath, baseSha) {
   const untracked = git(['ls-files', '--others', '--exclude-standard'], worktreePath, { allowFail: true }) || '';
 
   const files = new Set();
-  for (const block of [committed, staged, unstaged, untracked]) {
+  for (const block of [committed, staged, unstaged]) {
     for (const line of block.split(/\r?\n/)) {
       const f = normalizeRepoRelPath(line);
       if (f) files.add(f);
     }
+  }
+  for (const line of untracked.split(/\r?\n/)) {
+    const f = normalizeRepoRelPath(line);
+    if (f && !isIgnoredUntrackedArtifact(f)) files.add(f);
   }
   return [...files];
 }

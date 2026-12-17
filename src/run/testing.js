@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { git } from '../lib/git.js';
 import { parseYaml } from '../lib/yaml.js';
 import { loadPolicyFromRef, POLICY_REL } from '../lib/policy.js';
-import { isTestFile } from '../lib/tdd.js';
+import { isTestFile, isSourceFile } from '../lib/tdd.js';
 import { fail } from '../lib/errors.js';
 import { acquireSlot, releaseLock } from './locks.js';
 import { spawnSupervised } from './process.js';
@@ -18,7 +18,16 @@ function sha256(text) {
 
 function detectGreenfieldAllowlistedTest(worktreePath) {
   if (!worktreePath || !fs.existsSync(worktreePath)) return null;
-  if (fs.existsSync(path.join(worktreePath, 'pom.xml'))) return 'mvn test';
+  if (fs.existsSync(path.join(worktreePath, 'pom.xml'))) {
+    if (process.platform === 'win32' && fs.existsSync(path.join(worktreePath, 'mvnw.cmd'))) return 'mvnw.cmd test';
+    if (fs.existsSync(path.join(worktreePath, 'mvnw'))) return './mvnw test';
+    return 'mvn test';
+  }
+  if (fs.existsSync(path.join(worktreePath, 'build.gradle')) || fs.existsSync(path.join(worktreePath, 'build.gradle.kts'))) {
+    if (process.platform === 'win32' && fs.existsSync(path.join(worktreePath, 'gradlew.bat'))) return 'gradlew.bat test';
+    if (fs.existsSync(path.join(worktreePath, 'gradlew'))) return './gradlew test';
+    return 'gradle test';
+  }
   if (fs.existsSync(path.join(worktreePath, 'go.mod'))) return 'go test ./...';
   if (fs.existsSync(path.join(worktreePath, 'Cargo.toml'))) return 'cargo test';
   if (
@@ -28,9 +37,32 @@ function detectGreenfieldAllowlistedTest(worktreePath) {
   ) {
     return 'pytest';
   }
-  const hasTestDir = fs.existsSync(path.join(worktreePath, 'test')) || fs.existsSync(path.join(worktreePath, 'tests'));
-  if (hasTestDir || fs.existsSync(path.join(worktreePath, 'package.json'))) {
+  const pkgPath = path.join(worktreePath, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (pkg?.scripts?.test && !/no test specified/i.test(pkg.scripts.test)) {
+        return 'npm test';
+      }
+    } catch { /* ignore invalid json */ }
     return 'node --test';
+  }
+  const hasTestDir = fs.existsSync(path.join(worktreePath, 'test')) || fs.existsSync(path.join(worktreePath, 'tests'));
+  if (hasTestDir) {
+    return 'node --test';
+  }
+  for (const wsRoot of ['packages', 'apps']) {
+    const wsDir = path.join(worktreePath, wsRoot);
+    if (!fs.existsSync(wsDir)) continue;
+    try {
+      for (const ent of fs.readdirSync(wsDir, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        const sub = path.join(wsDir, ent.name);
+        if (fs.existsSync(path.join(sub, 'package.json')) || fs.existsSync(path.join(sub, 'test')) || fs.existsSync(path.join(sub, 'tests'))) {
+          return 'node --test';
+        }
+      }
+    } catch { /* ignore */ }
   }
   return null;
 }
@@ -38,9 +70,9 @@ function detectGreenfieldAllowlistedTest(worktreePath) {
 /**
  * Resolve trusted test command strictly from `baseRef` (never from `--runner` or modified workspace config).
  * In greenfield repos where `baseRef` has no test runner configured yet, falls back to strictly
- * allowlisted stack commands detected in `worktreePath`.
+ * allowlisted stack commands detected in `worktreePath` (or `fallbackWorktreePath`).
  */
-export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD', worktreePath = null } = {}) {
+export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD', worktreePath = null, fallbackWorktreePath = null } = {}) {
   const pol = loadPolicyFromRef(repoRoot, baseRef);
   if (pol?.test?.runner && typeof pol.test.runner === 'string') {
     const cmd = pol.test.runner.trim();
@@ -70,8 +102,9 @@ export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD', worktree
     } catch { /* ignore */ }
   }
 
-  if (worktreePath) {
-    const allowlisted = detectGreenfieldAllowlistedTest(worktreePath);
+  for (const candidateWt of [worktreePath, fallbackWorktreePath]) {
+    if (!candidateWt) continue;
+    const allowlisted = detectGreenfieldAllowlistedTest(candidateWt);
     if (allowlisted) {
       return { command: allowlisted, commandHash: sha256(allowlisted), source: 'greenfield:allowlisted' };
     }
@@ -88,7 +121,9 @@ export function resolveTrustedTestCommand(repoRoot, { baseRef = 'HEAD', worktree
  */
 export function computeTestFileTreeHash(worktreePath) {
   const tracked = (git(['ls-files'], worktreePath, { allowFail: true }) || '').split(/\r?\n/);
-  const untracked = (git(['ls-files', '--others', '--exclude-standard'], worktreePath, { allowFail: true }) || '').split(/\r?\n/);
+  const untracked = (git(['ls-files', '--others', '--exclude-standard'], worktreePath, { allowFail: true }) || '')
+    .split(/\r?\n/)
+    .filter((f) => f && !isIgnoredUntrackedArtifact(f));
   const all = [...new Set([...tracked, ...untracked])]
     .map((f) => f.trim().replace(/\\/g, '/'))
     .filter((f) => f && isTestFile(f))
@@ -224,16 +259,21 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
   }
 
   // Unstructured output: reject missing structured report unless policy explicitly allows exit-code-only
-  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(`${out}\n${err}`) || ENV_SPAWN_RE.test(`${out}\n${err}`);
+  const combinedText = `${out}\n${err}`;
+  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(combinedText) || ENV_SPAWN_RE.test(combinedText);
   const passed = Boolean(allowUnstructured && exitCode === 0 && !hasCompileOrEnvErr);
+  const isUnstructuredAssertionRed = Boolean(
+    allowUnstructured && exitCode !== 0 && !hasCompileOrEnvErr
+    && /(?:AssertionError|FAIL(?:ED)?\b|BUILD FAILED|expected\b.*\bto\b|Failures:\s*[1-9]|\d+\s+failed)/i.test(combinedText)
+  );
   return {
     format: 'unstructured',
     passed,
     total: 0,
     failures: passed ? 0 : 1,
-    errors: passed ? 0 : 1,
-    isValidRed: false,
-    errorKind: passed ? null : (hasCompileOrEnvErr ? 'compile_or_env' : 'missing_structured_report'),
+    errors: passed ? 0 : (isUnstructuredAssertionRed ? 0 : 1),
+    isValidRed: isUnstructuredAssertionRed,
+    errorKind: passed ? null : (hasCompileOrEnvErr ? 'compile_or_env' : (isUnstructuredAssertionRed ? 'assertion' : 'missing_structured_report')),
     reportDigest: sha256(JSON.stringify({ format: 'unstructured', exitCode, passed })),
   };
 }
@@ -244,15 +284,43 @@ const IGNORED_UNTRACKED_DIR_NAMES = new Set([
   '.npm',
   '.yarn',
   '.venv',
+  'venv',
+  '.gradle',
   '__pycache__',
   '.pytest_cache',
   '.mypy_cache',
   '.ruff_cache',
   '.turbo',
+  '.next',
+  '.nuxt',
+  '.vite',
+  '.vitest',
+  '.jest-cache',
+  '.parcel-cache',
+  '.svelte-kit',
+  '.cache',
+  'dist',
+  'build',
+  'out',
+  'target',
   'coverage',
+  'playwright-report',
+  'test-results',
+  'tmp',
+  'temp',
 ]);
 
-const IGNORED_UNTRACKED_DIRS_RE = /(?:^|\/)(?:node_modules|\.pnpm-store|\.npm|\.yarn|\.venv|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|coverage)(?:\/|$)/;
+const IGNORED_UNTRACKED_DIRS_RE = /(?:^|\/)(?:node_modules|\.pnpm-store|\.npm|\.yarn|\.venv|venv|\.gradle|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.next|\.nuxt|\.vite|\.vitest|\.jest-cache|\.parcel-cache|\.svelte-kit|\.cache|dist|build|out|target|coverage|playwright-report|test-results|tmp|temp)(?:\/|$)/;
+const IGNORED_UNTRACKED_FILE_RE = /(?:(?:\.tsbuildinfo|\.eslintcache|\.log|\.DS_Store|Thumbs\.db)|(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lockb))$/i;
+
+export function isIgnoredUntrackedArtifact(relPath) {
+  const norm = String(relPath || '').trim().replace(/\\/g, '/').replace(/^"(.*)"$/, '$1');
+  if (!norm) return false;
+  if (IGNORED_UNTRACKED_DIRS_RE.test(norm) || IGNORED_UNTRACKED_FILE_RE.test(norm)) return true;
+  // Semantic allowlist: only untracked source or test files count as dirty/scope-relevant;
+  // arbitrary tool caches, lockfiles, reports, and temp files never false-block tasks.
+  return !(isSourceFile(norm) || isTestFile(norm));
+}
 
 function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
   let entries;
@@ -266,7 +334,7 @@ function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
     const rel = `${relPrefix}/${ent.name}`;
     if (ent.isDirectory()) {
       hasNonIgnoredFilesInDir(path.join(absDir, ent.name), rel, outDirty);
-    } else {
+    } else if (!isIgnoredUntrackedArtifact(rel)) {
       outDirty.push(rel);
     }
   }
@@ -274,8 +342,8 @@ function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
 
 /**
  * Return non-ignored dirty paths from `git status --porcelain`.
- * Untracked package-manager dependency/cache directories (e.g. `node_modules/`) are
- * excluded so greenfield repos without a full `.gitignore` do not false-fail.
+ * Tracked/staged changes are always flagged; untracked files are flagged only when
+ * they are source or test files outside dependency/build/cache directories.
  */
 export function getDirtyWorktreePaths(worktreePath) {
   const raw = git(['status', '--porcelain'], worktreePath, { allowFail: true }) ?? '';
@@ -291,6 +359,7 @@ export function getDirtyWorktreePaths(worktreePath) {
         hasNonIgnoredFilesInDir(path.join(worktreePath, cleanRel), cleanRel, dirty);
         continue;
       }
+      if (isIgnoredUntrackedArtifact(filePath)) continue;
     }
     dirty.push(filePath || line.trim());
   }
@@ -307,6 +376,7 @@ export function isWorktreeClean(worktreePath) {
 export async function runTrustedTestInWorktree({
   repoRoot,
   worktreePath,
+  fallbackWorktreePath = null,
   baseRef = 'HEAD',
   taskId = 'integration',
   runId = 'run',
@@ -325,11 +395,10 @@ export async function runTrustedTestInWorktree({
   }
 
   const pol = loadPolicyFromRef(repoRoot, baseRef);
-  const effectiveAllowUnstructured = allowUnstructured ?? Boolean(pol?.test?.allow_unstructured);
-
   const { command, commandHash, source } = commandOverride
     ? { command: commandOverride, commandHash: sha256(commandOverride), source: 'trusted-override' }
-    : resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath });
+    : resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath, fallbackWorktreePath });
+  const effectiveAllowUnstructured = allowUnstructured ?? (Boolean(pol?.test?.allow_unstructured) || source === 'greenfield:allowlisted');
 
   const testSlot = await acquireSlot(repoRoot, 'test', {
     capacity: testSlotCapacity,
@@ -370,7 +439,10 @@ export function checkGreenNoTestEdits(worktreePath, redCommit) {
   if (!redCommit) return { ok: true, modifiedTests: [] };
   const committed = git(['diff', '--name-only', redCommit, 'HEAD'], worktreePath, { allowFail: true }) || '';
   const unstaged = git(['diff', '--name-only'], worktreePath, { allowFail: true }) || '';
-  const untracked = git(['ls-files', '--others', '--exclude-standard'], worktreePath, { allowFail: true }) || '';
+  const untracked = (git(['ls-files', '--others', '--exclude-standard'], worktreePath, { allowFail: true }) || '')
+    .split(/\r?\n/)
+    .filter((f) => f && !isIgnoredUntrackedArtifact(f))
+    .join('\n');
 
   const changed = new Set();
   for (const block of [committed, unstaged, untracked]) {

@@ -67,8 +67,15 @@ export function hasUnresolvedClarifications(text) {
   return Boolean(body) && !/^\(?\s*none\s*\)?\.?$/i.test(body);
 }
 
-function finish(results, { json, changeId, repoRoot, startTime, iteration }) {
+function finish(results, { json, quiet, changeId, repoRoot, startTime, iteration, outResults }) {
+  if (Array.isArray(outResults)) {
+    outResults.push(...results);
+  }
   const blockers = results.filter((r) => r.status === 'fail');
+
+  if (quiet) {
+    return blockers.length ? 1 : 0;
+  }
 
   // Telemetry Fail-Silent Logging (Harness Observability)
   try {
@@ -296,7 +303,7 @@ export function runLint(changeId, opts = {}) {
     }
   }
 
-  return finish(results, { json: opts.json, changeId: slug, repoRoot, startTime, iteration });
+  return finish(results, { json: opts.json, quiet: opts.quiet, changeId: slug, repoRoot, startTime, iteration, outResults: opts.outResults });
 }
 
 export function register(program) {
@@ -306,8 +313,17 @@ export function register(program) {
     .option('--repo-root <path>')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
     .option('--gen-tasks', 'auto-generate tasks.md from spec ACs if missing and lint passes')
+    .option('--fix', 'auto-repair deterministic lint blockers using the configured planning harness')
     .option('--json', 'stable JSON output for CI')
-    .action((changeId, opts) => {
-      process.exitCode = runLint(changeId, opts);
+    .action(async (changeId, opts) => {
+      const outResults = [];
+      let code = runLint(changeId, { ...opts, quiet: Boolean(opts.fix && opts.json), outResults });
+      if (code !== 0 && opts.fix) {
+        const repoRoot = requireRepo(opts);
+        const slug = toChangeSlug(changeId);
+        const { repairLintWithHarness } = await import('../run/planner.js');
+        code = await repairLintWithHarness({ repoRoot, slug, initialResults: outResults, opts });
+      }
+      process.exitCode = code;
     });
 }
