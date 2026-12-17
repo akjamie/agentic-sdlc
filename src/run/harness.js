@@ -15,6 +15,31 @@ import { isScopeWithinEnvelope } from './tasks-schema.js';
 
 const SAFE_MODEL_RE = /^[A-Za-z0-9._:/-]+$/;
 
+function extractHarnessErrorSummary(stderr = '', stdout = '') {
+  const combined = `${stderr || ''}\n${stdout || ''}`.trim();
+  if (!combined) return '';
+  const lines = combined.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (line.startsWith('{') && line.endsWith('}')) {
+      try {
+        const obj = JSON.parse(line);
+        const errObj = obj?.error && typeof obj.error === 'object' ? obj.error : null;
+        if (obj?.type === 'error' || errObj) {
+          const code = errObj?.type || errObj?.code || '';
+          const msg = errObj?.message || obj?.message || '';
+          if (msg) {
+            return redactSecrets(code ? `${code}: ${msg}` : msg).slice(0, 260);
+          }
+        }
+      } catch { /* not valid JSON line */ }
+    }
+  }
+  const nonStreamLines = lines.filter((l) => !/^\{"type":"(?:step_start|step_finish|tool_use|text)"/.test(l));
+  const tail = (nonStreamLines.length > 0 ? nonStreamLines : lines).slice(-2).join(' | ');
+  return redactSecrets(tail).slice(0, 260);
+}
+
 export function validateModelName(model) {
   if (model === null || model === undefined || model === '') return null;
   const s = String(model).trim();
@@ -401,7 +426,7 @@ export async function invokeHarness({
     fail(`Harness '${adapter.id}' timed out after ${timeoutMs}ms`, { code: 'HARNESS_TIMEOUT' });
   }
   if (res.exitCode !== 0) {
-    const snippet = redactSecrets(res.stderr || res.stdout).trim().slice(0, 300);
+    const snippet = extractHarnessErrorSummary(res.stderr, res.stdout);
     fail(`Harness '${adapter.id}' exited with code ${res.exitCode}${snippet ? `: ${snippet}` : ''}`, {
       code: 'HARNESS_FAILED',
       hint: logPath ? `Inspect diagnostic log at ${logPath}` : undefined,
