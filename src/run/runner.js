@@ -36,6 +36,7 @@ import {
   checkWorktreeScope,
   mergeTaskNoFf,
   taskBranchName,
+  integrationBranchName,
 } from './worktree.js';
 import { selectReadyTasks } from './scheduler.js';
 import { checkGreenNoTestEdits, runTrustedTestInWorktree, getDirtyWorktreePaths } from './testing.js';
@@ -105,6 +106,7 @@ export async function runChangeDag(changeId, opts = {}) {
     testCommandOverride = null,
     signal = null,
     keepWorktrees = false,
+    inPlace = false,
     onEvent = null,
     executor = null,
     guidedCheckpoints = false,
@@ -116,6 +118,9 @@ export async function runChangeDag(changeId, opts = {}) {
   if (!repoRoot) fail('runChangeDag requires repoRoot', { code: 'INVALID_ARGS' });
   if (!Number.isInteger(concurrency) || concurrency < 1) {
     fail(`Invalid concurrency '${concurrency}': must be a positive integer`, { code: 'INVALID_ARGS' });
+  }
+  if (inPlace && concurrency > 1) {
+    fail(`--in-place cannot be combined with --concurrency ${concurrency} (requires concurrency=1)`, { code: 'INVALID_ARGS' });
   }
   if (typeof executor !== 'function') {
     fail('runChangeDag requires a task executor function', { code: 'EXECUTOR_MISSING' });
@@ -193,7 +198,39 @@ export async function runChangeDag(changeId, opts = {}) {
     const effectiveBaseRef = baseRef || 'HEAD';
     const intBaseRef = resolveIntegrationBaseRef(repoRoot, { baseRef: effectiveBaseRef, existingEvents, state });
 
-    const intWt = ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef: intBaseRef });
+    let intWt;
+    if (inPlace && concurrency === 1) {
+      const intBranch = integrationBranchName(slug, runId);
+      // Ensure local git exclude protects runtime .asdlc/ and .sdd/ ledger/locks during in-place execution
+      const excludePath = path.join(repoRoot, '.git', 'info', 'exclude');
+      try {
+        fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+        const curExclude = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+        const needed = [
+          '.asdlc/',
+          '.sdd/**/runner-events.jsonl',
+          '.sdd/**/dag-state.json',
+          '.sdd/**/runs/',
+          '.sdd/**/tasks.yaml',
+          `openspec/changes/${slug}/risk-assessment.yaml`,
+          `openspec/changes/${slug}/risk-history.jsonl`,
+        ].filter((p) => !curExclude.includes(p));
+        if (needed.length > 0) {
+          fs.appendFileSync(excludePath, `${curExclude && !curExclude.endsWith('\n') ? '\n' : ''}${needed.join('\n')}\n`, 'utf8');
+        }
+      } catch { /* ignore */ }
+      const co = git(['checkout', '-B', intBranch, intBaseRef], repoRoot, { allowFail: true });
+      if (co === null) {
+        fail(`Failed to check out integration branch '${intBranch}' from '${intBaseRef}' in '${repoRoot}'`, {
+          code: 'GIT_CHECKOUT_FAILED',
+          hint: 'Commit or stash uncommitted tracked changes before running asdlc apply/go --in-place.',
+        });
+      }
+      const headSha = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+      intWt = { worktreePath: repoRoot, branch: intBranch, headSha, inPlace: true };
+    } else {
+      intWt = ensureIntegrationWorktree(repoRoot, slug, runId, { baseRef: intBaseRef });
+    }
 
     const emit = (ev) => {
       if (onEvent) onEvent(ev);
@@ -232,7 +269,7 @@ export async function runChangeDag(changeId, opts = {}) {
       const prevReason = prevTask?.reason || 'recovered_from_previous_run';
       const taskDef = tasksDoc.tasks.find((x) => x.id === tid);
       const iterLimit = taskDef?.maxIterations ?? maxIterations;
-      const countsAgainstBudget = /^(?:integration_test_failed|timeout_|invalid_red_report:|harness_produced_no_commits)/.test(prevReason);
+      const countsAgainstBudget = /^integration_test_failed/.test(prevReason);
       if (countsAgainstBudget && (prevTask?.iterations || 0) >= iterLimit) {
         emit(appendEvent(repoRoot, slug, {
           runId,
@@ -369,7 +406,8 @@ export async function runChangeDag(changeId, opts = {}) {
         }
 
         // Scope guard on worktree diff
-        const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, task.scope);
+        const scopeIgnore = intWt.inPlace ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/'] : [];
+        const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, task.scope, { ignorePrefixes: scopeIgnore });
         if (!scopeCheck.ok) {
           const preview = scopeCheck.violations.slice(0, 5);
           const more = scopeCheck.violations.length > 5 ? ` (+${scopeCheck.violations.length - 5} more)` : '';
@@ -502,7 +540,11 @@ export async function runChangeDag(changeId, opts = {}) {
                 });
                 if (!intTest.report.passed) {
                   // Revert the failing merge on the integration branch (no rebase) and verify revert succeeded
-                  const revertOut = git(['revert', '-m', '1', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
+                  let revertOut = git(['revert', '-m', '1', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
+                  if (revertOut === null) {
+                    git(['revert', '--abort'], intWt.worktreePath, { allowFail: true });
+                    revertOut = git(['revert', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
+                  }
                   if (revertOut === null) {
                     git(['revert', '--abort'], intWt.worktreePath, { allowFail: true });
                     emit(appendEvent(repoRoot, slug, {
@@ -516,17 +558,39 @@ export async function runChangeDag(changeId, opts = {}) {
                     }));
                   } else {
                     const revertCommit = (git(['rev-parse', 'HEAD'], intWt.worktreePath, { allowFail: true }) || '').trim();
+                    const intFailReason = `integration_test_failed:exit_${intTest.exitCode}`;
                     emit(appendEvent(repoRoot, slug, {
                       runId,
                       type: 'task.interrupted',
                       taskId: task.id,
                       payload: {
-                        reason: `integration_test_failed:exit_${intTest.exitCode}`,
+                        reason: intFailReason,
                         revertedMerge: merged.mergeCommit,
                         revertCommit: revertCommit || null,
                       },
                     }));
-                    pauseReason = 'integration_test_failed';
+                    if (mode === 'goal') {
+                      const prevAttempt = retryCounts.get(task.id) || 0;
+                      const iterLimit = task.maxIterations ?? maxIterations;
+                      if (prevAttempt + 1 < iterLimit) {
+                        retryCounts.set(task.id, prevAttempt + 1);
+                        emit(appendEvent(repoRoot, slug, {
+                          runId,
+                          type: 'task.requeued',
+                          taskId: task.id,
+                          payload: { reason: intFailReason },
+                        }));
+                      } else {
+                        emit(appendEvent(repoRoot, slug, {
+                          runId,
+                          type: 'blocked',
+                          taskId: task.id,
+                          payload: { reason: `max_iterations_exhausted:${prevAttempt + 1} (${intFailReason})` },
+                        }));
+                      }
+                    } else {
+                      pauseReason = 'integration_test_failed';
+                    }
                   }
                 }
               }
@@ -591,7 +655,8 @@ export async function runChangeDag(changeId, opts = {}) {
         if (wt) {
           if (wt.sharedIntegration) {
             git(['checkout', '-f', '-q', intWt.branch], intWt.worktreePath, { allowFail: true });
-            for (const rel of getDirtyWorktreePaths(intWt.worktreePath)) {
+            const inPlaceIgnore = intWt.inPlace ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/'] : [];
+            for (const rel of getDirtyWorktreePaths(intWt.worktreePath, { ignorePrefixes: inPlaceIgnore })) {
               try { fs.rmSync(path.join(intWt.worktreePath, rel), { recursive: true, force: true }); } catch { /* ignore */ }
             }
             if (!preserveTaskBranch && wt.branch) {
@@ -733,7 +798,7 @@ export async function runChangeDag(changeId, opts = {}) {
     const prevRunFailedFinalInt = lastRunTerminal?.type === 'run.paused' && lastRunTerminal?.payload?.reason === 'final_integration_test_failed';
 
     if (!isPaused && preAllDone && effectiveIntegrationEvery > 0 && ((mergedCount > 0 && mergedCount % effectiveIntegrationEvery !== 0) || prevRunFailedFinalInt)) {
-      const finalIntTest = await runTrustedTestInWorktree({
+      let finalIntTest = await runTrustedTestInWorktree({
         repoRoot,
         worktreePath: intWt.worktreePath,
         baseRef: effectiveBaseRef,
@@ -745,6 +810,46 @@ export async function runChangeDag(changeId, opts = {}) {
         commandOverride: testCommandOverride,
         requireClean: true,
       });
+      if (!finalIntTest.report.passed && mode === 'goal' && typeof executor === 'function' && !signal?.aborted) {
+        try {
+          await Promise.resolve(executor({
+            task: {
+              id: 'final-integration-fix',
+              title: 'Self-heal final integration test failure',
+              ac: [],
+              files: impactPaths,
+              verify: '',
+              dependsOn: [],
+            },
+            slug,
+            runId,
+            workerId: 'worker-self-heal',
+            worktreePath: intWt.worktreePath,
+            baseSha: git(['rev-parse', 'HEAD'], intWt.worktreePath, { allowFail: true })?.trim() || '',
+            specSlice: [],
+            dependencySummary: [],
+            feedback: `Final integration test failed (exit ${finalIntTest.exitCode}). Fix the failing integration tests without weakening assertions or editing openspec/.`,
+            signal,
+          }));
+          const dirtyInt = (git(['status', '--porcelain'], intWt.worktreePath, { allowFail: true }) || '').trim();
+          if (dirtyInt) {
+            git(['add', '-u'], intWt.worktreePath, { allowFail: true });
+            git(['commit', '-m', `fix(${slug}): self-heal final integration test failure`], intWt.worktreePath, { allowFail: true });
+          }
+          finalIntTest = await runTrustedTestInWorktree({
+            repoRoot,
+            worktreePath: intWt.worktreePath,
+            baseRef: effectiveBaseRef,
+            taskId: 'final-integration-retry',
+            runId,
+            lockDir,
+            testSlotCapacity: effectiveTestSlots,
+            signal,
+            commandOverride: testCommandOverride,
+            requireClean: true,
+          });
+        } catch { /* fall through to pause */ }
+      }
       if (!finalIntTest.report.passed) {
         integrationFailed = true;
         isPaused = true;

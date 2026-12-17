@@ -130,7 +130,7 @@ export function validateImpactEnvelope(paths, { repoRoot = null, policy = null, 
         // Allow nested new subdirectories under an existing top-level directory (e.g. docs/milestones/x.md)
         // or dot-directories (e.g. .github/workflows/ci.yml), while catching typos at the top level.
         const topSeg = staticPrefix.split('/')[0];
-        if (!topSeg.startsWith('.') && !hasExistingAncestorDir(repoRoot, fullPrefix)) {
+        if (staticPrefix.includes('/') && !topSeg.startsWith('.') && !hasExistingAncestorDir(repoRoot, fullPrefix)) {
           errors.push(`Impact path '${p}' does not reside under an existing parent directory`);
         }
       }

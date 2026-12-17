@@ -134,15 +134,69 @@ export function initRepo(opts = {}) {
     ensureRemoteLabels(repoRoot);
   } catch { /* ignore */ }
 
-  // Always ensure .asdlc/ and .sdd/ runtime artifacts are gitignored (even when --no-graph)
+  // Always ensure .asdlc/, .sdd/ runtime artifacts, and mainstream language build/dependency ignores are in .gitignore
   const giPath = path.join(repoRoot, '.gitignore');
   const giCur = exists(giPath) ? readText(giPath) : '';
-  const sddIgnores = ['.asdlc/', '.sdd/**/runner-events.jsonl', '.sdd/**/dag-state.json', '.sdd/**/runs/'];
-  const missingIgnores = sddIgnores.filter((line) => !giCur.split(/\r?\n/).some((l) => l.trim() === line));
+  const standardIgnores = [
+    // Agentic SDLC runtime artifacts
+    '.asdlc/',
+    '.sdd/**/runner-events.jsonl',
+    '.sdd/**/dag-state.json',
+    '.sdd/**/runs/',
+    // Node.js / TypeScript / Frontend
+    'node_modules/',
+    'dist/',
+    'build/',
+    'out/',
+    '.next/',
+    '.nuxt/',
+    '.vite/',
+    '.vitest/',
+    '.turbo/',
+    'coverage/',
+    '*.tsbuildinfo',
+    // Python
+    '__pycache__/',
+    '*.py[cod]',
+    '.venv/',
+    'venv/',
+    '.pytest_cache/',
+    '.mypy_cache/',
+    '.ruff_cache/',
+    '*.egg-info/',
+    // Java / Kotlin (Maven / Gradle)
+    'target/',
+    '.gradle/',
+    '*.class',
+    // .NET / Go / C / C++ binaries
+    'bin/',
+    'obj/',
+    '*.exe',
+    '*.dll',
+    '*.so',
+    '*.dylib',
+    // Secrets, logs, OS & IDE
+    '.env',
+    '.env.*.local',
+    '*.log',
+    '.DS_Store',
+    'Thumbs.db',
+    '.idea/',
+  ];
+  const existingIgnoreSet = new Set(
+    giCur
+      .split(/\r?\n/)
+      .map((l) => l.trim().replace(/^\/+|\/+$/g, ''))
+      .filter(Boolean)
+  );
+  const missingIgnores = standardIgnores.filter((line) => {
+    const norm = line.trim().replace(/^\/+|\/+$/g, '');
+    return !existingIgnoreSet.has(norm);
+  });
   if (missingIgnores.length > 0) {
     const prefix = giCur.trimEnd();
     writeText(giPath, `${prefix ? `${prefix}\n` : ''}${missingIgnores.join('\n')}\n`);
-    log.ok('added .asdlc/ and .sdd/ runtime artifacts to .gitignore');
+    log.ok(`added ${missingIgnores.length} runtime & build ignore rule(s) to .gitignore`);
   }
 
   // 4) graphify: deterministic code-only AST navigation & topology graph (no LLM key), bound to HEAD.

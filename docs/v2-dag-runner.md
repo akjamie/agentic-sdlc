@@ -1,16 +1,22 @@
-# V2 Local DAG Runner Guide (`v2.0.0-alpha.4`)
+# V2 Local DAG Runner Guide (`v2.0.0`)
 
-This guide covers the **M0–M4** capabilities of the V2 Local DAG Runner plus the standalone `asdlc new` planning flow on the `v2` branch. All existing V1 workflows remain fully backward-compatible when `tasks.yaml` is not present.
+This guide covers the **V2 Local DAG Runner** (`asdlc apply` / `asdlc go`) and standalone `asdlc new` planning flow in `@akjamie/agentic-sdlc@2.0.0`. All existing V1 IDE Skills workflows remain fully backward-compatible when `--guard-only --agent` is used or `tasks.yaml` is absent.
 
 ---
 
 ## 1. Configure `runner.mode`, Harness & Models
 
-### Execution Pace (`runner.mode`)
+### Execution Pace (`runner.mode`: `guided` vs `goal`)
 `runner.mode` controls execution pace (`guided` vs `goal`) independently of `workflow_mode` (`supervised` | `spec-first` | `auto`):
 
-- **`guided`** *(default)*: Enforced for `L2`/`L3`, low confidence, and `mandatory_human_review`; `runner.mode` is recorded in the ledger and validated against the risk matrix. In guided mode the runner pauses at wave boundaries and before independent review (see §5).
-- **`goal`**: Allowed **only** on `L0`/`L1` changes with non-low confidence and no `mandatory_human_review`. A mid-run risk/diff assessment can escalate a goal run into a guided pause (see §5).
+| Feature | `guided` *(Default · Checkpoint Pace)* | `goal` *(Hands-Off Long-Running)* |
+| :--- | :--- | :--- |
+| **Eligibility** | All levels (`L0`–`L3`), low confidence, `mandatory_human_review` | `L0`/`L1` with non-low confidence and no `mandatory_human_review` |
+| **Checkpoints** | Pauses after each wave and before independent AI review | Runs continuously (`DAG -> Review -> Verify -> Auto-PR`) |
+| **Integration Test Failure** | Reverts merge & pauses (`integration_test_failed`) | **Recursive Self-Improve**: reverts merge, auto-requeues with failure context, and self-heals within `maxIterations` (plus 1 final-integration self-heal round) |
+| **Pre-PR Verify Failure** | Fails closed immediately | Retries once (transient jitter), then invokes impl harness to self-heal + re-review before retrying PR |
+| **PR Creation & Missing Remote** | Manual `asdlc pr` (or `--auto-pr`) | Automatic PR creation (`--no-auto-pr` to disable); auto-creates private GitHub repo via `gh` (`--org` supported) if `origin` is missing |
+| **PR Comment Loop (`--from-pr`)** | Prints triage list for IDE Agent / human | Auto-fixes `actionable` / `suggestion` / AI review comments, re-verifies, pushes & resolves threads |
 
 Set globally in `~/.asdlc/config.yaml`:
 
@@ -20,9 +26,13 @@ asdlc config get runner.mode
 ```
 
 Precedence order:
-`--runner-mode` (CLI override) > `ASDLC_RUNNER_MODE` (Env) > `.sdlc/policy.yaml` (`runner.mode`) > `~/.asdlc/config.yaml` (`runner.mode`) > `guided`.
+`--runner-mode` (CLI override) > `ASDLC_RUNNER_MODE` (Env) > `.asdlc/policy.yaml` (`runner.mode`) > `~/.asdlc/config.yaml` (`runner.mode`) > `guided`.
 
-> **V1 vs V2 routing:** Setting `--runner-mode`, `ASDLC_RUNNER_MODE`, or `.sdlc/policy.yaml` `runner.mode` explicitly requires V2 DAG execution (failing with `TASKS_YAML_INVALID` if `proposal.md` lacks a fenced `## Impact` YAML `paths:` block). Global `~/.asdlc/config.yaml` `runner.mode` sets the default pace without breaking legacy V1 changes.
+> **V1 vs V2 routing:** Setting `--runner-mode`, `ASDLC_RUNNER_MODE`, or `.asdlc/policy.yaml` `runner.mode` explicitly requires V2 DAG execution (failing with `TASKS_YAML_INVALID` if `proposal.md` lacks a fenced `## Impact` YAML `paths:` block). Global `~/.asdlc/config.yaml` `runner.mode` sets the default pace without breaking legacy V1 changes.
+
+### Workspace Modes (`worktree` vs `--in-place`)
+- **Isolated Worktrees (default)**: Tasks execute in `.asdlc/worktrees/<change>/<task>` and merge onto `asdlc/int/<change>/<runId>` via `git merge --no-ff`. Supports `--concurrency > 1`.
+- **In-Place (`--in-place`, CLI only)**: Executes serial tasks (`concurrency=1`) directly on the integration branch in the repository root so editors and local dev servers see live file updates immediately.
 
 ### Harness & Model Resolution
 - **`runner.harness`** defaults to `opencode` (`agy | claude | codex | opencode`).
@@ -90,9 +100,29 @@ tasks:
 
 2. **Pre-implementation Guard & Runner Options**:
    ```bash
+   asdlc go <ID> --in-place                     # Goal-mode shortcut in repo root
    asdlc apply <ID> --concurrency 2 --runner-mode guided
+   asdlc go <ID> --from-pr 1                    # Hands-off fix loop for PR review comments
    ```
-   `asdlc apply` validates `runner.mode` against the change's effective risk level, confidence, and `mandatory_human_review`.
+   `asdlc apply` / `asdlc go` validates `runner.mode` against the change's effective risk level, confidence, and `mandatory_human_review` (and preserves Single-PR topology if a change escalated `L1 -> L2` during implementation with `escalatedInImpl: true`).
+
+   **TUI Output Example (Compact by Default, `--verbose` for Full Tables):**
+   ```text
+     ▄▀█ █▀ █▀▄ █   █▀▀
+     █▀█ ▄█ █▄▀ █▄▄ █▄▄  Agentic Engineering Engine
+
+     guandan · L1 · mode: goal · impl: opencode (deepseek-v4.1-flash) · review: agy (gemini-4-hydrogen)
+     13 tasks · 13 pending
+     ────────────────────────────────────────────────────────────────
+   ▸ [T4] Deck, card identity, and seeded deal (AC9, AC10, AC11)
+     ✓ agent finished in 53.4s (2 commit(s)) · verifying tests...
+     ✓ TDD red -> green -> merged [1/13 done]
+
+   ▸ [Review] agy (gemini-4-hydrogen)
+   ✓ All 13 task(s) completed (1.1s) · review: APPROVE (fixRounds=0)
+   ✓ verify passed (20/22 checks, 2 skipped) · human-gate: auto-merge DENIED
+   ✓ Implementation PR automatically created: https://github.com/org/repo/pull/1
+   ```
 
 3. **Inspect DAG State & Ledger**:
    ```bash

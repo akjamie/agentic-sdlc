@@ -116,6 +116,31 @@ export function generateTasksYamlFromSpecs(repoRoot, slug) {
     idx += 1;
   }
 
+  // Enforce a real DAG topology when multiple tasks share the workspace:
+  // - A foundation/scaffold task runs first (no dependsOn).
+  // - Domain implementation tasks depend on the foundation task.
+  // - Verification/property/integration/e2e tasks depend on all implementation tasks.
+  if (tasks.length > 1) {
+    const FOUNDATION_RE = /\b(?:scaffold|setup|boundary|package|workspace|bootstrap|foundation|init|core|model|schema|deck|config)\b/i;
+    const VERIFICATION_RE = /\b(?:property|oracle|self-play|e2e|integration|contract|end-to-end|benchmark|smoke|regression)\b/i;
+    const foundationTask = tasks.find((t) => FOUNDATION_RE.test(t.title)) || tasks[0];
+    const implIds = [];
+    for (const t of tasks) {
+      if (t.id === foundationTask.id) {
+        implIds.push(t.id);
+        continue;
+      }
+      if (VERIFICATION_RE.test(t.title)) continue;
+      t.dependsOn = [foundationTask.id];
+      implIds.push(t.id);
+    }
+    for (const t of tasks) {
+      if (t.id !== foundationTask.id && VERIFICATION_RE.test(t.title)) {
+        t.dependsOn = implIds.length > 0 ? [...implIds] : [foundationTask.id];
+      }
+    }
+  }
+
   const doc = { version: 1, tasks };
   const dagCheck = validateTasksDag(doc, { specAcs: allAcs, impactPaths: envelope });
   if (!dagCheck.ok) {

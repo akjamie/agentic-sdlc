@@ -60,12 +60,13 @@ export function runTests(changeId, opts = {}) {
   }
 
   if (!opts.json && !opts.silent) {
-    log.info(`=== Running Acceptance Tests for ${slug} ===`);
-    log.info(`Mapped ACs: ${allAcs.length} across ${uniqueTestPaths.length} test file(s):`);
-    for (const ac of allAcs) {
-      log.info(`  • [${ac.id}] ${ac.text} -> ${ac.testPath}`);
+    log.step(`running acceptance tests for ${slug} (${allAcs.length} ACs across ${uniqueTestPaths.length} file(s))...`);
+    if (opts.verbose) {
+      for (const ac of allAcs) {
+        log.info(`  • [${ac.id}] ${ac.text} -> ${ac.testPath}`);
+      }
+      log.info('');
     }
-    log.info('');
   }
 
   const testCfg = path.join(openspecDir(repoRoot), 'config.yaml');
@@ -79,10 +80,12 @@ export function runTests(changeId, opts = {}) {
 
   const runnerCmd = opts.runner ?? configuredRunner ?? detectTestRunner(repoRoot, uniqueTestPaths);
 
+  const startMs = Date.now();
   const res = runShell(runnerCmd, repoRoot, {
-    env: { NODE_TEST_CONTEXT: undefined },
+    env: { NODE_TEST_CONTEXT: undefined, CI: 'true' },
     stdio: 'pipe',
   });
+  const elapsedSec = ((Date.now() - startMs) / 1000).toFixed(1);
   const passed = res.status === 0;
 
   if (opts.silent) {
@@ -108,13 +111,15 @@ export function runTests(changeId, opts = {}) {
     };
     process.stdout.write(JSON.stringify(output, null, 2) + '\n');
   } else {
-    if (res.stdout) process.stdout.write(res.stdout);
-    if (res.stderr) process.stderr.write(res.stderr);
+    if (!passed || opts.verbose) {
+      if (res.stdout) process.stdout.write(res.stdout);
+      if (res.stderr) process.stderr.write(res.stderr);
+    }
 
     if (passed) {
-      log.ok(`✓ all acceptance tests passed (${allAcs.length} ACs, ${uniqueTestPaths.length} files)`);
+      log.ok(`all acceptance tests passed (${allAcs.length} ACs, ${uniqueTestPaths.length} files, ${elapsedSec}s)`);
     } else {
-      log.error(`✗ acceptance test run failed (exit code ${res.status})`);
+      log.error(`acceptance test run failed (exit code ${res.status})`);
     }
   }
 
@@ -175,13 +180,29 @@ export function detectTestRunner(repoRoot, uniqueTestPaths = []) {
   const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
   const testScript = String(pkg.scripts?.test || '');
 
+  const hasWorkspaceVitest = ['packages', 'apps'].some((wsRoot) => {
+    const wsDir = path.join(repoRoot, wsRoot);
+    if (!exists(wsDir)) return false;
+    try {
+      return fs.readdirSync(wsDir, { withFileTypes: true }).some((ent) => {
+        if (!ent.isDirectory()) return false;
+        const sub = path.join(wsDir, ent.name);
+        return ['vitest.config.ts', 'vitest.config.js', 'vitest.config.mts', 'vitest.config.mjs']
+          .some((f) => exists(path.join(sub, f)));
+      });
+    } catch { return false; }
+  });
+
   const hasVitest = Boolean(
     deps.vitest ||
     /\bvitest\b/.test(testScript) ||
-    ['vitest.config.ts', 'vitest.config.js', 'vitest.config.mts', 'vitest.config.mjs'].some((f) => exists(path.join(repoRoot, f)))
+    ['vitest.config.ts', 'vitest.config.js', 'vitest.config.mts', 'vitest.config.mjs'].some((f) => exists(path.join(repoRoot, f))) ||
+    exists(path.join(repoRoot, 'node_modules', '.bin', 'vitest')) ||
+    exists(path.join(repoRoot, 'node_modules', '.bin', 'vitest.cmd')) ||
+    hasWorkspaceVitest
   );
   if (hasVitest) {
-    return `npx vitest run ${quotedPaths}`;
+    return `npx --no-install vitest run ${quotedPaths}`;
   }
 
   const hasJest = Boolean(
@@ -209,6 +230,7 @@ export function register(program) {
     .command('test <changeId>')
     .description('run acceptance tests mapped from change specs (TDD & CI gate)')
     .option('--json', 'output structured JSON report for CI consumption')
+    .option('--verbose', 'print full AC mappings and raw runner output even on pass')
     .option('--runner <command>', 'custom test runner command')
     .option('--repo-root <path>')
     .action((changeId, opts) => {

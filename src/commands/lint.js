@@ -5,7 +5,8 @@ import { requireRepo, toChangeSlug, readLintConfig, jsonOut } from '../lib/cliut
 import { lintSpecText, countBlockers } from '../lib/speclint.js';
 import { assess } from '../assess/index.js';
 import { resolveWorkflowMode } from '../lib/config.js';
-import { log, dim } from '../lib/log.js';
+import { log } from '../lib/log.js';
+import { printGateReport } from '../lib/tui.js';
 import { recordEvent, getChangeIteration, writeGitHubStepSummary } from '../lib/telemetry.js';
 import { generateTasksFromSpecs, parseSpecAcceptanceCriteria } from '../lib/tasks-gen.js';
 import { loadPolicy } from '../lib/policy.js';
@@ -67,7 +68,7 @@ export function hasUnresolvedClarifications(text) {
   return Boolean(body) && !/^\(?\s*none\s*\)?\.?$/i.test(body);
 }
 
-function finish(results, { json, quiet, changeId, repoRoot, startTime, iteration, outResults }) {
+function finish(results, { json, quiet, verbose, changeId, repoRoot, startTime, iteration, outResults }) {
   if (Array.isArray(outResults)) {
     outResults.push(...results);
   }
@@ -125,19 +126,7 @@ ${tableRows}
     jsonOut({ changeId, pass: blockers.length === 0, results });
     return blockers.length ? 1 : 0;
   }
-  log.info('');
-  for (const r of results) {
-    const badge = { pass: 'PASS', fail: 'FAIL', warn: 'WARN', skip: 'SKIP' }[r.status] || String(r.status).toUpperCase();
-    log.plain(`  [${badge}] ${r.name}`);
-    if (r.detail) log.plain(`        ${dim(r.detail)}`);
-  }
-  log.info('');
-  if (blockers.length) {
-    log.plain(`lint failed: ${blockers.length} check(s)`);
-    return 1;
-  }
-  log.plain('lint passed');
-  return 0;
+  return printGateReport({ title: 'lint', results, verbose: Boolean(verbose) });
 }
 
 export function runLint(changeId, opts = {}) {
@@ -303,7 +292,7 @@ export function runLint(changeId, opts = {}) {
     }
   }
 
-  return finish(results, { json: opts.json, quiet: opts.quiet, changeId: slug, repoRoot, startTime, iteration, outResults: opts.outResults });
+  return finish(results, { json: opts.json, quiet: opts.quiet, verbose: opts.verbose, changeId: slug, repoRoot, startTime, iteration, outResults: opts.outResults });
 }
 
 export function register(program) {
@@ -314,6 +303,7 @@ export function register(program) {
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
     .option('--gen-tasks', 'auto-generate tasks.md from spec ACs if missing and lint passes')
     .option('--fix', 'auto-repair deterministic lint blockers using the configured planning harness')
+    .option('--verbose', 'print all checks instead of compact summary')
     .option('--json', 'stable JSON output for CI')
     .action(async (changeId, opts) => {
       const outResults = [];

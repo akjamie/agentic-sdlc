@@ -45,6 +45,15 @@ function detectGreenfieldAllowlistedTest(worktreePath) {
         return 'npm test';
       }
     } catch { /* ignore invalid json */ }
+  }
+  const hasVitestConfig = ['vitest.config.ts', 'vitest.config.mts', 'vitest.config.js', 'vitest.config.mjs']
+    .some((f) => fs.existsSync(path.join(worktreePath, f)));
+  const hasVitestBin = fs.existsSync(path.join(worktreePath, 'node_modules', '.bin', 'vitest'))
+    || fs.existsSync(path.join(worktreePath, 'node_modules', '.bin', 'vitest.cmd'));
+  if (hasVitestConfig || hasVitestBin) {
+    return 'npx --no-install vitest run';
+  }
+  if (fs.existsSync(pkgPath)) {
     return 'node --test';
   }
   const hasTestDir = fs.existsSync(path.join(worktreePath, 'test')) || fs.existsSync(path.join(worktreePath, 'tests'));
@@ -58,6 +67,9 @@ function detectGreenfieldAllowlistedTest(worktreePath) {
       for (const ent of fs.readdirSync(wsDir, { withFileTypes: true })) {
         if (!ent.isDirectory()) continue;
         const sub = path.join(wsDir, ent.name);
+        if (['vitest.config.ts', 'vitest.config.mts', 'vitest.config.js', 'vitest.config.mjs'].some((f) => fs.existsSync(path.join(sub, f)))) {
+          return 'npx --no-install vitest run';
+        }
         if (fs.existsSync(path.join(sub, 'package.json')) || fs.existsSync(path.join(sub, 'test')) || fs.existsSync(path.join(sub, 'tests'))) {
           return 'node --test';
         }
@@ -260,11 +272,14 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
 
   // Unstructured output: reject missing structured report unless policy explicitly allows exit-code-only
   const combinedText = `${out}\n${err}`;
-  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(combinedText) || ENV_SPAWN_RE.test(combinedText);
+  const isMissingTargetImport = /(?:ERR_MODULE_NOT_FOUND|Cannot find module|Failed to resolve import|Failed to load url|TS2307)/i.test(combinedText);
+  const hasHardSyntaxOrPermErr = /\b(?:SyntaxError|EACCES)\b/.test(combinedText) || /\bspawn\b.*\bENOENT\b/i.test(combinedText);
+  const hasCompileOrEnvErr = (COMPILE_OR_ENV_RE.test(combinedText) || ENV_SPAWN_RE.test(combinedText))
+    && !(allowUnstructured && exitCode !== 0 && isMissingTargetImport && !hasHardSyntaxOrPermErr);
   const passed = Boolean(allowUnstructured && exitCode === 0 && !hasCompileOrEnvErr);
   const isUnstructuredAssertionRed = Boolean(
     allowUnstructured && exitCode !== 0 && !hasCompileOrEnvErr
-    && /(?:AssertionError|FAIL(?:ED)?\b|BUILD FAILED|expected\b.*\bto\b|Failures:\s*[1-9]|\d+\s+failed)/i.test(combinedText)
+    && (isMissingTargetImport || /(?:AssertionError|FAIL(?:ED)?\b|BUILD FAILED|expected\b.*\bto\b|Failures:\s*[1-9]|\d+\s+failed)/i.test(combinedText))
   );
   return {
     format: 'unstructured',
@@ -345,13 +360,18 @@ function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
  * Tracked/staged changes are always flagged; untracked files are flagged only when
  * they are source or test files outside dependency/build/cache directories.
  */
-export function getDirtyWorktreePaths(worktreePath) {
+export function getDirtyWorktreePaths(worktreePath, { ignorePrefixes = [] } = {}) {
   const raw = git(['status', '--porcelain'], worktreePath, { allowFail: true }) ?? '';
   const dirty = [];
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
-    const code = line.slice(0, 2);
-    const filePath = line.slice(3).trim().replace(/^"(.*)"$/, '$1').replace(/\\/g, '/');
+    // git() trims stdout, so the first line's leading status space may be stripped (e.g. "M path" instead of " M path")
+    const m = line.match(/^([ MARCUD?!]{1,2})\s+(.*)$/);
+    const code = m ? m[1].trim() : line.slice(0, 2).trim();
+    const filePath = (m ? m[2] : line.slice(3)).trim().replace(/^"(.*)"$/, '$1').replace(/\\/g, '/');
+    if (ignorePrefixes.some((p) => filePath === p.replace(/\/$/, '') || filePath.startsWith(p))) {
+      continue;
+    }
     if (code === '??') {
       if (IGNORED_UNTRACKED_DIRS_RE.test(filePath)) continue;
       if (filePath.endsWith('/')) {
@@ -366,8 +386,8 @@ export function getDirtyWorktreePaths(worktreePath) {
   return dirty;
 }
 
-export function isWorktreeClean(worktreePath) {
-  return getDirtyWorktreePaths(worktreePath).length === 0;
+export function isWorktreeClean(worktreePath, opts = {}) {
+  return getDirtyWorktreePaths(worktreePath, opts).length === 0;
 }
 
 /**
@@ -387,8 +407,9 @@ export async function runTrustedTestInWorktree({
   commandOverride = null,
   allowUnstructured = null,
   requireClean = false,
+  ignorePrefixes = [],
 }) {
-  if (requireClean && !isWorktreeClean(worktreePath)) {
+  if (requireClean && !isWorktreeClean(worktreePath, { ignorePrefixes })) {
     fail(`Worktree '${worktreePath}' has uncommitted or untracked changes; trusted test must run on a clean committed tree`, {
       code: 'DIRTY_WORKTREE',
     });
@@ -410,7 +431,7 @@ export async function runTrustedTestInWorktree({
   try {
     const res = await spawnSupervised(command, {
       cwd: worktreePath,
-      env: { ASDLC_TASK_ID: taskId, NODE_TEST_CONTEXT: undefined },
+      env: { ASDLC_TASK_ID: taskId, NODE_TEST_CONTEXT: undefined, CI: 'true' },
       timeoutMs,
       signal,
     });

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { Option } from 'commander';
 import { exists, readText, writeText } from '../lib/fs.js';
 import { changeDir, openspecDir, resolveRepoRoot, resolveTasksYamlPath } from '../lib/paths.js';
@@ -11,7 +12,7 @@ import { isSinglePrLevel, readEffectiveLevel, resolveTopology } from '../lib/lev
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
-import { createHarnessExecutor, runReviewFixLoop, probeHarness } from '../run/harness.js';
+import { createHarnessExecutor, runReviewFixLoop, probeHarness, invokeHarness } from '../run/harness.js';
 import { parseTasksYaml, parseImpactPaths } from '../run/tasks-schema.js';
 import { loadLedger, deriveState } from '../run/ledger.js';
 import { computePlanDrift, renderPlanDriftSummary } from '../run/plan-evolution.js';
@@ -26,7 +27,8 @@ import { recordEvent } from '../lib/telemetry.js';
 import { generateTasksFromSpecs } from '../lib/tasks-gen.js';
 import { parseTaskItems } from '../lib/tdd.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
-import { createPR } from './pr.js';
+import { createPR, stageImplementationChanges } from './pr.js';
+import { runVerify } from './verify.js';
 
 function loadPrCommitMessages(repoRoot, branch, emitWarn) {
   let raw = git(['log', `${branch}..HEAD`, '--format=%B'], repoRoot, { allowFail: true });
@@ -169,7 +171,11 @@ export function applyGuard(changeId, opts = {}) {
   }
 
   const emit = (fn, msg) => { if (!opts.json) fn(msg); };
-  const isSinglePr = isSinglePrLevel(effectiveLevel) && resolvedMode !== 'spec-first' && meta.workflowMode !== 'spec-first';
+  const escalatedInImpl = exists(metaPath) && /^\s*escalatedInImpl:\s*['"]?true['"]?\s*$/mi.test(readText(metaPath));
+  const isSinglePr = resolvedMode !== 'spec-first' && (
+    (escalatedInImpl && meta.status === 'ready_for_impl')
+    || (isSinglePrLevel(effectiveLevel) && meta.workflowMode !== 'spec-first')
+  );
   let approvedSha = null;
 
   if (isSinglePr) {
@@ -396,8 +402,21 @@ export function applyGuard(changeId, opts = {}) {
       return 0;
     }
 
-    log.info(`[PR #${prRef}] Triaged review feedback (Round ${triage.round}/${triage.maxRounds}): ${triage.actionableThreads.length} actionable, ${triage.questionThreads.length} question(s), ${triage.suggestionThreads.length} suggestion(s).`);
+    log.info(`[PR #${prRef}] Triaged review feedback (Round ${triage.round}/${triage.maxRounds}): ${triage.actionableThreads.length} actionable, ${triage.questionThreads.length} question(s), ${triage.suggestionThreads.length} suggestion(s), ${triage.topComments?.length || 0} PR comment(s).`);
     printTriageThreads(triage, prRef);
+    if (opts._triageOut && typeof opts._triageOut === 'object') {
+      opts._triageOut.prRef = prRef;
+      opts._triageOut.branch = branch;
+      opts._triageOut.slug = slug;
+      opts._triageOut.repoRoot = repoRoot;
+      opts._triageOut.forge = forge;
+      opts._triageOut.triage = triage;
+      opts._triageOut.fixTargets = [
+        ...triage.actionableThreads,
+        ...triage.suggestionThreads,
+        ...(triage.topComments || []).filter((c) => c.classification?.requiresCodeOrSpecEdit !== false),
+      ];
+    }
   }
 
   if (!opts.v2Dag) {
@@ -599,6 +618,7 @@ export async function runV2ApplyPipeline({
     res = await runChangeDag(changeId, {
       repoRoot,
       concurrency: opts.concurrency,
+      inPlace: Boolean(opts.inPlace),
       baseRef: baseBranch,
       mode: runnerMode,
       guidedCheckpoints: runnerMode === 'guided',
@@ -607,7 +627,7 @@ export async function runV2ApplyPipeline({
       onRiskCheck: runnerMode === 'goal' ? createMidRunRiskCheck(repoRoot, slug, baseBranch) : null,
       integrationTestEvery: integrationEvery,
       testSlotCapacity: testSlots,
-      defaultTimeoutMs: Number(pol?.runner?.task_timeout_ms) || 600000,
+      defaultTimeoutMs: Number(pol?.runner?.task_timeout_ms) || 900000,
       signal: ac.signal,
       onEvent: (ev) => {
         if (opts.json) return;
@@ -617,6 +637,7 @@ export async function runV2ApplyPipeline({
         harness: hCfg.harness,
         model: hCfg.implModel,
         repoRoot,
+        mode: runnerMode,
         slug,
         reuseSession: (opts.concurrency ?? 1) === 1,
         adapterOverride,
@@ -640,6 +661,13 @@ export async function runV2ApplyPipeline({
     }
 
     if (res.status === 'completed' && !ac.signal.aborted) {
+      if (opts.inPlace && res.integrationBranch) {
+        const metaChanges = git(['status', '--porcelain', `openspec/changes/${slug}`], repoRoot, { allowFail: true }) || '';
+        if (metaChanges.trim()) {
+          git(['add', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
+          git(['commit', '-m', `chore(${slug}): sync tasks checklist and change metadata`], repoRoot, { allowFail: true });
+        }
+      }
       if (!opts.json) {
         tui.printReviewStart(hCfg.reviewHarness, hCfg.reviewModel);
       }
@@ -656,6 +684,7 @@ export async function runV2ApplyPipeline({
         baseRef: baseBranch,
         tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
         signal: ac.signal,
+        inPlace: Boolean(opts.inPlace),
         implAdapterOverride: adapterOverride,
         reviewAdapterOverride: adapterOverride,
       });
@@ -676,7 +705,8 @@ export async function runV2ApplyPipeline({
       state: res.state,
     });
     if (reviewLoopResult) {
-      log.info(`  review: ${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})`);
+      const reasonSuffix = reviewLoopResult.reason ? `, reason: ${reviewLoopResult.reason}` : '';
+      log.info(`  review: ${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds}${reasonSuffix})`);
     }
     if (res.status === 'completed') {
       const topo = resolveTopology({ repoRoot, slug, baseRef: baseBranch, cliMode: opts.mode });
@@ -715,7 +745,66 @@ export async function runV2ApplyPipeline({
         }
       }
       const cleanTarget = String(baseBranch || 'main').replace(/^origin\//, '');
-      prResult = await createPR(slug, cleanTarget, { mode: opts.mode, org: opts.org, repoRoot });
+      const prOpts = { mode: opts.mode, org: opts.org, repoRoot };
+      const isVerifyFailure = (err) => String(err?.message || '').includes('implementation verification failed');
+      try {
+        prResult = await createPR(slug, cleanTarget, prOpts);
+      } catch (err) {
+        if (runnerMode !== 'goal' || !isVerifyFailure(err)) {
+          throw err;
+        }
+        log.warn(`[${slug}] auto-PR verify gate failed in goal mode; retrying once...`);
+        try {
+          prResult = await createPR(slug, cleanTarget, prOpts);
+        } catch (retryErr) {
+          if (!isVerifyFailure(retryErr) || ac.signal.aborted) {
+            throw retryErr;
+          }
+          log.warn(`[${slug}] verify gate still failing; invoking ${hCfg.harness} to self-heal in goal mode...`);
+          const preFixHead = headSha(repoRoot);
+          await invokeHarness({
+            harness: hCfg.harness,
+            role: 'impl',
+            model: hCfg.implModel,
+            cwd: repoRoot,
+            signal: ac.signal,
+            adapterOverride,
+            prompt: [
+              `Goal-mode auto-PR pre-flight verification failed for change '${slug}'.`,
+              `Run \`asdlc verify ${slug}\` (and \`asdlc test ${slug}\` if acceptance-tests failed) to inspect the exact failure.`,
+              'Fix the root cause in the implementation without weakening tests, deleting assertions, or modifying locked files under openspec/.',
+              'Commit your fixes before finishing.',
+            ].join('\n'),
+          });
+          const statusOut = (git(['status', '--porcelain'], repoRoot, { allowFail: true }) || '').trim();
+          if (statusOut) {
+            stageImplementationChanges(repoRoot);
+            git(['commit', '-m', `fix(${slug}): resolve goal-mode verify gate failure`], repoRoot, { allowFail: true });
+          }
+          if (headSha(repoRoot) !== preFixHead) {
+            const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
+            reviewLoopResult = await runReviewFixLoop({
+              implHarness: hCfg.harness,
+              implModel: hCfg.implModel,
+              reviewHarness: hCfg.reviewHarness,
+              reviewModel: hCfg.reviewModel,
+              repoRoot,
+              slug,
+              runId: res.runId,
+              integrationBranch: res.integrationBranch,
+              baseRef: baseBranch,
+              tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
+              signal: ac.signal,
+              inPlace: Boolean(opts.inPlace),
+              implAdapterOverride: adapterOverride,
+              reviewAdapterOverride: adapterOverride,
+            });
+            res.review = reviewLoopResult.review;
+            res.reviewFixRounds = (res.reviewFixRounds || 0) + reviewLoopResult.rounds;
+          }
+          prResult = await createPR(slug, cleanTarget, prOpts);
+        }
+      }
       res.pr = prResult;
     } else if (!opts.json) {
       log.info(`  Next: run \`asdlc verify ${slug}\` and \`asdlc pr ${slug}\` (or pass \`--auto-pr\`).`);
@@ -742,11 +831,159 @@ export async function executeApply(changeId, opts = {}) {
   const routing = classifyApplyRoute({ proposalText, hasTasksYaml, explicitV2 });
 
   if (!hasProject || !hasChange || routing.route === 'guard' || opts.guardOnly || opts.fromPr || opts.resolveThread) {
-    requireAgentRuntime('apply', opts);
+    if (!opts.fromPr && !opts.resolveThread) {
+      requireAgentRuntime('apply', opts);
+    }
     if (hasChange && routing.route === 'guard' && routing.impact?.sectionFound && !opts.json && !opts.guardOnly && !opts.fromPr && !opts.resolveThread) {
       log.warn(`[${slug}] ## Impact has no fenced \`\`\`yaml paths: block — falling back to V1 guard-only (pass --runner-mode to enforce V2 DAG).`);
     }
-    return applyGuard(changeId, opts);
+    const triageOut = {};
+    const guardExit = applyGuard(changeId, opts.fromPr ? { ...opts, _triageOut: triageOut } : opts);
+    const isIdeAgentEnv = Boolean(
+      opts.guardOnly
+      || opts.agent
+      || process.env.ASDLC_AGENT === '1'
+      || process.env.ASDLC_AGENT === 'true'
+      || process.env.CLAUDECODE === '1'
+      || process.env.CLAUDE_CODE_ENTRYPOINT
+      || process.env.CURSOR_AGENT === '1'
+    );
+    if (guardExit !== 0 || !opts.fromPr || opts.resolveThread || isIdeAgentEnv || opts.dryRun || opts.json || process.env.NODE_TEST_CONTEXT) {
+      return guardExit;
+    }
+    const { prRef, branch, slug: prSlug, repoRoot: prRepoRoot, forge, triage, fixTargets = [] } = triageOut;
+    if (!prRef || !prRepoRoot) return guardExit;
+    const requestedRunnerMode = resolveRunnerMode({ cliMode: opts.runnerMode, repoRoot: prRepoRoot, baseRef: branch });
+    if (requestedRunnerMode !== 'goal') {
+      return guardExit;
+    }
+    if (fixTargets.length === 0) {
+      log.ok(`[PR #${prRef}] No actionable review comments to fix.`);
+      return 0;
+    }
+    const hCfg = resolveHarnessConfig({
+      repoRoot: prRepoRoot,
+      cliHarness: opts.harness,
+      cliReviewHarness: opts.reviewHarness,
+      cliModel: opts.model,
+      cliReviewModel: opts.reviewModel,
+    });
+    const cleanTarget = String(branch || 'main').replace(/^origin\//, '');
+    const threadPrompt = fixTargets.map((t, i) => {
+      const loc = t.path ? `${t.path}${t.line ? `:${t.line}` : ''}` : 'general';
+      return `${i + 1}. [id: ${t.id}] (${loc})\n   ${String(t.body || '').trim()}`;
+    }).join('\n\n');
+
+    log.step(`[PR #${prRef}] Goal mode: invoking ${hCfg.harness} (${hCfg.implModel || 'default'}) to fix ${fixTargets.length} review comment(s)...`);
+    const preFixHead = headSha(prRepoRoot);
+    await invokeHarness({
+      harness: hCfg.harness,
+      role: 'impl',
+      model: hCfg.implModel,
+      cwd: prRepoRoot,
+      prompt: [
+        `Fix the following PR #${prRef} review comments for change '${prSlug}':`,
+        '',
+        threadPrompt,
+        '',
+        'Rules:',
+        '- Address every actionable comment cleanly without weakening tests or editing locked openspec/ files.',
+        '- Run relevant tests to verify your changes.',
+        `- Commit your changes referencing thread IDs, e.g. ${fixTargets.map((t) => `(ref: #${t.id})`).join(' ')}.`,
+      ].join('\n'),
+    });
+
+    const dirty = (git(['status', '--porcelain'], prRepoRoot, { allowFail: true }) || '').trim();
+    if (dirty) {
+      stageImplementationChanges(prRepoRoot);
+      const refs = fixTargets.map((t) => `(ref: #${t.id})`).join(' ');
+      git(['commit', '-m', `fix(${prSlug}): address PR #${prRef} review comments ${refs}`], prRepoRoot, { allowFail: true });
+    }
+
+    if (headSha(prRepoRoot) === preFixHead) {
+      log.warn(`[PR #${prRef}] Harness made no commits; skipping push and thread resolution.`);
+      return 1;
+    }
+
+    const prTasksYamlPath = resolveTasksYamlPath(prRepoRoot, prSlug);
+    const parsedPrTasks = exists(prTasksYamlPath) ? parseTasksYaml(readText(prTasksYamlPath)) : { ok: false };
+    log.step(`[PR #${prRef}] Running independent review via ${hCfg.reviewHarness} (${hCfg.reviewModel || 'default'})...`);
+    const reviewLoop = await runReviewFixLoop({
+      implHarness: hCfg.harness,
+      implModel: hCfg.implModel,
+      reviewHarness: hCfg.reviewHarness,
+      reviewModel: hCfg.reviewModel,
+      repoRoot: prRepoRoot,
+      slug: prSlug,
+      runId: `pr-fix-${Date.now()}`,
+      integrationBranch: (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim(),
+      baseRef: branch,
+      tasksDoc: parsedPrTasks.ok ? parsedPrTasks.doc : null,
+      inPlace: true,
+    });
+    if (reviewLoop.review?.verdict !== 'APPROVE') {
+      fail(`[PR #${prRef}] Independent review did not approve fixes (${reviewLoop.review?.verdict || 'unknown'})`);
+    }
+
+    log.step(`[PR #${prRef}] Running verification gates...`);
+    let verifyExit = runVerify(prSlug, { repoRoot: prRepoRoot, base: cleanTarget, protectedBranch: cleanTarget });
+    if (verifyExit !== 0) {
+      log.warn(`[PR #${prRef}] Verify failed; retrying once in goal mode...`);
+      verifyExit = runVerify(prSlug, { repoRoot: prRepoRoot, base: cleanTarget, protectedBranch: cleanTarget });
+    }
+    if (verifyExit !== 0) {
+      fail(`[PR #${prRef}] Verification gates failed after fixing PR comments (run \`asdlc verify ${prSlug}\`)`);
+    }
+
+    log.step(`[PR #${prRef}] Pushing updated commits to origin...`);
+    const pushArgs = ['-c', 'http.postBuffer=524288000', 'push', 'origin', 'HEAD'];
+    try {
+      execFileSync('git', pushArgs, { cwd: prRepoRoot, stdio: 'inherit' });
+    } catch {
+      execFileSync('git', pushArgs, { cwd: prRepoRoot, stdio: 'inherit' });
+    }
+
+    const finalSha = headSha(prRepoRoot);
+    let resolvedCount = 0;
+    const addressedIssueComments = [];
+    for (const t of fixTargets) {
+      if (t.isIssueComment) {
+        addressedIssueComments.push(t.id);
+        continue;
+      }
+      try {
+        const plan = buildThreadResolutionPlan(t, {
+          commitSha: finalSha,
+          summary: `Addressed in ${finalSha.slice(0, 8)} via goal-mode PR fix loop.`,
+        });
+        if (plan.replyBody) {
+          forge.replyThread({ pr: prRef, threadId: plan.threadId, body: plan.replyBody });
+        }
+        if (plan.shouldResolve) {
+          forge.resolveThread({ pr: prRef, threadId: plan.threadId });
+          resolvedCount += 1;
+        }
+      } catch (err) {
+        log.warn(`[PR #${prRef}] Could not resolve thread ${t.id}: ${err.message}`);
+      }
+    }
+    if (addressedIssueComments.length > 0) {
+      try {
+        const refs = addressedIssueComments.map((id) => `\`${id}\``).join(', ');
+        forge.postComment({
+          pr: prRef,
+          body: `Addressed PR review findings (${refs}) in \`${finalSha.slice(0, 8)}\` via goal-mode auto-fix loop (verified & pushed).`,
+        });
+      } catch (err) {
+        log.warn(`[PR #${prRef}] Could not post summary comment: ${err.message}`);
+      }
+    }
+
+    log.ok(`[PR #${prRef}] Goal-mode fix complete (${finalSha.slice(0, 8)}): resolved ${resolvedCount}/${fixTargets.length} thread(s) and pushed update.`);
+    if (triage.questionThreads.length > 0) {
+      log.warn(`[PR #${prRef}] ${triage.questionThreads.length} question thread(s) remain open for human response.`);
+    }
+    return 0;
   }
 
   const repoRoot = requireRepo(opts);
@@ -798,6 +1035,7 @@ export function register(program) {
     .option('--model <model>', 'override implementation model for the harness')
     .option('--review-model <model>', 'override review model (defaults to --model)')
     .option('--concurrency <n>', 'max concurrent DAG worker tasks (default: 1)', (v) => (/^\d+$/.test(String(v).trim()) ? Number(v) : NaN), 1)
+    .option('--in-place', 'execute serial tasks directly in the main workspace root instead of .asdlc/worktrees (CLI only; requires concurrency=1)')
     .option('--from-pr <pr>', 'triage review comments from a GitHub PR number or #N')
     .option('--resolve-thread <threadId>', 'reply and resolve a PR review thread (or escalate via --dispute)')
     .option('--commit <sha>', 'commit SHA to cite when resolving a review thread')

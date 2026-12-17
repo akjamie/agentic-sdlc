@@ -222,13 +222,17 @@ export function triagePullRequest(prPayload = {}, { commitMessages = [], agentLo
   }
 
   // Also triage top-level issue/PR discussion comments if provided
+  const addressedIds = extractAddressedThreadIds(commitMessages);
   const topComments = [];
   for (const c of (prPayload.issueComments || [])) {
+    if (c.id && addressedIds.has(String(c.id))) continue;
+    const body = String(c.body || '');
+    const isAsdlcReview = /<!--\s*asdlc:review-round:\d+\s*-->/i.test(body) && /REQUEST_CHANGES|Blocking Findings/i.test(body);
     const login = c?.author?.login ?? c?.author ?? '';
-    if (isBotOrSelfAuthor(login, { agentLogins })) continue;
-    const cls = classifyReviewComment(c.body);
-    if (cls.actionable) {
-      topComments.push({ id: c.id, author: login, body: c.body, classification: cls });
+    if (!isAsdlcReview && isBotOrSelfAuthor(login, { agentLogins })) continue;
+    const cls = classifyReviewComment(body);
+    if (cls.actionable || isAsdlcReview) {
+      topComments.push({ id: c.id, author: login, body, isIssueComment: true, classification: cls });
     }
   }
 

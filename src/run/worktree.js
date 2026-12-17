@@ -129,8 +129,9 @@ export function getWorktreeChangedFiles(worktreePath, baseSha) {
 /**
  * Verify all changed files in a task worktree stay within its declared scope.
  */
-export function checkWorktreeScope(worktreePath, baseSha, taskScope = []) {
-  const changed = getWorktreeChangedFiles(worktreePath, baseSha);
+export function checkWorktreeScope(worktreePath, baseSha, taskScope = [], { ignorePrefixes = [] } = {}) {
+  const changed = getWorktreeChangedFiles(worktreePath, baseSha)
+    .filter((f) => !ignorePrefixes.some((p) => f === p.replace(/\/$/, '') || f.startsWith(p)));
   const violations = changed.filter((f) => !isScopeWithinEnvelope(f, taskScope));
   return {
     ok: violations.length === 0,

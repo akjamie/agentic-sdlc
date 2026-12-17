@@ -190,12 +190,14 @@ export function resolveTopology({ repoRoot, slug, baseRef, cliMode } = {}) {
   let metaText = '';
   let declaredWorkflowMode = null;
   let declaredStatus = null;
+  let escalatedInImpl = false;
   if (metaPath && exists(metaPath)) {
     metaText = readText(metaPath);
     const mMode = metaText.match(/^\s*workflowMode:\s*['"]?([^\s'"]+)['"]?\s*$/m);
     if (mMode) declaredWorkflowMode = mMode[1].toLowerCase();
     const mStat = metaText.match(/^\s*status:\s*['"]?([^\s'"]+)['"]?\s*$/m);
     if (mStat) declaredStatus = mStat[1].toLowerCase();
+    escalatedInImpl = /^\s*escalatedInImpl:\s*['"]?true['"]?\s*$/mi.test(metaText);
   }
 
   const effectiveLevel = eff?.effectiveLevel || eff?.declaredLevel || null;
@@ -215,6 +217,9 @@ export function resolveTopology({ repoRoot, slug, baseRef, cliMode } = {}) {
   } else if (mode === 'spec-first') {
     isSinglePr = false;
     reason = 'workflow mode is spec-first';
+  } else if (escalatedInImpl && declaredStatus === 'ready_for_impl') {
+    isSinglePr = true;
+    reason = `Single-PR maintained after ${effectiveLevel} escalation in implementation`;
   } else if (declaredWorkflowMode === 'spec-first') {
     isSinglePr = false;
     reason = 'change workflowMode is spec-first';
