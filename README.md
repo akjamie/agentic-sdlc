@@ -1,10 +1,10 @@
 # agentic-sdlc
 
 [![npm version](https://img.shields.io/npm/v/@akjamie/agentic-sdlc?color=6366f1&label=npm)](https://www.npmjs.com/package/@akjamie/agentic-sdlc)
-[![version: v2.0.0-alpha.4](https://img.shields.io/badge/version-v2.0.0--alpha.4-6366f1.svg)](package.json)
+[![version: v2.0.0](https://img.shields.io/badge/version-v2.0.0-6366f1.svg)](package.json)
 [![license: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-10b981.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.19.0-38bdf8.svg)](https://nodejs.org/)
-[![tests](https://img.shields.io/badge/tests-314%20tests-10b981.svg)](#development--verification)
+[![tests](https://img.shields.io/badge/tests-355%20tests-10b981.svg)](#development--verification)
 [![architecture](https://img.shields.io/badge/governance-L0--L3%20Adaptive%20Dual--Track-f59e0b.svg)](#adaptive-risk-tiered-governance-l0l3)
 
 > **The Intelligent Governance Engine for Autonomous AI Coding.**
@@ -272,7 +272,7 @@ asdlc apply my-change --mode auto
 
 Precedence hierarchy:
 ```text
-CLI (--mode) > Env (ASDLC_WORKFLOW_MODE) > Repo (.sdlc/policy.yaml) > Global (~/.asdlc/config.yaml) > Default ('supervised')
+CLI (--mode) > Env (ASDLC_WORKFLOW_MODE) > Repo (.asdlc/policy.yaml) > Global (~/.asdlc/config.yaml) > Default ('supervised')
 ```
 *Note: Monotonic security rank (`spec-first (3) > supervised (2) > auto (1)`) fails closed if a lower-tier configuration attempts to relax a stricter repository policy.*
 
@@ -352,15 +352,16 @@ flowchart TD
 ## 🛠️ CLI Reference
 
 ```bash
-asdlc init                         # Scaffold repository with OpenSpec, Graphify, skills & automatic stack discovery
-asdlc new "<intent>" [--from-file] # Scaffold change with AST explore, PRD/ticket intake (--from-issue) & grill-me
-asdlc lint <ID>                    # Validate BDD scenarios, AC rules, [OPEN] clarifications & coverage
-asdlc pr <ID> [target-branch]      # Smart PR creator (auto-handles Spec PR vs Impl PR + smart staging + fail-fast push)
+asdlc init                         # Scaffold repository with OpenSpec, Graphify, skills, .gitignore & stack discovery
+asdlc new "<intent>" [--from-file] # Scaffold change, intake (--from-issue), grill-me & spec authoring
+asdlc lint <ID> [--verbose]        # Validate BDD scenarios, AC rules, Impact envelope & DAG
+asdlc pr <ID> [target] [--org]     # Smart PR creator (auto-creates GitHub repo if origin is missing)
 asdlc approve <ID>                 # Record approvedSha & truthful merge provenance (Track A; no-op in Single-PR)
-asdlc apply <ID> [--concurrency <n>] [--runner-mode <goal|guided>] [--from-pr #<N>]  # Guarded implementation & DAG runner options
-asdlc config set runner.mode <goal|guided>                                              # Configure global runner execution pace
-asdlc test <ID> [--json]           # Execute real test runners mapped to AC annotations
-asdlc verify <ID>                  # Audit diff against all 16 core gates (22 atomic checks)
+asdlc go <ID> [--in-place] [--from-pr #<N>]  # Alias for `asdlc apply` (autonomous goal-mode DAG + review + verify + PR)
+asdlc apply <ID> [--concurrency <n>] [--runner-mode <goal|guided>] [--in-place] [--from-pr #<N>]
+asdlc config set runner.mode <goal|guided>   # Configure global runner execution pace
+asdlc test <ID> [--verbose] [--json]         # Compact acceptance test runner mapped to spec ACs
+asdlc verify <ID> [--verbose]                # Audit diff against all 16 core gates (22 atomic checks)
 asdlc archive [<ID> | --merged]    # Post-merge compaction: sync living specs & refresh code graph
 asdlc doctor [--fix]               # 12-point toolchain & governance health check
 asdlc status [<ID> | --metrics]    # Change progress, DAG state (--json), portfolio dashboard, or metrics
@@ -369,15 +370,53 @@ asdlc upgrade [--global]           # Seamless upgrade of CLI, engine, and schema
 
 ---
 
-## ⚙️ V2 Local DAG Runner (M0–M4 · `v2.0.0-alpha.4`)
+## ⚙️ V2 Local DAG Runner & Autonomous `goal` Mode (`v2.0.0`)
 
-The `v2` line introduces the **Local DAG Runner** (`src/run/`), evolving `asdlc apply` without breaking any V1 workflows:
+The `v2.0.0` release introduces the **Local DAG Runner** (`src/run/`) with dual-mode execution (`goal` vs `guided`), evolving `asdlc apply` / `asdlc go` without breaking any V1 IDE workflows:
 
-- **Impact Envelope & `.sdd/` DAG**: `proposal.md` declares a structured `## Impact` YAML `paths:` block (validated at `asdlc lint`, rejecting overly broad globs like `src/**` and brace expansions), and `.sdd/changes/<ID>/tasks.yaml` (compiled at `asdlc apply` start when absent) defines tasks with `id`, `dependsOn`, `ac`, and `scope`. Native `openspec/changes/<ID>/tasks.md` keeps its OpenSpec format and syncs checkboxes bidirectionally from the ledger.
-- **Isolated Worktrees, Trusted Tests & `merge --no-ff`**: Ready tasks execute concurrently (when `--concurrency > 1` and scopes do not overlap) in isolated per-task Git worktrees, run the base-ref trusted test command (with structured JSON/JUnit/TAP report verification and Green-no-test-edits guard), and merge via `git merge --no-ff`.
-- **Cross-Process Locks & Process-Tree Supervision**: Atomic `O_CREAT | O_EXCL` file locks enforce single-writer Change leases (`RUN_ALREADY_ACTIVE`), worker/test slot pools, PID-verified stale recovery, and Windows/POSIX process-tree termination.
-- **Hash-Chained Event Ledger & Independent Review**: `.sdd/changes/<ID>/runner-events.jsonl` records SHA-256 hash-chained events and bound review credentials (`specSha`, `planHash`, `headSha`, `diffDigest`), supporting up to 2 scoped review-fix rounds (`runner.review.harness`) and `asdlc verify <ID>` credential checks.
-- **Runner Execution Pace (`runner.mode`)**: Configure globally via `asdlc config set runner.mode <goal|guided>` or override per run with `--runner-mode`. Enforces L0–L3/confidence legality (`goal` is allowed only on L0/L1 with non-low confidence and no mandatory human review).
+### Runner Execution Modes (`goal` vs `guided`)
+
+| Capability | `guided` *(Default · Human-in-the-Loop)* | `goal` *(Hands-Off Long-Running)* |
+| :--- | :--- | :--- |
+| **Risk Eligibility** | All levels (`L0`–`L3`) | `L0` / `L1` (auto-escalates to `guided` / human gate on `L2`/`L3` risk) |
+| **Wave & Pre-Review Pauses** | Pauses after each wave and before AI review | Runs end-to-end without pausing (`DAG -> Review -> Verify -> PR`) |
+| **Integration Test Failure** | Reverts merge and pauses (`integration_test_failed`) | **Recursive Self-Improve**: reverts, auto-requeues with failure context & self-heals |
+| **Pre-PR Verify Failure** | Fails closed immediately | Auto-retries transient failures once, then invokes impl harness to self-heal + re-review |
+| **Auto-PR & Repo Bootstrap** | Opt-in via `--auto-pr` | Enabled by default (`--no-auto-pr` to disable); auto-creates private GitHub repo if `origin` is missing |
+| **PR Comment Loop (`--from-pr`)** | Prints triage list for IDE Agent / human | Auto-fixes `actionable` + `suggestion` + AI review comments, re-verifies, pushes & resolves threads |
+| **Execution Workspace** | Isolated `.asdlc/worktrees/` (default) or `--in-place` (`concurrency=1`) | Isolated `.asdlc/worktrees/` (default) or `--in-place` (`concurrency=1` in repo root) |
+
+### TUI Output Preview (`asdlc go` / `asdlc test` / `asdlc verify`)
+
+```text
+  ▄▀█ █▀ █▀▄ █   █▀▀
+  █▀█ ▄█ █▄▀ █▄▄ █▄▄  Agentic Engineering Engine
+
+  guandan · L1 · mode: goal · impl: opencode (deepseek-v4.1-flash) · review: agy (gemini-4-hydrogen)
+  13 tasks · 13 pending
+  ────────────────────────────────────────────────────────────────
+▸ [T4] Deck, card identity, and seeded deal (AC9, AC10, AC11)
+  ✓ agent finished in 53.4s (2 commit(s)) · verifying tests...
+  ✓ TDD red -> green -> merged [1/13 done]
+
+▸ [Review] agy (gemini-4-hydrogen)
+✓ All 13 task(s) completed (1.1s) · review: APPROVE (fixRounds=0)
+✓ verify passed (20/22 checks, 2 skipped) · human-gate: auto-merge DENIED
+✓ Implementation PR automatically created: https://github.com/org/repo/pull/1
+```
+
+Compact `asdlc test` & progressive `asdlc verify` / `asdlc lint` output (use `--verbose` for full lists):
+
+```text
+• running acceptance tests for guandan (43 ACs across 13 file(s))...
+✓ all acceptance tests passed (43 ACs, 13 files, 4.7s)
+```
+
+Key architectural pillars:
+- **Impact Envelope & `.sdd/` DAG**: `proposal.md` declares a structured `## Impact` YAML `paths:` block (validated at `asdlc lint`), and `.sdd/changes/<ID>/tasks.yaml` defines tasks with `id`, `dependsOn`, `ac`, and `scope`.
+- **Isolated Worktrees / `--in-place`, Trusted Tests & `merge --no-ff`**: Ready tasks run in isolated Git worktrees (or serially in the repo root with `--in-place`), enforce Red → Green TDD verification, and merge via `git merge --no-ff`.
+- **Cross-Process Locks & Hash-Chained Ledger**: `.sdd/changes/<ID>/runner-events.jsonl` records SHA-256 hash-chained events and bound review credentials (`specSha`, `planHash`, `headSha`, `diffDigest`).
+- **Smart Staging & `.gitignore` Protection**: `asdlc init` seeds mainstream language ignore rules (`node_modules/`, `dist/`, `__pycache__/`, `target/`, etc.) and `asdlc pr` groups skipped artifact warnings cleanly without flooding the terminal.
 
 See [**V2 Local DAG Runner Guide**](docs/v2-dag-runner.md) for the step-by-step walkthrough.
 
@@ -392,7 +431,7 @@ git clone https://github.com/akjamie/agentic-sdlc.git
 cd agentic-sdlc
 npm install
 
-# Run complete test suite (314 tests: 313 passing on Windows, 314 on POSIX)
+# Run complete test suite (355 tests: 354 passing, 1 POSIX-only skipped on Windows)
 npm test
 
 # Run end-to-end multi-language simulation tests
@@ -408,7 +447,7 @@ node --test test/simulation.test.js
 Within the `1.x` major release line, `@akjamie/agentic-sdlc` guarantees backward compatibility (additive-only evolution; no breaking field removals or renames) for:
 - **CLI `--json` Payloads**: `asdlc lint --json`, `asdlc verify --json`, `asdlc test --json`, `asdlc status --json`, `asdlc status --metrics --json`, and `asdlc apply --from-pr --json`.
 - **Change Metadata (`.openspec.yaml`)**: `schema`, `level`, `workflowMode`, `governanceMode`, `status`, `specSha`, `approvedAt`, `reviewRounds`, and `escalated`.
-- **Tamper-Evident Risk Ledger (`.sdlc/risk-history.jsonl`)**: Append-only SHA-256 hash-chained records (`v`, `ts`, `level`, `prevHash`, `hash`, `signals`).
+- **Tamper-Evident Risk Ledger (`.asdlc/risk-history.jsonl`)**: Append-only SHA-256 hash-chained records (`v`, `ts`, `level`, `prevHash`, `hash`, `signals`).
 - **AI Review Payload Contract (`asdlc.review/1`)**: Formal `<!-- asdlc:review-round:<n> -->` comment anchors, `(ref: #<threadId>)` commit trailers, and `asdlc:needs-human-arbitration` escalation markers.
 
 ---
