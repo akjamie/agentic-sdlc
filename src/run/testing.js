@@ -311,7 +311,7 @@ const IGNORED_UNTRACKED_DIR_NAMES = new Set([
 ]);
 
 const IGNORED_UNTRACKED_DIRS_RE = /(?:^|\/)(?:node_modules|\.pnpm-store|\.npm|\.yarn|\.venv|venv|\.gradle|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.turbo|\.next|\.nuxt|\.vite|\.vitest|\.jest-cache|\.parcel-cache|\.svelte-kit|\.cache|dist|build|out|target|coverage|playwright-report|test-results|tmp|temp)(?:\/|$)/;
-const IGNORED_UNTRACKED_FILE_RE = /(?:\.tsbuildinfo|\.eslintcache|\.log|\.DS_Store|Thumbs\.db)$/i;
+const IGNORED_UNTRACKED_FILE_RE = /(?:(?:\.tsbuildinfo|\.eslintcache|\.log|\.DS_Store|Thumbs\.db)|(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lockb))$/i;
 
 export function isIgnoredUntrackedArtifact(relPath) {
   const norm = String(relPath || '').trim().replace(/\\/g, '/').replace(/^"(.*)"$/, '$1');
