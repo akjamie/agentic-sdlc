@@ -169,7 +169,11 @@ export function applyGuard(changeId, opts = {}) {
   }
 
   const emit = (fn, msg) => { if (!opts.json) fn(msg); };
-  const isSinglePr = isSinglePrLevel(effectiveLevel) && resolvedMode !== 'spec-first' && meta.workflowMode !== 'spec-first';
+  const escalatedInImpl = exists(metaPath) && /^\s*escalatedInImpl:\s*['"]?true['"]?\s*$/mi.test(readText(metaPath));
+  const isSinglePr = resolvedMode !== 'spec-first' && (
+    (escalatedInImpl && meta.status === 'ready_for_impl')
+    || (isSinglePrLevel(effectiveLevel) && meta.workflowMode !== 'spec-first')
+  );
   let approvedSha = null;
 
   if (isSinglePr) {
