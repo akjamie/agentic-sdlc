@@ -826,7 +826,9 @@ export async function executeApply(changeId, opts = {}) {
   const routing = classifyApplyRoute({ proposalText, hasTasksYaml, explicitV2 });
 
   if (!hasProject || !hasChange || routing.route === 'guard' || opts.guardOnly || opts.fromPr || opts.resolveThread) {
-    requireAgentRuntime('apply', opts);
+    if (!opts.fromPr && !opts.resolveThread) {
+      requireAgentRuntime('apply', opts);
+    }
     if (hasChange && routing.route === 'guard' && routing.impact?.sectionFound && !opts.json && !opts.guardOnly && !opts.fromPr && !opts.resolveThread) {
       log.warn(`[${slug}] ## Impact has no fenced \`\`\`yaml paths: block — falling back to V1 guard-only (pass --runner-mode to enforce V2 DAG).`);
     }
