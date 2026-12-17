@@ -36,6 +36,7 @@ import {
   checkWorktreeScope,
   mergeTaskNoFf,
   taskBranchName,
+  integrationBranchName,
 } from './worktree.js';
 import { selectReadyTasks } from './scheduler.js';
 import { checkGreenNoTestEdits, runTrustedTestInWorktree, getDirtyWorktreePaths } from './testing.js';
@@ -232,7 +233,7 @@ export async function runChangeDag(changeId, opts = {}) {
       const prevReason = prevTask?.reason || 'recovered_from_previous_run';
       const taskDef = tasksDoc.tasks.find((x) => x.id === tid);
       const iterLimit = taskDef?.maxIterations ?? maxIterations;
-      const countsAgainstBudget = /^(?:integration_test_failed|timeout_|invalid_red_report:|harness_produced_no_commits)/.test(prevReason);
+      const countsAgainstBudget = /^integration_test_failed/.test(prevReason);
       if (countsAgainstBudget && (prevTask?.iterations || 0) >= iterLimit) {
         emit(appendEvent(repoRoot, slug, {
           runId,
