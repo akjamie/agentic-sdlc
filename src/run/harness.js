@@ -735,6 +735,11 @@ export function parseReviewVerdict(out) {
     const m = line.match(/^\s*(?:verdict\s*:\s*)?(APPROVE|REQUEST_CHANGES)\s*$/i);
     if (m) {
       found.add(m[1].toUpperCase());
+      continue;
+    }
+    const jm = line.match(/^\s*\{\s*"verdict"\s*:\s*"(APPROVE|REQUEST_CHANGES)"\s*\}\s*$/i);
+    if (jm) {
+      found.add(jm[1].toUpperCase());
     }
   }
   return found.size === 1 ? [...found][0] : null;
