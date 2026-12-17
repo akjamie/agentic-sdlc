@@ -260,11 +260,14 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
 
   // Unstructured output: reject missing structured report unless policy explicitly allows exit-code-only
   const combinedText = `${out}\n${err}`;
-  const hasCompileOrEnvErr = COMPILE_OR_ENV_RE.test(combinedText) || ENV_SPAWN_RE.test(combinedText);
+  const isMissingTargetImport = /(?:ERR_MODULE_NOT_FOUND|Cannot find module|Failed to resolve import|Failed to load url|TS2307)/i.test(combinedText);
+  const hasHardSyntaxOrPermErr = /\b(?:SyntaxError|EACCES)\b/.test(combinedText) || /\bspawn\b.*\bENOENT\b/i.test(combinedText);
+  const hasCompileOrEnvErr = (COMPILE_OR_ENV_RE.test(combinedText) || ENV_SPAWN_RE.test(combinedText))
+    && !(allowUnstructured && exitCode !== 0 && isMissingTargetImport && !hasHardSyntaxOrPermErr);
   const passed = Boolean(allowUnstructured && exitCode === 0 && !hasCompileOrEnvErr);
   const isUnstructuredAssertionRed = Boolean(
     allowUnstructured && exitCode !== 0 && !hasCompileOrEnvErr
-    && /(?:AssertionError|FAIL(?:ED)?\b|BUILD FAILED|expected\b.*\bto\b|Failures:\s*[1-9]|\d+\s+failed)/i.test(combinedText)
+    && (isMissingTargetImport || /(?:AssertionError|FAIL(?:ED)?\b|BUILD FAILED|expected\b.*\bto\b|Failures:\s*[1-9]|\d+\s+failed)/i.test(combinedText))
   );
   return {
     format: 'unstructured',
