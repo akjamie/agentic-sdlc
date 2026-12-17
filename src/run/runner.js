@@ -406,7 +406,8 @@ export async function runChangeDag(changeId, opts = {}) {
         }
 
         // Scope guard on worktree diff
-        const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, task.scope);
+        const scopeIgnore = intWt.inPlace ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/'] : [];
+        const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, task.scope, { ignorePrefixes: scopeIgnore });
         if (!scopeCheck.ok) {
           const preview = scopeCheck.violations.slice(0, 5);
           const more = scopeCheck.violations.length > 5 ? ` (+${scopeCheck.violations.length - 5} more)` : '';
