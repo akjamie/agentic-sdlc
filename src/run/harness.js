@@ -902,6 +902,7 @@ export async function runReviewFixLoop({
   tasksDoc = null,
   testCommandOverride = null,
   signal = null,
+  inPlace = false,
   implAdapterOverride = null,
   reviewAdapterOverride = null,
 }) {
@@ -927,8 +928,17 @@ export async function runReviewFixLoop({
     }
     const fixTaskId = `review-fix-${round}`;
     const fixScope = deriveFixScope(review.text, tasksDoc);
-    const wt = createTaskWorktree(repoRoot, slug, runId || 'review', fixTaskId, { fromRef: integrationBranch, attempt: round });
+    const fixBranch = `asdlc/task/${slug}/${runId || 'review'}/${fixTaskId}`;
+    let wt;
     let intWtPath = null;
+    if (inPlace) {
+      const baseSha = (git(['rev-parse', integrationBranch], repoRoot, { allowFail: true }) || '').trim()
+        || (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+      git(['checkout', '-B', fixBranch, baseSha], repoRoot);
+      wt = { worktreePath: repoRoot, branch: fixBranch, baseSha, inPlace: true };
+    } else {
+      wt = createTaskWorktree(repoRoot, slug, runId || 'review', fixTaskId, { fromRef: integrationBranch, attempt: round });
+    }
     try {
       appendEvent(repoRoot, slug, {
         runId: runId || 'review',
@@ -959,17 +969,15 @@ export async function runReviewFixLoop({
         adapterOverride: implAdapterOverride,
       });
 
+      const inPlaceIgnore = wt.inPlace ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/'] : [];
       if (fixScope.length > 0) {
-        const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, fixScope);
+        const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, fixScope, { ignorePrefixes: inPlaceIgnore });
         if (!scopeCheck.ok) {
-          return { ok: false, rounds: round, reason: `fix_scope_violation:${scopeCheck.violations.join(',')}`, review };
+          return { ok: false, rounds: round, reason: `fix_scope_violation:${scopeCheck.violations.slice(0, 5).join(',')}`, review };
         }
       }
 
-      const fixIgnore = path.resolve(wt.worktreePath) === path.resolve(repoRoot)
-        ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/']
-        : [];
-      const fixDirtyPaths = getDirtyWorktreePaths(wt.worktreePath, { ignorePrefixes: fixIgnore });
+      const fixDirtyPaths = getDirtyWorktreePaths(wt.worktreePath, { ignorePrefixes: inPlaceIgnore });
       if (fixDirtyPaths.length > 0) {
         return { ok: false, rounds: round, reason: 'fix_dirty_worktree_before_test', dirtyPaths: fixDirtyPaths.slice(0, 10), review };
       }
@@ -983,14 +991,25 @@ export async function runReviewFixLoop({
         signal,
         commandOverride: testCommandOverride,
         requireClean: true,
+        ignorePrefixes: inPlaceIgnore,
       });
       if (!testRun.report.passed) {
         return { ok: false, rounds: round, reason: `fix_test_failed:exit_${testRun.exitCode}`, review };
       }
 
-      intWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${runId || 'review'}-fix-int-${round}`);
-      git(['worktree', 'add', intWtPath, integrationBranch], repoRoot, { allowFail: true });
-      const merged = mergeTaskNoFf(intWtPath, wt.branch, fixTaskId);
+      let mergeTargetPath;
+      if (wt.inPlace) {
+        git(['checkout', '-q', integrationBranch], repoRoot);
+        mergeTargetPath = repoRoot;
+      } else {
+        intWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${runId || 'review'}-fix-int-${round}`);
+        const added = git(['worktree', 'add', intWtPath, integrationBranch], repoRoot, { allowFail: true });
+        if (added === null || !fs.existsSync(intWtPath)) {
+          return { ok: false, rounds: round, reason: 'fix_integration_checkout_failed', review };
+        }
+        mergeTargetPath = intWtPath;
+      }
+      const merged = mergeTaskNoFf(mergeTargetPath, wt.branch, fixTaskId);
       if (!merged.ok) {
         return { ok: false, rounds: round, reason: merged.conflict ? 'fix_merge_conflict' : 'fix_produced_no_changes', review };
       }
@@ -1006,7 +1025,12 @@ export async function runReviewFixLoop({
         git(['worktree', 'remove', '--force', intWtPath], repoRoot, { allowFail: true });
         fs.rmSync(intWtPath, { recursive: true, force: true });
       }
-      removeTaskWorktree(repoRoot, wt.worktreePath, wt.branch);
+      if (wt?.inPlace) {
+        git(['checkout', '-f', '-q', integrationBranch], repoRoot, { allowFail: true });
+        git(['branch', '-D', wt.branch], repoRoot, { allowFail: true });
+      } else {
+        removeTaskWorktree(repoRoot, wt.worktreePath, wt.branch);
+      }
     }
 
     review = await invokeReviewSession({

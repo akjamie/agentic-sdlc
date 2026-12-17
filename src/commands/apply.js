@@ -657,6 +657,7 @@ export async function runV2ApplyPipeline({
         baseRef: baseBranch,
         tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
         signal: ac.signal,
+        inPlace: Boolean(opts.inPlace),
         implAdapterOverride: adapterOverride,
         reviewAdapterOverride: adapterOverride,
       });
@@ -677,7 +678,8 @@ export async function runV2ApplyPipeline({
       state: res.state,
     });
     if (reviewLoopResult) {
-      log.info(`  review: ${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds})`);
+      const reasonSuffix = reviewLoopResult.reason ? `, reason: ${reviewLoopResult.reason}` : '';
+      log.info(`  review: ${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds}${reasonSuffix})`);
     }
     if (res.status === 'completed') {
       const topo = resolveTopology({ repoRoot, slug, baseRef: baseBranch, cliMode: opts.mode });
