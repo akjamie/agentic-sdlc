@@ -656,8 +656,34 @@ export function createHarnessExecutor({
       try {
         const baseTrusted = resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath });
         if (/^(?:npx(?:\s+--no-install)?\s+vitest\s+run|npx\s+jest|node\s+--test)\s*$/i.test(baseTrusted.command)) {
-          const quoted = scopedTestFiles.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(' ');
-          effectiveTaskTestCmd = `${baseTrusted.command} ${quoted}`;
+          // If all scoped test files belong to one workspace with its own package.json test script,
+          // run via `npm test --prefix <ws>` so workspace vitest.config (e.g. jsdom/setupFiles) is loaded.
+          const wsDirs = [...new Set(scopedTestFiles.map((f) => {
+            const parts = f.replace(/\\/g, '/').split('/');
+            return (parts.length >= 3 && (parts[0] === 'apps' || parts[0] === 'packages')) ? `${parts[0]}/${parts[1]}` : '';
+          }))];
+          const singleWs = wsDirs.length === 1 && wsDirs[0] ? wsDirs[0] : null;
+          let usedWsPrefix = false;
+          if (singleWs) {
+            const wsPkgPath = path.join(worktreePath, singleWs, 'package.json');
+            if (fs.existsSync(wsPkgPath)) {
+              try {
+                const wsPkg = JSON.parse(fs.readFileSync(wsPkgPath, 'utf8'));
+                if (wsPkg?.scripts?.test && !/no test specified/i.test(wsPkg.scripts.test)) {
+                  const relFiles = scopedTestFiles.map((f) => {
+                    const rel = f.replace(/\\/g, '/').slice(singleWs.length + 1);
+                    return /\s/.test(rel) ? `"${rel}"` : rel;
+                  }).join(' ');
+                  effectiveTaskTestCmd = `npm test --prefix "${singleWs}" -- ${relFiles}`;
+                  usedWsPrefix = true;
+                }
+              } catch { /* ignore invalid workspace package.json */ }
+            }
+          }
+          if (!usedWsPrefix) {
+            const quoted = scopedTestFiles.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(' ');
+            effectiveTaskTestCmd = `${baseTrusted.command} ${quoted}`;
+          }
         }
       } catch { /* fallback to default resolution */ }
     }
