@@ -26,6 +26,8 @@ const SENSITIVE_OR_DUMP_PATTERNS = [
   { re: /(^|\/)core\.\d+$/i, reason: 'core dump' },
   { re: /\.log(\.\d+)?$/i, reason: 'log artifact' },
   { re: /(^|\/)\.(?:asdlc|sdlc)\/events\.jsonl$/i, reason: 'local friction telemetry log' },
+  { re: /(^|\/)(?:node_modules|\.vite|\.vitest|\.gradle|\.turbo|\.next|\.nuxt|dist|build|out|target|coverage)\//i, reason: 'dependency/build/cache artifact' },
+  { re: /\.tsbuildinfo$/i, reason: 'TypeScript incremental build cache' },
 ];
 
 /**
@@ -40,8 +42,17 @@ export function stageImplementationChanges(repoRoot, opts = {}) {
   const maxBytes = maxMb * 1024 * 1024;
   const extraIgnoreGlobs = Array.isArray(policy?.staging?.ignore_patterns) ? policy.staging.ignore_patterns : [];
 
-  // 1. Stage all tracked file modifications & deletions
+  // 1. Stage all tracked file modifications & deletions (excluding dependency/build/cache artifacts)
   git(['add', '-u'], repoRoot, { allowFail: true });
+  const stagedTracked = (git(['diff', '--cached', '--name-only'], repoRoot, { allowFail: true }) ?? '')
+    .split(/\r?\n/)
+    .map((s) => s.trim().replace(/\\/g, '/'))
+    .filter(Boolean);
+  for (const f of stagedTracked) {
+    if (/(^|\/)(?:node_modules|\.vite|\.vitest|\.gradle|\.turbo|\.next|\.nuxt|dist|build|out|target|coverage)\//i.test(f) || /\.tsbuildinfo$/i.test(f)) {
+      git(['reset', '-q', 'HEAD', '--', f], repoRoot, { allowFail: true });
+    }
+  }
 
   // 2. Inspect untracked files respecting .gitignore
   const untrackedOut = git(['ls-files', '--others', '--exclude-standard'], repoRoot, { allowFail: true }) ?? '';
