@@ -697,9 +697,13 @@ export function createHarnessExecutor({
       .filter((f) => f && isTestFile(f) && fs.existsSync(path.join(worktreePath, f)));
     const scopedTestFiles = [...new Set(taskScopeTestFiles.length > 0 ? taskScopeTestFiles : committedTestFiles)];
     let effectiveTaskTestCmd = testCommandOverride;
+    let taskAllowUnstructured = undefined;
     if (!effectiveTaskTestCmd && scopedTestFiles.length > 0) {
       try {
         const baseTrusted = resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath });
+        if (baseTrusted.source === 'greenfield:allowlisted') {
+          taskAllowUnstructured = true;
+        }
         if (/^(?:npx(?:\s+--no-install)?\s+vitest\s+run|npx\s+jest|node\s+--test)\s*$/i.test(baseTrusted.command)) {
           // If all scoped test files belong to one workspace with its own package.json test script,
           // run via `npm test --prefix <ws>` so workspace vitest.config (e.g. jsdom/setupFiles) is loaded.
@@ -752,6 +756,7 @@ export function createHarnessExecutor({
           testSlotCapacity,
           signal,
           commandOverride: effectiveTaskTestCmd,
+          allowUnstructured: taskAllowUnstructured,
           requireClean: true,
           ignorePrefixes: inPlaceIgnore,
         });
@@ -838,6 +843,7 @@ export function createHarnessExecutor({
           testSlotCapacity,
           signal,
           commandOverride: effectiveTaskTestCmd,
+          allowUnstructured: taskAllowUnstructured,
           requireClean: true,
           ignorePrefixes: inPlaceIgnore,
         });
