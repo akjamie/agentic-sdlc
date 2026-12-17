@@ -136,9 +136,28 @@ export function initRepo(opts = {}) {
 
   // Always ensure .asdlc/ and .sdd/ runtime artifacts are gitignored (even when --no-graph)
   const giPath = path.join(repoRoot, '.gitignore');
-  const giCur = exists(giPath) ? readText(giPath) : '';
+  const giExisted = exists(giPath);
+  const giCur = giExisted ? readText(giPath) : '';
   const sddIgnores = ['.asdlc/', '.sdd/**/runner-events.jsonl', '.sdd/**/dag-state.json', '.sdd/**/runs/'];
-  const missingIgnores = sddIgnores.filter((line) => !giCur.split(/\r?\n/).some((l) => l.trim() === line));
+  const greenfieldIgnores = !giExisted || !giCur.trim()
+    ? [
+        'node_modules/',
+        'dist/',
+        'build/',
+        'out/',
+        'coverage/',
+        '.vite/',
+        '.vitest/',
+        '*.tsbuildinfo',
+        '.env',
+        '.DS_Store',
+        '__pycache__/',
+        '.venv/',
+        'target/',
+      ]
+    : [];
+  const allIgnores = [...sddIgnores, ...greenfieldIgnores];
+  const missingIgnores = allIgnores.filter((line) => !giCur.split(/\r?\n/).some((l) => l.trim() === line));
   if (missingIgnores.length > 0) {
     const prefix = giCur.trimEnd();
     writeText(giPath, `${prefix ? `${prefix}\n` : ''}${missingIgnores.join('\n')}\n`);

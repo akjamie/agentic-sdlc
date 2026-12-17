@@ -26,7 +26,7 @@ import { recordEvent } from '../lib/telemetry.js';
 import { generateTasksFromSpecs } from '../lib/tasks-gen.js';
 import { parseTaskItems } from '../lib/tdd.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
-import { createPR } from './pr.js';
+import { createPR, stageImplementationChanges } from './pr.js';
 
 function loadPrCommitMessages(repoRoot, branch, emitWarn) {
   let raw = git(['log', `${branch}..HEAD`, '--format=%B'], repoRoot, { allowFail: true });
@@ -758,7 +758,7 @@ export async function runV2ApplyPipeline({
           });
           const statusOut = (git(['status', '--porcelain'], repoRoot, { allowFail: true }) || '').trim();
           if (statusOut) {
-            git(['add', '-A'], repoRoot);
+            stageImplementationChanges(repoRoot);
             git(['commit', '-m', `fix(${slug}): resolve goal-mode verify gate failure`], repoRoot, { allowFail: true });
           }
           if (headSha(repoRoot) !== preFixHead) {

@@ -343,11 +343,18 @@ export async function createPR(changeId, targetBranch, opts = {}) {
   const remoteInfo = parseRemoteUrl(remoteUrl);
   if (remoteUrl) {
     log.step(`pushing branch '${currentBranch}' to origin...`);
+    const pushArgs = ['-c', 'http.postBuffer=524288000', 'push', '-u', 'origin', currentBranch];
     try {
-      execFileSync('git', ['push', '-u', 'origin', currentBranch], { cwd: repoRoot, stdio: 'inherit' });
+      execFileSync('git', pushArgs, { cwd: repoRoot, stdio: 'inherit' });
       log.ok(`pushed branch '${currentBranch}' to origin`);
-    } catch (err) {
-      fail(`git push to origin failed: ${err.message}`);
+    } catch (firstErr) {
+      log.warn(`git push failed (${firstErr.message}); retrying once...`);
+      try {
+        execFileSync('git', pushArgs, { cwd: repoRoot, stdio: 'inherit' });
+        log.ok(`pushed branch '${currentBranch}' to origin`);
+      } catch (err) {
+        fail(`git push to origin failed: ${err.message}`);
+      }
     }
   } else {
     log.warn('git push skipped: no origin remote configured');
