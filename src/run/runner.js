@@ -540,7 +540,11 @@ export async function runChangeDag(changeId, opts = {}) {
                 });
                 if (!intTest.report.passed) {
                   // Revert the failing merge on the integration branch (no rebase) and verify revert succeeded
-                  const revertOut = git(['revert', '-m', '1', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
+                  let revertOut = git(['revert', '-m', '1', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
+                  if (revertOut === null) {
+                    git(['revert', '--abort'], intWt.worktreePath, { allowFail: true });
+                    revertOut = git(['revert', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
+                  }
                   if (revertOut === null) {
                     git(['revert', '--abort'], intWt.worktreePath, { allowFail: true });
                     emit(appendEvent(repoRoot, slug, {
@@ -554,17 +558,39 @@ export async function runChangeDag(changeId, opts = {}) {
                     }));
                   } else {
                     const revertCommit = (git(['rev-parse', 'HEAD'], intWt.worktreePath, { allowFail: true }) || '').trim();
+                    const intFailReason = `integration_test_failed:exit_${intTest.exitCode}`;
                     emit(appendEvent(repoRoot, slug, {
                       runId,
                       type: 'task.interrupted',
                       taskId: task.id,
                       payload: {
-                        reason: `integration_test_failed:exit_${intTest.exitCode}`,
+                        reason: intFailReason,
                         revertedMerge: merged.mergeCommit,
                         revertCommit: revertCommit || null,
                       },
                     }));
-                    pauseReason = 'integration_test_failed';
+                    if (mode === 'goal') {
+                      const prevAttempt = retryCounts.get(task.id) || 0;
+                      const iterLimit = task.maxIterations ?? maxIterations;
+                      if (prevAttempt + 1 < iterLimit) {
+                        retryCounts.set(task.id, prevAttempt + 1);
+                        emit(appendEvent(repoRoot, slug, {
+                          runId,
+                          type: 'task.requeued',
+                          taskId: task.id,
+                          payload: { reason: intFailReason },
+                        }));
+                      } else {
+                        emit(appendEvent(repoRoot, slug, {
+                          runId,
+                          type: 'blocked',
+                          taskId: task.id,
+                          payload: { reason: `max_iterations_exhausted:${prevAttempt + 1} (${intFailReason})` },
+                        }));
+                      }
+                    } else {
+                      pauseReason = 'integration_test_failed';
+                    }
                   }
                 }
               }
@@ -772,7 +798,7 @@ export async function runChangeDag(changeId, opts = {}) {
     const prevRunFailedFinalInt = lastRunTerminal?.type === 'run.paused' && lastRunTerminal?.payload?.reason === 'final_integration_test_failed';
 
     if (!isPaused && preAllDone && effectiveIntegrationEvery > 0 && ((mergedCount > 0 && mergedCount % effectiveIntegrationEvery !== 0) || prevRunFailedFinalInt)) {
-      const finalIntTest = await runTrustedTestInWorktree({
+      let finalIntTest = await runTrustedTestInWorktree({
         repoRoot,
         worktreePath: intWt.worktreePath,
         baseRef: effectiveBaseRef,
@@ -784,6 +810,46 @@ export async function runChangeDag(changeId, opts = {}) {
         commandOverride: testCommandOverride,
         requireClean: true,
       });
+      if (!finalIntTest.report.passed && mode === 'goal' && typeof executor === 'function' && !signal?.aborted) {
+        try {
+          await Promise.resolve(executor({
+            task: {
+              id: 'final-integration-fix',
+              title: 'Self-heal final integration test failure',
+              ac: [],
+              files: impactPaths,
+              verify: '',
+              dependsOn: [],
+            },
+            slug,
+            runId,
+            workerId: 'worker-self-heal',
+            worktreePath: intWt.worktreePath,
+            baseSha: git(['rev-parse', 'HEAD'], intWt.worktreePath, { allowFail: true })?.trim() || '',
+            specSlice: [],
+            dependencySummary: [],
+            feedback: `Final integration test failed (exit ${finalIntTest.exitCode}). Fix the failing integration tests without weakening assertions or editing openspec/.`,
+            signal,
+          }));
+          const dirtyInt = (git(['status', '--porcelain'], intWt.worktreePath, { allowFail: true }) || '').trim();
+          if (dirtyInt) {
+            git(['add', '-u'], intWt.worktreePath, { allowFail: true });
+            git(['commit', '-m', `fix(${slug}): self-heal final integration test failure`], intWt.worktreePath, { allowFail: true });
+          }
+          finalIntTest = await runTrustedTestInWorktree({
+            repoRoot,
+            worktreePath: intWt.worktreePath,
+            baseRef: effectiveBaseRef,
+            taskId: 'final-integration-retry',
+            runId,
+            lockDir,
+            testSlotCapacity: effectiveTestSlots,
+            signal,
+            commandOverride: testCommandOverride,
+            requireClean: true,
+          });
+        } catch { /* fall through to pause */ }
+      }
       if (!finalIntTest.report.passed) {
         integrationFailed = true;
         isPaused = true;
