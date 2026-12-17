@@ -383,9 +383,13 @@ export function createApplyTui({
     }
     if (ev.type === 'blocked') {
       stopTicker();
-      const reason = humanizeReason(ev.payload?.reason);
-      const retryable = isRetryableBlockReason(ev.payload?.reason);
+      const rawReason = ev.payload?.reason;
+      const reason = humanizeReason(rawReason);
+      const retryable = isRetryableBlockReason(rawReason);
       if (taskId) statusByTask.set(taskId, retryable ? 'retryable' : 'blocked');
+      if (rawReason === 'upstream_dependency_blocked') {
+        return;
+      }
       const icon = retryable ? c.yellow('↻') : c.red('✗');
       const prefix = taskId && !getTaskRt(taskId).headerPrinted ? `${c.bold(`[${taskId}]`)} ` : '  ';
       const dirtyHint = Array.isArray(ev.payload?.dirtyPaths) && ev.payload.dirtyPaths.length > 0
