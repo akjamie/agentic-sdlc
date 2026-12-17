@@ -633,7 +633,22 @@ export function createHarnessExecutor({
     const inPlaceIgnore = path.resolve(worktreePath) === path.resolve(repoRoot)
       ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/']
       : [];
-    const dirtyPaths = getDirtyWorktreePaths(worktreePath, { ignorePrefixes: inPlaceIgnore });
+    let dirtyPaths = getDirtyWorktreePaths(worktreePath, { ignorePrefixes: inPlaceIgnore });
+    if (dirtyPaths.length > 0 && mode === 'goal') {
+      for (const dp of dirtyPaths) {
+        git(['add', '--', dp], worktreePath, { allowFail: true });
+      }
+      const stagedDirty = (git(['diff', '--cached', '--name-only'], worktreePath, { allowFail: true }) || '').trim();
+      if (stagedDirty) {
+        git(['commit', '-m', `chore(${task.id}): commit remaining task changes`], worktreePath, { allowFail: true });
+        const refreshed = (git(['rev-list', '--reverse', `${baseSha}..HEAD`], worktreePath, { allowFail: true }) || '')
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        commits.splice(0, commits.length, ...refreshed);
+      }
+      dirtyPaths = getDirtyWorktreePaths(worktreePath, { ignorePrefixes: inPlaceIgnore });
+    }
     if (dirtyPaths.length > 0) {
       return { blocked: true, reason: 'dirty_worktree_before_test', dirtyPaths: dirtyPaths.slice(0, 10) };
     }
