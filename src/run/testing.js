@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { git } from '../lib/git.js';
 import { parseYaml } from '../lib/yaml.js';
 import { loadPolicyFromRef, POLICY_REL } from '../lib/policy.js';
-import { isTestFile } from '../lib/tdd.js';
+import { isTestFile, isSourceFile } from '../lib/tdd.js';
 import { fail } from '../lib/errors.js';
 import { acquireSlot, releaseLock } from './locks.js';
 import { spawnSupervised } from './process.js';
@@ -316,7 +316,10 @@ const IGNORED_UNTRACKED_FILE_RE = /(?:(?:\.tsbuildinfo|\.eslintcache|\.log|\.DS_
 export function isIgnoredUntrackedArtifact(relPath) {
   const norm = String(relPath || '').trim().replace(/\\/g, '/').replace(/^"(.*)"$/, '$1');
   if (!norm) return false;
-  return IGNORED_UNTRACKED_DIRS_RE.test(norm) || IGNORED_UNTRACKED_FILE_RE.test(norm);
+  if (IGNORED_UNTRACKED_DIRS_RE.test(norm) || IGNORED_UNTRACKED_FILE_RE.test(norm)) return true;
+  // Semantic allowlist: only untracked source or test files count as dirty/scope-relevant;
+  // arbitrary tool caches, lockfiles, reports, and temp files never false-block tasks.
+  return !(isSourceFile(norm) || isTestFile(norm));
 }
 
 function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
@@ -331,7 +334,7 @@ function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
     const rel = `${relPrefix}/${ent.name}`;
     if (ent.isDirectory()) {
       hasNonIgnoredFilesInDir(path.join(absDir, ent.name), rel, outDirty);
-    } else if (!IGNORED_UNTRACKED_FILE_RE.test(ent.name)) {
+    } else if (!isIgnoredUntrackedArtifact(rel)) {
       outDirty.push(rel);
     }
   }
@@ -339,8 +342,8 @@ function hasNonIgnoredFilesInDir(absDir, relPrefix, outDirty) {
 
 /**
  * Return non-ignored dirty paths from `git status --porcelain`.
- * Untracked package-manager dependency/cache/build directories (e.g. `node_modules/`, `dist/`)
- * and tool cache files are excluded so greenfield repos without a full `.gitignore` do not false-fail.
+ * Tracked/staged changes are always flagged; untracked files are flagged only when
+ * they are source or test files outside dependency/build/cache directories.
  */
 export function getDirtyWorktreePaths(worktreePath) {
   const raw = git(['status', '--porcelain'], worktreePath, { allowFail: true }) ?? '';
@@ -350,12 +353,13 @@ export function getDirtyWorktreePaths(worktreePath) {
     const code = line.slice(0, 2);
     const filePath = line.slice(3).trim().replace(/^"(.*)"$/, '$1').replace(/\\/g, '/');
     if (code === '??') {
-      if (IGNORED_UNTRACKED_DIRS_RE.test(filePath) || IGNORED_UNTRACKED_FILE_RE.test(filePath)) continue;
+      if (IGNORED_UNTRACKED_DIRS_RE.test(filePath)) continue;
       if (filePath.endsWith('/')) {
         const cleanRel = filePath.replace(/\/+$/, '');
         hasNonIgnoredFilesInDir(path.join(worktreePath, cleanRel), cleanRel, dirty);
         continue;
       }
+      if (isIgnoredUntrackedArtifact(filePath)) continue;
     }
     dirty.push(filePath || line.trim());
   }
