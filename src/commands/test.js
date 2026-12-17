@@ -175,13 +175,29 @@ export function detectTestRunner(repoRoot, uniqueTestPaths = []) {
   const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
   const testScript = String(pkg.scripts?.test || '');
 
+  const hasWorkspaceVitest = ['packages', 'apps'].some((wsRoot) => {
+    const wsDir = path.join(repoRoot, wsRoot);
+    if (!exists(wsDir)) return false;
+    try {
+      return fs.readdirSync(wsDir, { withFileTypes: true }).some((ent) => {
+        if (!ent.isDirectory()) return false;
+        const sub = path.join(wsDir, ent.name);
+        return ['vitest.config.ts', 'vitest.config.js', 'vitest.config.mts', 'vitest.config.mjs']
+          .some((f) => exists(path.join(sub, f)));
+      });
+    } catch { return false; }
+  });
+
   const hasVitest = Boolean(
     deps.vitest ||
     /\bvitest\b/.test(testScript) ||
-    ['vitest.config.ts', 'vitest.config.js', 'vitest.config.mts', 'vitest.config.mjs'].some((f) => exists(path.join(repoRoot, f)))
+    ['vitest.config.ts', 'vitest.config.js', 'vitest.config.mts', 'vitest.config.mjs'].some((f) => exists(path.join(repoRoot, f))) ||
+    exists(path.join(repoRoot, 'node_modules', '.bin', 'vitest')) ||
+    exists(path.join(repoRoot, 'node_modules', '.bin', 'vitest.cmd')) ||
+    hasWorkspaceVitest
   );
   if (hasVitest) {
-    return `npx vitest run ${quotedPaths}`;
+    return `npx --no-install vitest run ${quotedPaths}`;
   }
 
   const hasJest = Boolean(
