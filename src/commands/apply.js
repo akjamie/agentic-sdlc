@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { Option } from 'commander';
 import { exists, readText, writeText } from '../lib/fs.js';
 import { changeDir, openspecDir, resolveRepoRoot, resolveTasksYamlPath } from '../lib/paths.js';
@@ -27,6 +28,7 @@ import { generateTasksFromSpecs } from '../lib/tasks-gen.js';
 import { parseTaskItems } from '../lib/tdd.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
 import { createPR, stageImplementationChanges } from './pr.js';
+import { runVerify } from './verify.js';
 
 function loadPrCommitMessages(repoRoot, branch, emitWarn) {
   let raw = git(['log', `${branch}..HEAD`, '--format=%B'], repoRoot, { allowFail: true });
@@ -402,6 +404,15 @@ export function applyGuard(changeId, opts = {}) {
 
     log.info(`[PR #${prRef}] Triaged review feedback (Round ${triage.round}/${triage.maxRounds}): ${triage.actionableThreads.length} actionable, ${triage.questionThreads.length} question(s), ${triage.suggestionThreads.length} suggestion(s).`);
     printTriageThreads(triage, prRef);
+    if (opts._triageOut && typeof opts._triageOut === 'object') {
+      opts._triageOut.prRef = prRef;
+      opts._triageOut.branch = branch;
+      opts._triageOut.slug = slug;
+      opts._triageOut.repoRoot = repoRoot;
+      opts._triageOut.forge = forge;
+      opts._triageOut.triage = triage;
+      opts._triageOut.fixTargets = [...triage.actionableThreads, ...triage.suggestionThreads];
+    }
   }
 
   if (!opts.v2Dag) {
@@ -819,7 +830,128 @@ export async function executeApply(changeId, opts = {}) {
     if (hasChange && routing.route === 'guard' && routing.impact?.sectionFound && !opts.json && !opts.guardOnly && !opts.fromPr && !opts.resolveThread) {
       log.warn(`[${slug}] ## Impact has no fenced \`\`\`yaml paths: block — falling back to V1 guard-only (pass --runner-mode to enforce V2 DAG).`);
     }
-    return applyGuard(changeId, opts);
+    const triageOut = {};
+    const guardExit = applyGuard(changeId, opts.fromPr ? { ...opts, _triageOut: triageOut } : opts);
+    if (guardExit !== 0 || !opts.fromPr || opts.resolveThread || opts.guardOnly || opts.agent || opts.dryRun || opts.json || process.env.NODE_TEST_CONTEXT) {
+      return guardExit;
+    }
+    const { prRef, branch, slug: prSlug, repoRoot: prRepoRoot, forge, triage, fixTargets = [] } = triageOut;
+    if (!prRef || !prRepoRoot) return guardExit;
+    const requestedRunnerMode = resolveRunnerMode({ cliMode: opts.runnerMode, repoRoot: prRepoRoot, baseRef: branch });
+    if (requestedRunnerMode !== 'goal') {
+      return guardExit;
+    }
+    if (fixTargets.length === 0) {
+      log.ok(`[PR #${prRef}] No actionable review comments to fix.`);
+      return 0;
+    }
+    const hCfg = resolveHarnessConfig({
+      repoRoot: prRepoRoot,
+      cliHarness: opts.harness,
+      cliReviewHarness: opts.reviewHarness,
+      cliModel: opts.model,
+      cliReviewModel: opts.reviewModel,
+    });
+    const cleanTarget = String(branch || 'main').replace(/^origin\//, '');
+    const threadPrompt = fixTargets.map((t, i) => {
+      const loc = t.path ? `${t.path}${t.line ? `:${t.line}` : ''}` : 'general';
+      return `${i + 1}. [id: ${t.id}] (${loc})\n   ${String(t.body || '').trim()}`;
+    }).join('\n\n');
+
+    log.step(`[PR #${prRef}] Goal mode: invoking ${hCfg.harness} (${hCfg.implModel || 'default'}) to fix ${fixTargets.length} review comment(s)...`);
+    const preFixHead = headSha(prRepoRoot);
+    await invokeHarness({
+      harness: hCfg.harness,
+      role: 'impl',
+      model: hCfg.implModel,
+      cwd: prRepoRoot,
+      prompt: [
+        `Fix the following PR #${prRef} review comments for change '${prSlug}':`,
+        '',
+        threadPrompt,
+        '',
+        'Rules:',
+        '- Address every actionable comment cleanly without weakening tests or editing locked openspec/ files.',
+        '- Run relevant tests to verify your changes.',
+        `- Commit your changes referencing thread IDs, e.g. ${fixTargets.map((t) => `(ref: #${t.id})`).join(' ')}.`,
+      ].join('\n'),
+    });
+
+    const dirty = (git(['status', '--porcelain'], prRepoRoot, { allowFail: true }) || '').trim();
+    if (dirty) {
+      stageImplementationChanges(prRepoRoot);
+      const refs = fixTargets.map((t) => `(ref: #${t.id})`).join(' ');
+      git(['commit', '-m', `fix(${prSlug}): address PR #${prRef} review comments ${refs}`], prRepoRoot, { allowFail: true });
+    }
+
+    if (headSha(prRepoRoot) === preFixHead) {
+      log.warn(`[PR #${prRef}] Harness made no commits; skipping push and thread resolution.`);
+      return 1;
+    }
+
+    const prTasksYamlPath = resolveTasksYamlPath(prRepoRoot, prSlug);
+    const parsedPrTasks = exists(prTasksYamlPath) ? parseTasksYaml(readText(prTasksYamlPath)) : { ok: false };
+    log.step(`[PR #${prRef}] Running independent review via ${hCfg.reviewHarness} (${hCfg.reviewModel || 'default'})...`);
+    const reviewLoop = await runReviewFixLoop({
+      implHarness: hCfg.harness,
+      implModel: hCfg.implModel,
+      reviewHarness: hCfg.reviewHarness,
+      reviewModel: hCfg.reviewModel,
+      repoRoot: prRepoRoot,
+      slug: prSlug,
+      runId: `pr-fix-${Date.now()}`,
+      integrationBranch: (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim(),
+      baseRef: branch,
+      tasksDoc: parsedPrTasks.ok ? parsedPrTasks.doc : null,
+      inPlace: true,
+    });
+    if (reviewLoop.review?.verdict !== 'APPROVE') {
+      fail(`[PR #${prRef}] Independent review did not approve fixes (${reviewLoop.review?.verdict || 'unknown'})`);
+    }
+
+    log.step(`[PR #${prRef}] Running verification gates...`);
+    let verifyExit = runVerify(prSlug, { repoRoot: prRepoRoot, base: cleanTarget, protectedBranch: cleanTarget });
+    if (verifyExit !== 0) {
+      log.warn(`[PR #${prRef}] Verify failed; retrying once in goal mode...`);
+      verifyExit = runVerify(prSlug, { repoRoot: prRepoRoot, base: cleanTarget, protectedBranch: cleanTarget });
+    }
+    if (verifyExit !== 0) {
+      fail(`[PR #${prRef}] Verification gates failed after fixing PR comments (run \`asdlc verify ${prSlug}\`)`);
+    }
+
+    log.step(`[PR #${prRef}] Pushing updated commits to origin...`);
+    const pushArgs = ['-c', 'http.postBuffer=524288000', 'push', 'origin', 'HEAD'];
+    try {
+      execFileSync('git', pushArgs, { cwd: prRepoRoot, stdio: 'inherit' });
+    } catch {
+      execFileSync('git', pushArgs, { cwd: prRepoRoot, stdio: 'inherit' });
+    }
+
+    const finalSha = headSha(prRepoRoot);
+    let resolvedCount = 0;
+    for (const t of fixTargets) {
+      try {
+        const plan = buildThreadResolutionPlan(t, {
+          commitSha: finalSha,
+          summary: `Addressed in ${finalSha.slice(0, 8)} via goal-mode PR fix loop.`,
+        });
+        if (plan.replyBody) {
+          forge.replyThread({ pr: prRef, threadId: plan.threadId, body: plan.replyBody });
+        }
+        if (plan.shouldResolve) {
+          forge.resolveThread({ pr: prRef, threadId: plan.threadId });
+          resolvedCount += 1;
+        }
+      } catch (err) {
+        log.warn(`[PR #${prRef}] Could not resolve thread ${t.id}: ${err.message}`);
+      }
+    }
+
+    log.ok(`[PR #${prRef}] Goal-mode fix complete (${finalSha.slice(0, 8)}): resolved ${resolvedCount}/${fixTargets.length} thread(s) and pushed update.`);
+    if (triage.questionThreads.length > 0) {
+      log.warn(`[PR #${prRef}] ${triage.questionThreads.length} question thread(s) remain open for human response.`);
+    }
+    return 0;
   }
 
   const repoRoot = requireRepo(opts);
