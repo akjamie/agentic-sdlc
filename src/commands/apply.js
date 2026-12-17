@@ -834,7 +834,16 @@ export async function executeApply(changeId, opts = {}) {
     }
     const triageOut = {};
     const guardExit = applyGuard(changeId, opts.fromPr ? { ...opts, _triageOut: triageOut } : opts);
-    if (guardExit !== 0 || !opts.fromPr || opts.resolveThread || opts.guardOnly || opts.agent || opts.dryRun || opts.json || process.env.NODE_TEST_CONTEXT) {
+    const isIdeAgentEnv = Boolean(
+      opts.guardOnly
+      || opts.agent
+      || process.env.ASDLC_AGENT === '1'
+      || process.env.ASDLC_AGENT === 'true'
+      || process.env.CLAUDECODE === '1'
+      || process.env.CLAUDE_CODE_ENTRYPOINT
+      || process.env.CURSOR_AGENT === '1'
+    );
+    if (guardExit !== 0 || !opts.fromPr || opts.resolveThread || isIdeAgentEnv || opts.dryRun || opts.json || process.env.NODE_TEST_CONTEXT) {
       return guardExit;
     }
     const { prRef, branch, slug: prSlug, repoRoot: prRepoRoot, forge, triage, fixTargets = [] } = triageOut;
