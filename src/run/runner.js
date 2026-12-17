@@ -628,7 +628,8 @@ export async function runChangeDag(changeId, opts = {}) {
         if (wt) {
           if (wt.sharedIntegration) {
             git(['checkout', '-f', '-q', intWt.branch], intWt.worktreePath, { allowFail: true });
-            for (const rel of getDirtyWorktreePaths(intWt.worktreePath)) {
+            const inPlaceIgnore = intWt.inPlace ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/'] : [];
+            for (const rel of getDirtyWorktreePaths(intWt.worktreePath, { ignorePrefixes: inPlaceIgnore })) {
               try { fs.rmSync(path.join(intWt.worktreePath, rel), { recursive: true, force: true }); } catch { /* ignore */ }
             }
             if (!preserveTaskBranch && wt.branch) {
