@@ -673,9 +673,14 @@ export function createHarnessExecutor({
     if (mustHaveRed && !redCommit) {
       return { blocked: true, reason: 'missing_red_commit (policy runner.require_red_commit=true requires separate Red and Green commits)' };
     }
-    const scopedTestFiles = Array.isArray(task.files)
+    const taskScopeTestFiles = Array.isArray(task.files)
       ? task.files.filter((f) => isTestFile(f) && fs.existsSync(path.join(worktreePath, f)))
       : [];
+    const committedTestFiles = (git(['diff', '--name-only', `${baseSha}..${greenCommit}`], worktreePath, { allowFail: true }) || '')
+      .split(/\r?\n/)
+      .map((f) => f.trim().replace(/\\/g, '/'))
+      .filter((f) => f && isTestFile(f) && fs.existsSync(path.join(worktreePath, f)));
+    const scopedTestFiles = [...new Set(taskScopeTestFiles.length > 0 ? taskScopeTestFiles : committedTestFiles)];
     let effectiveTaskTestCmd = testCommandOverride;
     if (!effectiveTaskTestCmd && scopedTestFiles.length > 0) {
       try {
@@ -789,7 +794,7 @@ export function createHarnessExecutor({
           role: 'impl',
           model,
           cwd: worktreePath,
-          logPath: logFile ? logFile.replace(/\.log$/, '.heal.log') : null,
+          logPath: logPath ? logPath.replace(/\.log$/, '.heal.log') : null,
           signal,
           adapterOverride,
           prompt: [
@@ -821,7 +826,11 @@ export function createHarnessExecutor({
           requireClean: true,
           ignorePrefixes: inPlaceIgnore,
         });
-      } catch { /* fall through to blocked */ }
+      } catch (healErr) {
+        if (logPath) {
+          try { fs.appendFileSync(logPath, `\n[self-heal error] ${healErr?.message || healErr}\n`, 'utf8'); } catch { /* ignore */ }
+        }
+      }
     }
 
     if (!testRun.report.passed) {
