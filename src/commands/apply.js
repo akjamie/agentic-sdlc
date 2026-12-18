@@ -201,7 +201,7 @@ export function applyGuard(changeId, opts = {}) {
     }
   }
 
-  const emit = (fn, msg) => { if (!opts.json) fn(msg); };
+  const emit = (fn, msg) => { if (!opts.json && !opts.quiet) fn(msg); };
   const escalatedInImpl = exists(metaPath) && /^\s*escalatedInImpl:\s*['"]?true['"]?\s*$/mi.test(readText(metaPath));
   const isSinglePr = resolvedMode !== 'spec-first' && (
     (escalatedInImpl && meta.status === 'ready_for_impl')
@@ -450,7 +450,7 @@ export function applyGuard(changeId, opts = {}) {
     }
   }
 
-  if (!opts.v2Dag) {
+  if (!opts.v2Dag && !opts.quiet) {
     if (isAutoPr) {
       log.info(`Auto-PR delegation: ENABLED (agent is authorized to open Implementation PR once tasks & verify pass).`);
     } else {
@@ -714,6 +714,7 @@ export async function runV2ApplyPipeline({
       initialStateForTui = deriveState(loadLedger(repoRoot, slug), tasksDocForTui);
     } catch { /* ignore */ }
   }
+  const applyVerbosity = opts.quiet ? 'quiet' : (opts.verbose ? 'verbose' : 'normal');
   const tui = createApplyTui({
     slug,
     level: levelInfo?.effectiveLevel || '',
@@ -724,6 +725,7 @@ export async function runV2ApplyPipeline({
     reviewModel: hCfg.reviewModel,
     tasksDoc: tasksDocForTui,
     initialState: initialStateForTui,
+    verbosity: applyVerbosity,
   });
   if (!opts.json) {
     tui.printBanner();
@@ -860,11 +862,11 @@ export async function runV2ApplyPipeline({
       durationMs: res.durationMs,
       state: res.state,
     });
-    if (reviewLoopResult) {
+    if (reviewLoopResult && !opts.quiet) {
       const reasonSuffix = reviewLoopResult.reason ? `, reason: ${reviewLoopResult.reason}` : '';
       log.info(`  review: ${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds}${reasonSuffix})`);
     }
-    if (res.status === 'completed') {
+    if (res.status === 'completed' && !opts.quiet) {
       const topo = resolveTopology({ repoRoot, slug, baseRef: baseBranch, cliMode: opts.mode });
       if (topo.isSinglePr) {
         const drift = computePlanDrift(repoRoot, slug);
@@ -962,7 +964,7 @@ export async function runV2ApplyPipeline({
         }
       }
       res.pr = prResult;
-    } else if (!opts.json) {
+    } else if (!opts.json && !opts.quiet) {
       log.info(`  Next: run \`asdlc verify ${slug}\` and \`asdlc pr ${slug}\` (or pass \`--auto-pr\`).`);
     }
   }
@@ -1163,7 +1165,7 @@ export async function executeApply(changeId, opts = {}) {
       hint: 'Ensure proposal.md has a valid ## Impact YAML paths block and spec ACs, or pass --guard-only for V1.',
     });
   }
-  if (dagPrep.message && !opts.json) {
+  if (dagPrep.message && !opts.json && !opts.quiet) {
     log.ok(dagPrep.message);
   }
 
@@ -1201,6 +1203,8 @@ export function register(program) {
     .option('--json', 'output triage or resolution plan as structured JSON')
     .option('--auto-pr', 'explicitly delegate authority to automatically open Implementation PR after verification passes')
     .option('--no-auto-pr', 'disable automatic Implementation PR creation (default)')
+    .option('--verbose', 'show per-task file events, log paths, ACs, and detailed timings')
+    .option('--quiet', 'only show failures, pauses, and the final summary')
     .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')
     .option('--guard-only', 'only run pre-implementation guard checks in terminal without starting the AI TDD loop')
     .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())

@@ -150,7 +150,11 @@ export function renderLogo({ subtitle = 'Agentic Engineering Engine', stream = p
   return [line1, line2];
 }
 
-export function renderDagStatusLines(slug, tasksDoc, dagState, { stream = process.stdout } = {}) {
+export function renderDagStatusLines(slug, tasksDoc, dagState, {
+  stream = process.stdout,
+  verbose = false,
+  maxItems = 12,
+} = {}) {
   const c = makePainters(stream);
   const summary = summarizeDagTasks(tasksDoc, dagState);
   const lines = [];
@@ -162,7 +166,22 @@ export function renderDagStatusLines(slug, tasksDoc, dagState, { stream = proces
       `${summary.pending.length ? ` · ${summary.pending.length} pending` : ''})`)}`
   );
 
-  for (const t of tasksDoc?.tasks || []) {
+  const allTasks = tasksDoc?.tasks || [];
+  const visibleTasks = verbose
+    ? allTasks
+    : allTasks.filter((t) => {
+        const status = dagState?.tasks?.[t.id]?.status || 'pending';
+        return status !== 'done';
+      });
+  const capped = !verbose && visibleTasks.length > maxItems
+    ? visibleTasks.slice(0, maxItems)
+    : visibleTasks;
+
+  if (capped.length === 0 && summariesDone(summary) && allTasks.length > 0) {
+    lines.push(`  ${c.green('✓')} all ${summary.done.length} task(s) done`);
+  }
+
+  for (const t of capped) {
     const st = dagState?.tasks?.[t.id] || { status: 'pending' };
     const status = st.status || 'pending';
     let icon = c.dim('○');
@@ -178,7 +197,15 @@ export function renderDagStatusLines(slug, tasksDoc, dagState, { stream = proces
     const title = t.title ? ` ${t.title}` : '';
     lines.push(`  ${icon} ${c.bold(t.id)}${title}${suffix}`);
   }
+
+  if (!verbose && visibleTasks.length > capped.length) {
+    lines.push(`  ${c.dim(`… +${visibleTasks.length - capped.length} more task(s) (use --verbose to list all)`)}`);
+  }
   return lines;
+}
+
+function summariesDone(summary) {
+  return summary.done.length === summary.total && summary.total > 0;
 }
 
 export function createApplyTui({
@@ -191,9 +218,17 @@ export function createApplyTui({
   reviewModel = '',
   tasksDoc = null,
   initialState = null,
+  verbosity = 'normal',
   stream = process.stdout,
 } = {}) {
   const c = makePainters(stream);
+  const isVerbose = verbosity === 'verbose';
+  const isQuiet = verbosity === 'quiet';
+  const isNormal = !isVerbose && !isQuiet;
+  const clip = (text, max = 64) => {
+    const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+    return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`;
+  };
   const taskMap = new Map((tasksDoc?.tasks || []).map((t) => [t.id, t]));
   const totalTasks = taskMap.size || Object.keys(initialState?.tasks || {}).length;
   const runStartedAt = Date.now();
@@ -228,7 +263,17 @@ export function createApplyTui({
   const taskRuntime = new Map();
   const getTaskRt = (id) => {
     if (!taskRuntime.has(id)) {
-      taskRuntime.set(id, { seenFiles: new Set(), printedFiles: 0, extraFiles: 0, headerPrinted: false, lastIdleLogged: 0 });
+      taskRuntime.set(id, {
+        seenFiles: new Set(),
+        printedFiles: 0,
+        extraFiles: 0,
+        headerPrinted: false,
+        lastIdleLogged: 0,
+        logPath: null,
+        title: '',
+        agentDurationSec: null,
+        commitCount: null,
+      });
     }
     return taskRuntime.get(id);
   };
@@ -300,6 +345,7 @@ export function createApplyTui({
   };
 
   const printBanner = () => {
+    if (isQuiet) return;
     const init = summarizeDagTasks(tasksDoc, initialState);
     const hasDistinctReview = Boolean(
       (reviewHarness && reviewHarness !== harness) ||
@@ -337,23 +383,30 @@ export function createApplyTui({
     writeLine(`  ${header}`);
     if (init.total > 0) writeLine(`  ${c.dim(counts)}`);
     writeLine(`  ${c.dim('─'.repeat(64))}`);
-    panelEnabled = true;
+    panelEnabled = !isQuiet;
     renderPanel();
   };
 
   const handleProgress = (ev) => {
     const rt = getTaskRt(ev.taskId);
     if (ev.type === 'log_path') {
-      rt.headerPrinted = true;
       const t = taskMap.get(ev.taskId);
       const title = ev.title || t?.title || '';
+      rt.title = title;
+      rt.logPath = ev.logPath;
       const acs = ev.ac?.length ? ev.ac : (t?.ac || []);
       const acPart = acs.length ? ` ${c.dim(`(${acs.join(', ')})`)}` : '';
-      writeLine('');
-      writeLine(`${c.cyan('▸')} ${c.bold(`[${ev.taskId}]`)} ${title}${acPart}`);
-      writeLine(`  ${c.dim(`log: ${ev.logPath}`)}`);
-      startTicker(ev.taskId, `running '${ev.harness || harness}'...`);
+      if (isVerbose) {
+        rt.headerPrinted = true;
+        writeLine('');
+        writeLine(`${c.cyan('▸')} ${c.bold(`[${ev.taskId}]`)} ${title}${acPart}`);
+        writeLine(`  ${c.dim(`log: ${ev.logPath}`)}`);
+      }
+      if (!isQuiet) {
+        startTicker(ev.taskId, `running '${ev.harness || harness}'...`);
+      }
     } else if (ev.type === 'file') {
+      if (!isVerbose) return;
       const key = ev.file;
       if (rt.seenFiles.has(key)) return;
       rt.seenFiles.add(key);
@@ -365,19 +418,29 @@ export function createApplyTui({
         rt.extraFiles += 1;
       }
     } else if (ev.type === 'idle') {
+      if (isQuiet) return;
       if (c.isTTY) {
         activeTaskLabel = `waiting on '${ev.harness}' (idle ${ev.idleSec}s)`;
         renderPanel();
-      } else if (ev.idleSec >= 60 && ev.idleSec - rt.lastIdleLogged >= 60) {
+      } else if (isVerbose && ev.idleSec >= 60 && ev.idleSec - rt.lastIdleLogged >= 60) {
         rt.lastIdleLogged = ev.idleSec;
         writeLine(`  ${c.dim(`… waiting on '${ev.harness}' (idle ${ev.idleSec}s · total ${ev.totalSec}s)`)}`);
+      } else if (isNormal && ev.idleSec >= 120 && ev.idleSec - rt.lastIdleLogged >= 120) {
+        rt.lastIdleLogged = ev.idleSec;
+        writeLine(`  ${c.dim(`… still running '${ev.harness}' (idle ${ev.idleSec}s · total ${ev.totalSec}s)`)}`);
       }
     } else if (ev.type === 'harness_done') {
+      rt.agentDurationSec = ev.durationSec;
+      rt.commitCount = ev.commitCount;
       activeTaskLabel = 'verifying tests...';
-      if (rt.extraFiles > 0) {
-        writeLine(`  ${c.dim(`… +${rt.extraFiles} more file(s) (see log)`)}`);
+      if (isVerbose) {
+        if (rt.extraFiles > 0) {
+          writeLine(`  ${c.dim(`… +${rt.extraFiles} more file(s) (see log)`)}`);
+        }
+        writeLine(`  ${c.green('✓')} agent finished in ${ev.durationSec}s (${ev.commitCount} commit(s)) ${c.dim('· verifying tests...')}`);
+      } else if (c.isTTY && panelEnabled && !isQuiet) {
+        renderPanel();
       }
-      writeLine(`  ${c.green('✓')} agent finished in ${ev.durationSec}s (${ev.commitCount} commit(s)) ${c.dim('· verifying tests...')}`);
     }
   };
 
@@ -388,6 +451,7 @@ export function createApplyTui({
     }
     if (ev.type === 'task.requeued') {
       if (taskId) statusByTask.set(taskId, 'pending');
+      if (c.isTTY && panelEnabled) renderPanel();
       return;
     }
     if (ev.type === 'task.interrupted') {
@@ -408,9 +472,18 @@ export function createApplyTui({
     if (ev.type === 'merged') {
       stopTicker();
       if (taskId) statusByTask.set(taskId, 'done');
+      if (isQuiet) return;
+      const rt = getTaskRt(taskId);
       const counts = getLiveCounts();
-      const progress = counts.total > 0 ? c.dim(` [${counts.done}/${counts.total} done]`) : '';
-      writeLine(`  ${c.green('✓')} ${c.bold('TDD red → green → merged')}${progress}`);
+      const progress = counts.total > 0 ? c.dim(` [${counts.done}/${counts.total}]`) : '';
+      const title = taskMap.get(taskId)?.title || rt.title || '';
+      const metaParts = [];
+      if (rt.agentDurationSec !== null) metaParts.push(`${rt.agentDurationSec}s`);
+      if (rt.commitCount !== null) metaParts.push(`${rt.commitCount} commit(s)`);
+      const meta = metaParts.length ? ` ${c.dim(`· ${metaParts.join(', ')}`)}` : '';
+      const label = title ? ` ${clip(title, 60)}` : ` ${c.dim('TDD red → green → merged')}`;
+      writeLine(`  ${c.green('✓')} ${c.bold(`[${taskId}]`)}${label}${meta}${progress}`);
+      if (c.isTTY && panelEnabled) renderPanel();
       return;
     }
     if (ev.type === 'blocked') {
@@ -422,12 +495,17 @@ export function createApplyTui({
       if (rawReason === 'upstream_dependency_blocked') {
         return;
       }
+      const rt = taskId ? getTaskRt(taskId) : null;
       const icon = retryable ? c.yellow('↻') : c.red('✗');
-      const prefix = taskId && !getTaskRt(taskId).headerPrinted ? `${c.bold(`[${taskId}]`)} ` : '  ';
+      const prefix = taskId && !rt?.headerPrinted ? `${c.bold(`[${taskId}]`)} ` : '  ';
       const dirtyHint = Array.isArray(ev.payload?.dirtyPaths) && ev.payload.dirtyPaths.length > 0
         ? c.dim(` (${ev.payload.dirtyPaths.slice(0, 3).join(', ')})`)
         : '';
       writeLine(`${prefix}${icon} ${reason}${dirtyHint}`);
+      if (rt?.logPath && !isVerbose) {
+        writeLine(`    ${c.dim(`log: ${rt.logPath}`)}`);
+      }
+      if (c.isTTY && panelEnabled) renderPanel();
       return;
     }
     if (ev.type === 'run.paused' || ev.type === 'run.finished') {
@@ -441,6 +519,7 @@ export function createApplyTui({
     stopTicker();
     panelEnabled = false;
     clearSpinner();
+    if (isQuiet) return;
     writeLine('');
     writeLine(`${c.cyan('▸')} ${c.bold('[Review]')} ${rHarness}${rModel ? ` ${c.dim(`(${rModel})`)}` : ''}`);
   };
@@ -458,16 +537,16 @@ export function createApplyTui({
     const summary = summarizeDagTasks(tasksDoc, state);
     const dur = formatDuration(durationMs);
 
-    writeLine('');
+    if (!isQuiet) writeLine('');
     if (status === 'paused') {
-      writeLine(`${c.yellow('⏸')} ${c.bold(`Paused: ${humanizeReason(pausedReason || 'checkpoint')}`)} ${c.dim(`(${dur})`)}`);
+      writeLine(`${c.yellow('⏸')} ${c.bold(`Paused: ${humanizeReason(pausedReason || 'checkpoint')}`)} ${c.dim(`(${dur} · ${summary.done.length}/${summary.total} done)`)}`);
     } else if (status === 'completed') {
       writeLine(`${c.green('✓')} ${c.bold(`All ${summary.total} task(s) completed`)} ${c.dim(`(${dur})`)}`);
     } else {
-      writeLine(`${c.red('✗')} ${c.bold(`Run finished with status '${status}'`)} ${c.dim(`(${dur})`)}`);
+      writeLine(`${c.red('✗')} ${c.bold(`Run finished with status '${status}'`)} ${c.dim(`(${dur} · ${summary.done.length}/${summary.total} done)`)}`);
     }
 
-    if (summary.done.length > 0) {
+    if (isVerbose && summary.done.length > 0) {
       writeLine(`  ${c.green('Done')} (${summary.done.length}):      ${formatIdList(summary.done)}`);
     }
     if (summary.retryable.length > 0) {
@@ -508,9 +587,13 @@ export function createPlanTui({
   harness = '',
   model = '',
   intakeAttached = '',
+  verbosity = 'normal',
   stream = process.stdout,
 } = {}) {
   const c = makePainters(stream);
+  const isVerbose = verbosity === 'verbose';
+  const isQuiet = verbosity === 'quiet';
+  const isNormal = !isVerbose && !isQuiet;
   let spinnerActive = false;
   let spinnerTick = 0;
   let ticker = null;
@@ -549,6 +632,7 @@ export function createPlanTui({
   };
 
   const printBanner = () => {
+    if (isQuiet) return;
     const levelLabel = level ? `${level}${track ? ` (${track})` : ''}` : null;
     const meta = [
       levelLabel,
@@ -571,10 +655,11 @@ export function createPlanTui({
   };
 
   const startRound = (round, maxRounds, logPath) => {
+    if (isQuiet) return;
     lastIdleLogged = 0;
     writeLine('');
     writeLine(`${c.cyan('▸')} ${c.bold(`[Spec Round ${round}/${maxRounds}]`)} authoring spec...`);
-    writeLine(`  ${c.dim(`log: ${logPath}`)}`);
+    if (isVerbose) writeLine(`  ${c.dim(`log: ${logPath}`)}`);
     activeLabel = `running '${harness}'...`;
     activeStartedAt = Date.now();
     if (c.isTTY) {
@@ -586,22 +671,28 @@ export function createPlanTui({
   };
 
   const handleFile = (action, file, sizeKb) => {
+    if (!isVerbose) return;
     const sym = action === 'created' ? c.green('+') : c.yellow('~');
     writeLine(`  ${sym} ${file} ${c.dim(`(${sizeKb} KB)`)}`);
   };
 
   const handleIdle = (idleSec, totalSec) => {
+    if (isQuiet) return;
     if (c.isTTY) {
       activeLabel = `waiting on '${harness}' (idle ${idleSec}s)`;
       renderSpinner();
-    } else if (idleSec >= 60 && idleSec - lastIdleLogged >= 60) {
+    } else if (isVerbose && idleSec >= 60 && idleSec - lastIdleLogged >= 60) {
       lastIdleLogged = idleSec;
       writeLine(`  ${c.dim(`… waiting on '${harness}' (idle ${idleSec}s · total ${totalSec}s)`)}`);
+    } else if (isNormal && idleSec >= 120 && idleSec - lastIdleLogged >= 120) {
+      lastIdleLogged = idleSec;
+      writeLine(`  ${c.dim(`… still running '${harness}' (idle ${idleSec}s · total ${totalSec}s)`)}`);
     }
   };
 
   const finishRound = (round, maxRounds, elapsedSec) => {
     stop();
+    if (isQuiet) return;
     writeLine(`  ${c.green('✓')} round ${round}/${maxRounds} completed in ${elapsedSec}s`);
   };
 

@@ -148,7 +148,9 @@ export function statusChange(changeId, opts = {}) {
         const events = loadLedger(repoRoot, slug);
         const dagState = deriveState(events, parsed.doc);
         log.plain('');
-        for (const line of renderDagStatusLines(slug, parsed.doc, dagState)) {
+        for (const line of renderDagStatusLines(slug, parsed.doc, dagState, {
+          verbose: Boolean(opts.verbose),
+        })) {
           log.plain(line);
         }
       } catch { /* ignore ledger read errors in human status */ }
@@ -327,6 +329,7 @@ export function register(program) {
     .option('--metrics', 'show team governance metrics & gate friction dashboard')
     .option('--days <count>', 'number of days to aggregate metrics for', '30')
     .option('--report <path>', 'export metrics report to a Markdown file')
+    .option('--verbose', 'list every DAG task instead of only non-done tasks')
     .option('--repo-root <path>')
     .option('--json', 'output machine-readable JSON')
     .action((changeId, opts) => {
