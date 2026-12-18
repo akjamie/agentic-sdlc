@@ -686,6 +686,59 @@ console.log(JSON.stringify({ sessionId: 'impl-1', result: 'ok', text: 'done' }))
   }
 });
 
+test('review fix loop preserves in-place WIP branch when aborted mid-fix and reports progress', async () => {
+  const dir = setupTempRepo('goal-review-preserve');
+  try {
+    const reviewAdapter = {
+      id: 'mock-review-changes',
+      command: process.execPath,
+      useStdin: false,
+      buildArgs: () => ['-e', 'console.log(JSON.stringify({ sessionId: "rev-1", verdict: "REQUEST_CHANGES", result: "fix blockers" }));'],
+    };
+    const hangingImplAdapter = {
+      id: 'mock-review-fix-hang',
+      command: process.execPath,
+      useStdin: false,
+      buildArgs: () => ['-e', "require('fs').writeFileSync('src/fix.txt', 'wip-fix\\n'); setTimeout(() => {}, 30000);"],
+    };
+    const progress = [];
+    const ac = new AbortController();
+    const abortTimer = setTimeout(() => ac.abort(), 500);
+    try {
+      await assert.rejects(
+        () => runReviewFixLoop({
+          implHarness: 'opencode',
+          reviewHarness: 'agy',
+          repoRoot: dir,
+          slug: 'goal-review-preserve',
+          runId: 'preserve-run',
+          integrationBranch: 'main',
+          baseRef: 'main',
+          inPlace: true,
+          signal: ac.signal,
+          implAdapterOverride: hangingImplAdapter,
+          reviewAdapterOverride: reviewAdapter,
+          onProgress: (ev) => progress.push(ev),
+        }),
+        (err) => err?.code === 'ABORTED'
+      );
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    assert.ok(progress.some((e) => e.type === 'review_done' && e.verdict === 'REQUEST_CHANGES'));
+    assert.ok(progress.some((e) => e.type === 'review_fix_start' && e.round === 1));
+    const failedEv = progress.find((e) => e.type === 'review_fix_done' && e.ok === false);
+    assert.ok(failedEv, 'review_fix_done failure event must be emitted');
+    assert.equal(failedEv.preservedBranch, 'asdlc/task/goal-review-preserve/preserve-run/review-fix-1');
+    const branches = gitExec(['branch', '--list', failedEv.preservedBranch], dir);
+    assert.match(branches, /review-fix-1/);
+    assert.equal(gitExec(['show', `${failedEv.preservedBranch}:src/fix.txt`], dir), 'wip-fix');
+    assert.equal(gitExec(['branch', '--show-current'], dir), 'main');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('runReviewFixLoop propagates review harness quota failures with review stage metadata', async () => {
   const dir = setupTempRepo('goal-review-quota');
   try {

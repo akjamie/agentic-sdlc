@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { sddRunDir, changeDir, resolveTasksYamlPath } from '../lib/paths.js';
-import { git, lastCommitTouching } from '../lib/git.js';
+import { git, lastCommitTouching, safeCommit } from '../lib/git.js';
 import { fail, AsdlcError } from '../lib/errors.js';
 import { loadPolicy, changeLockedPaths } from '../lib/policy.js';
 import { spawnSupervised, formatShellCommand, DEFAULT_TASK_TIMEOUT_MS, DEFAULT_STALL_TIMEOUT_MS } from './process.js';
@@ -1281,7 +1281,12 @@ export async function runReviewFixLoop({
   inPlace = false,
   implAdapterOverride = null,
   reviewAdapterOverride = null,
+  onProgress = null,
 }) {
+  const notify = (ev) => {
+    if (typeof onProgress !== 'function') return;
+    try { onProgress(ev); } catch { /* ignore UI progress errors */ }
+  };
   let review = await invokeReviewSession({
     harness: reviewHarness,
     model: reviewModel,
@@ -1292,6 +1297,14 @@ export async function runReviewFixLoop({
     baseRef,
     signal,
     adapterOverride: reviewAdapterOverride,
+  });
+  notify({
+    type: 'review_done',
+    afterFixRound: 0,
+    verdict: review.verdict,
+    harness: reviewHarness,
+    model: reviewModel,
+    skipped: Boolean(review.skipped),
   });
 
   if (review.verdict === 'APPROVE') {
@@ -1307,6 +1320,10 @@ export async function runReviewFixLoop({
     const fixBranch = `asdlc/task/${slug}/${runId || 'review'}/${fixTaskId}`;
     let wt;
     let intWtPath = null;
+    let roundSucceeded = false;
+    let fixFailureReason = 'failed';
+    let preservedBranch = null;
+    let caughtError = null;
     if (inPlace) {
       const baseSha = (git(['rev-parse', integrationBranch], repoRoot, { allowFail: true }) || '').trim()
         || (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
@@ -1315,6 +1332,7 @@ export async function runReviewFixLoop({
     } else {
       wt = createTaskWorktree(repoRoot, slug, runId || 'review', fixTaskId, { fromRef: integrationBranch, attempt: round });
     }
+    const inPlaceIgnore = wt.inPlace ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/'] : [];
     try {
       appendEvent(repoRoot, slug, {
         runId: runId || 'review',
@@ -1334,6 +1352,14 @@ export async function runReviewFixLoop({
       ].join('\n');
 
       const logPath = path.join(sddRunDir(repoRoot, slug, runId || 'review'), `${fixTaskId}.log`);
+      notify({
+        type: 'review_fix_start',
+        round,
+        maxRounds: maxFixRounds,
+        harness: implHarness,
+        model: implModel,
+        logPath: path.relative(repoRoot, logPath),
+      });
       await invokeHarness({
         harness: implHarness,
         role: 'impl',
@@ -1345,16 +1371,17 @@ export async function runReviewFixLoop({
         adapterOverride: implAdapterOverride,
       });
 
-      const inPlaceIgnore = wt.inPlace ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/'] : [];
       if (fixScope.length > 0) {
         const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, fixScope, { ignorePrefixes: inPlaceIgnore });
         if (!scopeCheck.ok) {
+          fixFailureReason = `scope violation: ${scopeCheck.violations.slice(0, 5).join(', ')}`;
           return { ok: false, rounds: round, reason: `fix_scope_violation:${scopeCheck.violations.slice(0, 5).join(',')}`, review };
         }
       }
 
       const fixDirtyPaths = getDirtyWorktreePaths(wt.worktreePath, { ignorePrefixes: inPlaceIgnore });
       if (fixDirtyPaths.length > 0) {
+        fixFailureReason = 'dirty worktree before trusted test';
         return { ok: false, rounds: round, reason: 'fix_dirty_worktree_before_test', dirtyPaths: fixDirtyPaths.slice(0, 10), review };
       }
 
@@ -1370,6 +1397,7 @@ export async function runReviewFixLoop({
         ignorePrefixes: inPlaceIgnore,
       });
       if (!testRun.report.passed) {
+        fixFailureReason = `trusted test failed: exit_${testRun.exitCode}`;
         return { ok: false, rounds: round, reason: `fix_test_failed:exit_${testRun.exitCode}`, review };
       }
 
@@ -1381,12 +1409,14 @@ export async function runReviewFixLoop({
         intWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${runId || 'review'}-fix-int-${round}`);
         const added = git(['worktree', 'add', intWtPath, integrationBranch], repoRoot, { allowFail: true });
         if (added === null || !fs.existsSync(intWtPath)) {
+          fixFailureReason = 'could not create fix integration worktree';
           return { ok: false, rounds: round, reason: 'fix_integration_checkout_failed', review };
         }
         mergeTargetPath = intWtPath;
       }
       const merged = mergeTaskNoFf(mergeTargetPath, wt.branch, fixTaskId);
       if (!merged.ok) {
+        fixFailureReason = merged.conflict ? 'merge conflict' : 'no changes to merge';
         return { ok: false, rounds: round, reason: merged.conflict ? 'fix_merge_conflict' : 'fix_produced_no_changes', review };
       }
 
@@ -1396,19 +1426,71 @@ export async function runReviewFixLoop({
         taskId: fixTaskId,
         payload: { mergeCommit: merged.mergeCommit, taskBranch: wt.branch, reportDigest: testRun.report.reportDigest },
       });
+      roundSucceeded = true;
+    } catch (err) {
+      caughtError = err;
+      fixFailureReason = err?.code === 'HARNESS_STALLED'
+        ? `stalled after ${err.stallTimeoutMs || 0}ms`
+        : (err?.code === 'HARNESS_TIMEOUT' ? 'hard timeout' : (err?.message || 'failed'));
+      throw err;
     } finally {
+      // On timeout/stall/failure, preserve an in-place fix round's branch and WIP changes
+      // instead of discarding them during cleanup.
+      if (!roundSucceeded && wt) {
+        try {
+          const dirty = getDirtyWorktreePaths(wt.worktreePath, { ignorePrefixes: inPlaceIgnore });
+          for (const rel of dirty) {
+            git(['add', '--', rel], wt.worktreePath, { allowFail: true });
+          }
+          const stagedDirty = (git(['diff', '--cached', '--name-only'], wt.worktreePath, { allowFail: true }) || '').trim();
+          if (stagedDirty) {
+            safeCommit(wt.worktreePath, `wip(${fixTaskId}): preserve review-fix work before cleanup`);
+          }
+          const ahead = Number(git(['rev-list', '--count', `${wt.baseSha}..HEAD`], wt.worktreePath, { allowFail: true }) || 0);
+          if (ahead > 0) preservedBranch = wt.branch;
+        } catch { /* best-effort preservation */ }
+      }
+      if (!roundSucceeded) {
+        notify({
+          type: 'review_fix_done',
+          round,
+          maxRounds: maxFixRounds,
+          ok: false,
+          reason: fixFailureReason,
+          preservedBranch,
+        });
+      }
       if (intWtPath && fs.existsSync(intWtPath)) {
         git(['worktree', 'remove', '--force', intWtPath], repoRoot, { allowFail: true });
         fs.rmSync(intWtPath, { recursive: true, force: true });
       }
       if (wt?.inPlace) {
         git(['checkout', '-f', '-q', integrationBranch], repoRoot, { allowFail: true });
-        git(['branch', '-D', wt.branch], repoRoot, { allowFail: true });
-      } else {
-        removeTaskWorktree(repoRoot, wt.worktreePath, wt.branch);
+        if (!preservedBranch) {
+          git(['branch', '-D', wt.branch], repoRoot, { allowFail: true });
+        }
+      } else if (wt) {
+        removeTaskWorktree(repoRoot, wt.worktreePath, preservedBranch ? null : wt.branch);
+      }
+      if (caughtError && preservedBranch) {
+        caughtError.preservedBranch = preservedBranch;
       }
     }
+    if (roundSucceeded) {
+      notify({
+        type: 'review_fix_done',
+        round,
+        maxRounds: maxFixRounds,
+        ok: true,
+      });
+    }
 
+    notify({
+      type: 'review_start',
+      afterFixRound: round,
+      harness: reviewHarness,
+      model: reviewModel,
+    });
     review = await invokeReviewSession({
       harness: reviewHarness,
       model: reviewModel,
@@ -1420,9 +1502,17 @@ export async function runReviewFixLoop({
       signal,
       adapterOverride: reviewAdapterOverride,
     });
+    notify({
+      type: 'review_done',
+      afterFixRound: round,
+      verdict: review.verdict,
+      harness: reviewHarness,
+      model: reviewModel,
+      skipped: Boolean(review.skipped),
+    });
 
     if (review.verdict === 'APPROVE') {
-      return { ok: true, rounds: round, review };
+      return { ok: true, rounds: round, review, ...(preservedBranch ? { preservedBranch } : {}) };
     }
   }
 

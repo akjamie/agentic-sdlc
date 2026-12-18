@@ -279,6 +279,31 @@ test('createApplyTui renders live Overall parent panel in TTY mode with updating
   assert.match(out, /Overall \(demo\).*1\/2 \(50%\).*1 pending/);
 });
 
+test('createApplyTui renders review verdicts and review-fix phase progress', () => {
+  const stream = makeBufferStream(false);
+  const tui = createApplyTui({
+    slug: 'demo',
+    harness: 'opencode',
+    reviewHarness: 'agy',
+    model: 'm1',
+    tasksDoc: { tasks: [] },
+    stream,
+  });
+  tui.printReviewStart('agy', 'gemini');
+  tui.handleReviewProgress({ type: 'review_done', afterFixRound: 0, verdict: 'REQUEST_CHANGES', harness: 'agy' });
+  tui.handleReviewProgress({ type: 'review_fix_start', round: 1, maxRounds: 2, harness: 'opencode', model: 'm1', logPath: '.sdd/fix.log' });
+  tui.handleReviewProgress({ type: 'review_fix_done', round: 1, maxRounds: 2, ok: true });
+  tui.handleReviewProgress({ type: 'review_start', afterFixRound: 1, harness: 'agy', model: 'gemini' });
+  tui.handleReviewProgress({ type: 'review_done', afterFixRound: 1, verdict: 'APPROVE', harness: 'agy' });
+  tui.printSummary({ status: 'completed', durationMs: 1000, state: { tasks: {} } });
+  const out = stream.text();
+  assert.match(out, /▸ \[Review\] agy \(gemini\)/);
+  assert.match(out, /\[Review\] agy: REQUEST_CHANGES/);
+  assert.match(out, /\[review-fix 1\/2\] opencode \(m1\)/);
+  assert.match(out, /\[review-fix 1\/2\] merged/);
+  assert.match(out, /\[Review after fix 1\] agy: APPROVE/);
+});
+
 test('createPlanTui renders ASDLC header with level/track and round progress', () => {
   const stream = makeBufferStream(false);
   const tui = createPlanTui({

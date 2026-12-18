@@ -36,8 +36,8 @@ Precedence order:
 
 ### Harness & Model Resolution
 - **`runner.harness`** defaults to `opencode` (`agy | claude | codex | opencode`).
-- **`runner.review.harness`** optionally overrides the harness for independent review; if unset, falls back to `runner.harness`.
-- **`runner.model`** (or `runner.impl_model`) sets the implementation model; **`runner.review.model`** (or `runner.review_model`) optionally overrides the review model and falls back to `runner.model` if unset.
+- **`runner.review.harness`** (aliases: `runner.review_harness`, `runner.reviewHarness`) optionally overrides the harness for independent review; if unset, falls back to `runner.harness`.
+- **`runner.model`** (or `runner.impl_model`) sets the implementation model; **`runner.review.model`** (aliases: `runner.review_model`, `runner.reviewModel`) optionally overrides the review model and falls back to `runner.model` if unset.
 
 ```bash
 asdlc config set runner.harness agy

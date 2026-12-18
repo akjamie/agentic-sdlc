@@ -84,6 +84,23 @@ test('Harness Config: validates adapters and resolves CLI > Env > Repo > Global 
   assert.equal(fromCli.implModel, 'cli-impl');
   assert.equal(fromCli.reviewModel, 'cli-rev');
 
+  // Accept snake_case and camelCase flat aliases while keeping nested canonical.
+  for (const [harnessKey, modelKey] of [
+    ['review_harness', 'review_model'],
+    ['reviewHarness', 'reviewModel'],
+  ]) {
+    const aliasPath = path.join(tmp, `alias-${harnessKey}.yaml`);
+    fs.writeFileSync(
+      aliasPath,
+      `runner:\n  harness: opencode\n  model: base-model\n  ${harnessKey}: agy\n  ${modelKey}: review-model\n`,
+      'utf8'
+    );
+    const aliased = resolveHarnessConfig({ customGlobalPath: aliasPath });
+    assert.equal(aliased.harness, 'opencode');
+    assert.equal(aliased.reviewHarness, 'agy');
+    assert.equal(aliased.reviewModel, 'review-model');
+  }
+
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 

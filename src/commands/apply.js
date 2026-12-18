@@ -838,6 +838,7 @@ export async function runV2ApplyPipeline({
           inPlace: Boolean(opts.inPlace),
           implAdapterOverride: adapterOverride,
           reviewAdapterOverride: adapterOverride,
+          onProgress: opts.json ? null : (ev) => tui.handleReviewProgress(ev),
         });
         res.review = reviewLoopResult.review;
         res.reviewFixRounds = reviewLoopResult.rounds;
@@ -864,7 +865,7 @@ export async function runV2ApplyPipeline({
     });
     if (reviewLoopResult && !opts.quiet) {
       const reasonSuffix = reviewLoopResult.reason ? `, reason: ${reviewLoopResult.reason}` : '';
-      log.info(`  review: ${reviewLoopResult.review?.verdict} (fixRounds=${reviewLoopResult.rounds}${reasonSuffix})`);
+      log.info(`  review: ${reviewLoopResult.review?.verdict || 'not-run'} (fixRounds=${reviewLoopResult.rounds}${reasonSuffix})`);
     }
     if (res.status === 'completed' && !opts.quiet) {
       const topo = resolveTopology({ repoRoot, slug, baseRef: baseBranch, cliMode: opts.mode });
@@ -956,6 +957,7 @@ export async function runV2ApplyPipeline({
               inPlace: Boolean(opts.inPlace),
               implAdapterOverride: adapterOverride,
               reviewAdapterOverride: adapterOverride,
+              onProgress: opts.json ? null : (ev) => tui.handleReviewProgress(ev),
             });
             res.review = reviewLoopResult.review;
             res.reviewFixRounds = (res.reviewFixRounds || 0) + reviewLoopResult.rounds;
