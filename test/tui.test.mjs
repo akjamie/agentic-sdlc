@@ -120,6 +120,37 @@ test('renderDagStatusLines formats done, retryable, and pending tasks', () => {
   assert.match(lines, /○ T3 Test/);
 });
 
+test('createApplyTui drops running count when a task is interrupted', () => {
+  const stream = makeBufferStream(true);
+  const tasksDoc = {
+    tasks: [
+      { id: 'T1', title: 'Task One' },
+      { id: 'T2', title: 'Task Two' },
+      { id: 'T3', title: 'Task Three' },
+      { id: 'T4', title: 'Task Four' },
+    ],
+  };
+  const tui = createApplyTui({
+    slug: 'demo',
+    tasksDoc,
+    initialState: {
+      tasks: {
+        T1: { status: 'done' },
+        T2: { status: 'done' },
+        T3: { status: 'pending' },
+        T4: { status: 'pending' },
+      },
+    },
+    stream,
+  });
+  tui.printBanner();
+  tui.handleEvent({ type: 'task.started', taskId: 'T3' });
+  tui.handleEvent({ type: 'task.interrupted', taskId: 'T3', payload: { reason: 'aborted' } });
+  tui.handleEvent({ type: 'task.started', taskId: 'T4' });
+  const out = stream.text();
+  assert.match(out, /Overall \(demo\).*2\/4 \(50%\).*1 running · 1 retryable · 0 pending/);
+});
+
 test('createApplyTui renders live Overall parent panel in TTY mode with updating counts', () => {
   const stream = makeBufferStream(true);
   const tasksDoc = {

@@ -88,6 +88,15 @@ export function humanizeReason(reason = '') {
   if (r === 'aborted') {
     return 'interrupted by user (will auto-retry on resume)';
   }
+  if (r.startsWith('integration_baseline_failed')) {
+    return `integration baseline failed without a new merge (${r}) — paused`;
+  }
+  if (r.startsWith('integration_revert_failed')) {
+    return `integration failed and revert failed (${r}) — paused`;
+  }
+  if (r.startsWith('integration_revert_mismatch')) {
+    return `integration failed and revert did not restore base (${r}) — paused`;
+  }
   if (r === 'harness_produced_no_commits') {
     return 'no new commits produced (will retry/verify on resume)';
   }
@@ -379,6 +388,13 @@ export function createApplyTui({
     }
     if (ev.type === 'task.requeued') {
       if (taskId) statusByTask.set(taskId, 'pending');
+      return;
+    }
+    if (ev.type === 'task.interrupted') {
+      stopTicker();
+      const rawReason = ev.payload?.reason || 'aborted';
+      if (taskId) statusByTask.set(taskId, isRetryableBlockReason(rawReason) ? 'retryable' : 'pending');
+      if (c.isTTY && panelEnabled) renderPanel();
       return;
     }
     if (ev.type === 'task.started') {

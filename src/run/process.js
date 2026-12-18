@@ -25,6 +25,7 @@ export function killProcessTree(pid, { platform = process.platform } = {}) {
       const res = spawnSync('taskkill', ['/F', '/T', '/PID', String(pid)], {
         stdio: 'ignore',
         windowsHide: true,
+        timeout: 5000,
       });
       if (res.status === 0) return true;
     } catch {
@@ -102,6 +103,7 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
     let aborted = false;
     let settled = false;
     let timer = null;
+    let forceFinishTimer = null;
 
     if (signal?.aborted) {
       resolve({
@@ -133,6 +135,10 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
         clearTimeout(timer);
         timer = null;
       }
+      if (forceFinishTimer) {
+        clearTimeout(forceFinishTimer);
+        forceFinishTimer = null;
+      }
       if (signal && onAbort) {
         signal.removeEventListener('abort', onAbort);
       }
@@ -162,9 +168,23 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
       });
     };
 
+    // If the child (or an orphaned grandchild) keeps stdio open after kill attempts,
+    // don't let the supervised invocation hang forever: close streams and settle.
+    const scheduleForceFinish = () => {
+      if (forceFinishTimer || settled) return;
+      forceFinishTimer = setTimeout(() => {
+        try { child.stdout?.destroy(); } catch { /* ignore */ }
+        try { child.stderr?.destroy(); } catch { /* ignore */ }
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        finish(timedOut || aborted ? 1 : 0, null);
+      }, 2500);
+      forceFinishTimer?.unref?.();
+    };
+
     const onAbort = () => {
       aborted = true;
       if (child.pid) killProcessTree(child.pid);
+      scheduleForceFinish();
     };
 
     if (signal) {
@@ -175,6 +195,7 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
       timer = setTimeout(() => {
         timedOut = true;
         if (child.pid) killProcessTree(child.pid);
+        scheduleForceFinish();
       }, timeoutMs);
     }
 
