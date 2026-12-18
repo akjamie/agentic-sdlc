@@ -5,7 +5,7 @@
 
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-export const RETRYABLE_BLOCK_REASON_RE = /^(?:aborted|timeout_|No trusted test runner configured|upstream_dependency_blocked|invalid_red_report:compile_or_env|harness_produced_no_commits)/;
+export const RETRYABLE_BLOCK_REASON_RE = /^(?:aborted|timeout_|No trusted test runner configured|upstream_dependency_blocked|invalid_red_report:|harness_produced_no_commits)/;
 
 function makePainters(stream = process.stdout) {
   const isTTY = Boolean(stream?.isTTY);

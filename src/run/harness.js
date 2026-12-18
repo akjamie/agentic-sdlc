@@ -763,7 +763,7 @@ export function createHarnessExecutor({
         const bootstrapManifests = ['package.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'go.mod', 'Cargo.toml', 'pyproject.toml'];
         const isGreenfieldBootstrapRed = redRun.source === 'greenfield:allowlisted'
           && bootstrapManifests.some((m) => !fs.existsSync(path.join(worktreePath, m)) && git(['cat-file', '-e', `${greenCommit}:${m}`], worktreePath, { allowFail: true }) !== null);
-        if (!redRun.report.isValidRed && !isGreenfieldBootstrapRed) {
+        if (!redRun.report.isValidRed && !isGreenfieldBootstrapRed && (mode !== 'goal' || mustHaveRed)) {
           return {
             blocked: true,
             reason: `invalid_red_report:${redRun.report.errorKind || 'not_assertion_failure'}`,
