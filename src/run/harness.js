@@ -701,10 +701,10 @@ export function createHarnessExecutor({
     if (!effectiveTaskTestCmd && scopedTestFiles.length > 0) {
       try {
         const baseTrusted = resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath });
-        if (baseTrusted.source === 'greenfield:allowlisted') {
+        if (baseTrusted.source === 'greenfield:allowlisted' || baseTrusted.source.endsWith(':package.json')) {
           taskAllowUnstructured = true;
         }
-        if (/^(?:npx(?:\s+--no-install)?\s+vitest\s+run|npx\s+jest|node\s+--test)\s*$/i.test(baseTrusted.command)) {
+        if (/^(?:npm\s+test|npx(?:\s+--no-install)?\s+vitest\s+run|npx\s+jest|node\s+--test)\s*$/i.test(baseTrusted.command)) {
           // If all scoped test files belong to one workspace with its own package.json test script,
           // run via `npm test --prefix <ws>` so workspace vitest.config (e.g. jsdom/setupFiles) is loaded.
           const wsDirs = [...new Set(scopedTestFiles.map((f) => {
