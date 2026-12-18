@@ -725,6 +725,14 @@ export async function runChangeDag(changeId, opts = {}) {
             taskId: task.id,
             payload: { reason, ...(err.detail ? { detail: err.detail } : {}) },
           }));
+        } else if (err?.code === 'HARNESS_STALLED') {
+          const stallMs = Number(err.stallTimeoutMs) || 0;
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason: stallMs > 0 ? `stalled_${stallMs}ms` : 'stalled' },
+          }));
         } else if (timedOut || err?.code === 'TASK_TIMEOUT' || err?.code === 'HARNESS_TIMEOUT') {
           // Watchdog abort sets taskAbort.signal.aborted; classify timeout BEFORE user/parent abort.
           emit(appendEvent(repoRoot, slug, {

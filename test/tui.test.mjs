@@ -31,6 +31,8 @@ test('humanizeReason translates internal codes into readable messages', () => {
   assert.match(humanizeReason('harness_quota_exceeded:review:agy'), /quota\/rate limit at review stage \(agy\)/);
   assert.match(humanizeReason('goal_retry_failed:T1:timeout_900000ms'), /T1 failed after retry/);
   assert.equal(isRetryableBlockReason('timeout_300000ms'), true);
+  assert.equal(isRetryableBlockReason('stalled_300000ms'), true);
+  assert.match(humanizeReason('stalled_300000ms'), /no progress for 300s/);
   assert.equal(isRetryableBlockReason('invalid_red_report:compile_or_env'), true);
   assert.equal(isRetryableBlockReason('scope_violation'), false);
   assert.equal(formatDuration(45200), '45.2s');

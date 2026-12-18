@@ -105,6 +105,7 @@ tasks:
    asdlc go <ID> --from-pr 1                    # Hands-off fix loop for PR review comments
    ```
    `asdlc apply` / `asdlc go` validates `runner.mode` against the change's effective risk level, confidence, and `mandatory_human_review` (and preserves Single-PR topology if a change escalated `L1 -> L2` during implementation with `escalatedInImpl: true`).
+  Liveness uses `runner.stall_timeout_ms` (default `300000` = 5m with no harness event/output or worktree file change) as the inactivity watchdog; `runner.task_timeout_ms` / `task.timeoutMs` (default `900000`) remains the hard cumulative ceiling even while heartbeats continue.
 
    **TUI Output (Compact by Default; `--quiet` for Summary Only, `--verbose` for Full Logs):**
    ```text

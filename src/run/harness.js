@@ -6,7 +6,7 @@ import { sddRunDir, changeDir, resolveTasksYamlPath } from '../lib/paths.js';
 import { git, lastCommitTouching } from '../lib/git.js';
 import { fail, AsdlcError } from '../lib/errors.js';
 import { loadPolicy, changeLockedPaths } from '../lib/policy.js';
-import { spawnSupervised, formatShellCommand, DEFAULT_TASK_TIMEOUT_MS } from './process.js';
+import { spawnSupervised, formatShellCommand, DEFAULT_TASK_TIMEOUT_MS, DEFAULT_STALL_TIMEOUT_MS } from './process.js';
 import { appendEvent, loadLedger, deriveState } from './ledger.js';
 import { runTrustedTestInWorktree, resolveTrustedTestCommand, isWorktreeClean, getDirtyWorktreePaths } from './testing.js';
 import { isTestFile } from '../lib/tdd.js';
@@ -380,7 +380,9 @@ export async function invokeHarness({
   prompt,
   cwd,
   env = {},
-  timeoutMs = 300000,
+  timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
+  heartbeat = null,
   signal = null,
   logPath = null,
   allowAutoApprove = true,
@@ -411,6 +413,8 @@ export async function invokeHarness({
     cwd,
     env,
     timeoutMs,
+    idleTimeoutMs,
+    heartbeat,
     signal,
     input,
     shell: useShell,
@@ -436,6 +440,7 @@ export async function invokeHarness({
       '--- SUMMARY ---',
       `exitCode: ${res.exitCode}`,
       `timedOut: ${res.timedOut}`,
+      `stalled: ${res.idleTimedOut}`,
       `aborted: ${res.aborted}`,
       `durationMs: ${res.durationMs}`,
       `sessionId: ${parsed.sessionId || 'none'}`,
@@ -445,6 +450,21 @@ export async function invokeHarness({
 
   if (res.aborted) {
     fail(`Harness '${adapter.id}' aborted`, { code: 'ABORTED' });
+  }
+  if (res.idleTimedOut) {
+    const stage = role === 'review' ? 'review' : 'impl';
+    const err = new AsdlcError(
+      `Harness '${adapter.id}' stalled after ${idleTimeoutMs}ms without progress during ${stage} stage`,
+      {
+        code: 'HARNESS_STALLED',
+        hint: logPath ? `Inspect diagnostic log at ${logPath}` : undefined,
+      }
+    );
+    err.harness = adapter.id;
+    err.role = role;
+    err.stage = stage;
+    err.stallTimeoutMs = idleTimeoutMs;
+    throw err;
   }
   if (res.timedOut) {
     fail(`Harness '${adapter.id}' timed out after ${timeoutMs}ms`, { code: 'HARNESS_TIMEOUT' });
@@ -530,6 +550,7 @@ export function createHarnessExecutor({
   adapterOverride = null,
   onProgress = null,
   heartbeatMs = 30000,
+  stallTimeoutMs = null,
   mode = 'guided',
 }) {
   let sharedImplSessionId = null;
@@ -597,6 +618,10 @@ export function createHarnessExecutor({
     const taskTimeoutMs = Number.isFinite(Number(requestedTimeoutMs)) && Number(requestedTimeoutMs) > 0
       ? Number(requestedTimeoutMs)
       : DEFAULT_TASK_TIMEOUT_MS;
+    const configuredStall = stallTimeoutMs ?? task.stallTimeoutMs ?? pol?.runner?.stall_timeout_ms;
+    const effectiveStallTimeoutMs = Number.isFinite(Number(configuredStall)) && Number(configuredStall) > 0
+      ? Number(configuredStall)
+      : DEFAULT_STALL_TIMEOUT_MS;
     // The harness budget is cumulative across the initial attempt, Red-heal, and
     // Green self-heal so a single task attempt can never silently outlive its timeout.
     // Deterministic test runs have their own per-run timeouts and do not consume it.
@@ -604,25 +629,27 @@ export function createHarnessExecutor({
     let lastActivityAt = startedAt;
     let lastIdleLogAt = startedAt;
     let prevSnap = snapshotWorktreeFiles();
-    const monitor = onProgress ? setInterval(() => {
+    const monitor = setInterval(() => {
       const now = Date.now();
       const curSnap = snapshotWorktreeFiles();
       for (const [rel, info] of curSnap.entries()) {
         const prev = prevSnap.get(rel);
         if (!prev || prev.sig !== info.sig) {
-          emitProg({
-            type: 'file',
-            taskId: task.id,
-            action: prev ? 'updated' : 'created',
-            file: rel,
-            sizeKb: (info.size / 1024).toFixed(1),
-          });
+          if (onProgress) {
+            emitProg({
+              type: 'file',
+              taskId: task.id,
+              action: prev ? 'updated' : 'created',
+              file: rel,
+              sizeKb: (info.size / 1024).toFixed(1),
+            });
+          }
           lastActivityAt = now;
         }
       }
       prevSnap = curSnap;
       const idleMs = now - lastActivityAt;
-      if (idleMs >= heartbeatMs && (now - lastIdleLogAt) >= heartbeatMs) {
+      if (onProgress && idleMs >= heartbeatMs && (now - lastIdleLogAt) >= heartbeatMs) {
         emitProg({
           type: 'idle',
           taskId: task.id,
@@ -632,7 +659,7 @@ export function createHarnessExecutor({
         });
         lastIdleLogAt = now;
       }
-    }, 2000) : null;
+    }, 2000);
     monitor?.unref?.();
 
     let out;
@@ -668,6 +695,8 @@ export function createHarnessExecutor({
       signal,
       allowAutoApprove: autoApprove,
       adapterOverride,
+      idleTimeoutMs: effectiveStallTimeoutMs,
+      heartbeat: () => lastActivityAt,
       onStdout: () => { lastActivityAt = Date.now(); },
       onStderr: () => { lastActivityAt = Date.now(); },
     };
@@ -681,6 +710,7 @@ export function createHarnessExecutor({
         const canRetryFresh = Boolean(sidToUse)
           && !signal?.aborted
           && err?.code !== 'HARNESS_TIMEOUT'
+          && err?.code !== 'HARNESS_STALLED'
           && err?.code !== 'HARNESS_QUOTA_EXCEEDED'
           && err?.code !== 'ABORTED';
         if (canRetryFresh) {
@@ -695,6 +725,9 @@ export function createHarnessExecutor({
         sharedImplSessionId = out.sessionId;
       }
     } catch (err) {
+      if (err?.code === 'HARNESS_STALLED') {
+        return { blocked: true, reason: `stalled_${effectiveStallTimeoutMs}ms` };
+      }
       if (err?.code === 'HARNESS_TIMEOUT' || err?.budgetExhausted) {
         return { blocked: true, reason: `timeout_${taskTimeoutMs}ms` };
       }
@@ -902,6 +935,7 @@ export function createHarnessExecutor({
               env,
               logPath: logPath ? logPath.replace(/\.log$/, '.red-heal.log') : null,
               signal,
+              idleTimeoutMs: effectiveStallTimeoutMs,
               sessionId: adapterSupportsResume ? taskSessionId : null,
               adapterOverride,
             });
@@ -924,6 +958,9 @@ export function createHarnessExecutor({
             }
           } catch (redHealErr) {
             if (redHealErr?.code === 'HARNESS_QUOTA_EXCEEDED' || redHealErr?.code === 'ABORTED') throw redHealErr;
+            if (redHealErr?.code === 'HARNESS_STALLED') {
+              return { blocked: true, reason: `stalled_${effectiveStallTimeoutMs}ms` };
+            }
             if (redHealErr?.code === 'HARNESS_TIMEOUT' || redHealErr?.budgetExhausted) {
               return { blocked: true, reason: `timeout_${taskTimeoutMs}ms` };
             }
@@ -995,6 +1032,7 @@ export function createHarnessExecutor({
           env,
           logPath: logPath ? logPath.replace(/\.log$/, `.heal-${healRound}.log`) : null,
           signal,
+          idleTimeoutMs: effectiveStallTimeoutMs,
           sessionId: adapterSupportsResume ? taskSessionId : null,
           adapterOverride,
         });
@@ -1020,6 +1058,9 @@ export function createHarnessExecutor({
         });
       } catch (healErr) {
         if (healErr?.code === 'HARNESS_QUOTA_EXCEEDED' || healErr?.code === 'ABORTED') throw healErr;
+        if (healErr?.code === 'HARNESS_STALLED') {
+          return { blocked: true, reason: `stalled_${effectiveStallTimeoutMs}ms` };
+        }
         if (healErr?.code === 'HARNESS_TIMEOUT' || healErr?.budgetExhausted) {
           return { blocked: true, reason: `timeout_${taskTimeoutMs}ms` };
         }
@@ -1108,7 +1149,8 @@ export async function invokeReviewSession({
   runId,
   integrationBranch,
   baseRef = 'HEAD',
-  timeoutMs = 300000,
+  timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
   signal = null,
   adapterOverride = null,
 }) {
@@ -1153,6 +1195,7 @@ export async function invokeReviewSession({
       prompt,
       cwd: reviewWtPath,
       timeoutMs,
+      idleTimeoutMs,
       signal,
       logPath,
       allowAutoApprove: false,

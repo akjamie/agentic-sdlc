@@ -171,6 +171,43 @@ test('M0 Process Supervision: kills entire process tree (parent + grandchild) on
   }
 });
 
+test('M0 Process Supervision: idle watchdog kills silent child before hard timeout', async () => {
+  const res = await spawnSupervised(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+    timeoutMs: 5000,
+    idleTimeoutMs: 300,
+  });
+  assert.equal(res.idleTimedOut, true);
+  assert.equal(res.timedOut, false);
+  assert.ok(res.durationMs < 3000, `expected idle kill near 300ms, got ${res.durationMs}ms`);
+});
+
+test('M0 Process Supervision: periodic output resets idle watchdog and hard timeout still applies', async () => {
+  const script = "setInterval(() => process.stdout.write('.'), 100); setTimeout(() => {}, 30000);";
+  const res = await spawnSupervised(process.execPath, ['-e', script], {
+    timeoutMs: 1000,
+    idleTimeoutMs: 450,
+  });
+  assert.equal(res.idleTimedOut, false);
+  assert.equal(res.timedOut, true);
+  assert.ok(res.stdout.length > 0);
+});
+
+test('M0 Process Supervision: external heartbeat resets idle watchdog and hard timeout still applies', async () => {
+  let lastExternal = Date.now();
+  const beat = setInterval(() => { lastExternal = Date.now(); }, 100);
+  try {
+    const res = await spawnSupervised(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+      timeoutMs: 900,
+      idleTimeoutMs: 350,
+      heartbeat: () => lastExternal,
+    });
+    assert.equal(res.idleTimedOut, false);
+    assert.equal(res.timedOut, true);
+  } finally {
+    clearInterval(beat);
+  }
+});
+
 test('M0 Process Supervision: kills shell-wrapped child and grandchild on timeout', async () => {
   const tmp = makeTmpDir('asdlc-shell-tree-');
   const pidFile = path.join(tmp, 'grandchild.pid');

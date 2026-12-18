@@ -5,7 +5,7 @@
 
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-export const RETRYABLE_BLOCK_REASON_RE = /^(?:aborted|timeout_|No trusted test runner configured|upstream_dependency_blocked|invalid_red_report:|harness_produced_no_commits)/;
+export const RETRYABLE_BLOCK_REASON_RE = /^(?:aborted|timeout_|stalled_|No trusted test runner configured|upstream_dependency_blocked|invalid_red_report:|harness_produced_no_commits)/;
 
 function makePainters(stream = process.stdout) {
   const isTTY = Boolean(stream?.isTTY);
@@ -47,6 +47,14 @@ export function humanizeReason(reason = '') {
   if (timeoutMatch) {
     const sec = Math.round(Number(timeoutMatch[1]) / 1000);
     return `timed out after ${sec}s (will auto-retry on resume)`;
+  }
+  const stalledMatch = r.match(/^stalled_(\d+)ms$/);
+  if (stalledMatch) {
+    const sec = Math.round(Number(stalledMatch[1]) / 1000);
+    return `stalled: no progress for ${sec}s (will auto-retry on resume)`;
+  }
+  if (r === 'stalled') {
+    return 'stalled: no progress (will auto-retry on resume)';
   }
   if (r === 'invalid_red_report:compile_or_env') {
     return 'compile/env error during TDD red phase (will auto-retry on resume)';

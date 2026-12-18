@@ -8,6 +8,13 @@ import os from 'node:os';
 export const DEFAULT_TASK_TIMEOUT_MS = 900000;
 
 /**
+ * Default inactivity / no-progress budget for a harness invocation. A long-running
+ * task may emit periodic events/file changes for much longer; only the hard
+ * `DEFAULT_TASK_TIMEOUT_MS` caps total duration.
+ */
+export const DEFAULT_STALL_TIMEOUT_MS = 300000;
+
+/**
  * Extra watchdog grace for deterministic verification/self-heal work that happens
  * after the harness phase (trusted tests have their own per-run timeouts).
  */
@@ -83,6 +90,8 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
     cwd = process.cwd(),
     env = {},
     timeoutMs = 0,
+    idleTimeoutMs = 0,
+    heartbeat = null,
     signal = null,
     input = null,
     shell = !Array.isArray(argsOrOpts),
@@ -100,10 +109,13 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let idleTimedOut = false;
     let aborted = false;
     let settled = false;
     let timer = null;
+    let idleTimer = null;
     let forceFinishTimer = null;
+    let lastActivityAt = Date.now();
 
     if (signal?.aborted) {
       resolve({
@@ -135,6 +147,10 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
         clearTimeout(timer);
         timer = null;
       }
+      if (idleTimer) {
+        clearInterval(idleTimer);
+        idleTimer = null;
+      }
       if (forceFinishTimer) {
         clearTimeout(forceFinishTimer);
         forceFinishTimer = null;
@@ -154,7 +170,7 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
           const sigNum = os.constants?.signals?.[exitSignal];
           resolvedCode = Number.isInteger(sigNum) ? 128 + sigNum : 1;
         } else {
-          resolvedCode = timedOut || aborted ? 1 : 0;
+          resolvedCode = timedOut || aborted || idleTimedOut ? 1 : 0;
         }
       }
       resolve({
@@ -162,6 +178,7 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
         stdout,
         stderr,
         timedOut,
+        idleTimedOut,
         aborted,
         durationMs: Date.now() - start,
         signal: exitSignal,
@@ -181,8 +198,16 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
       forceFinishTimer?.unref?.();
     };
 
+    const stopIdleWatchdog = () => {
+      if (idleTimer) {
+        clearInterval(idleTimer);
+        idleTimer = null;
+      }
+    };
+
     const onAbort = () => {
       aborted = true;
+      stopIdleWatchdog();
       if (child.pid) killProcessTree(child.pid);
       scheduleForceFinish();
     };
@@ -194,19 +219,46 @@ export function spawnSupervised(command, argsOrOpts = [], maybeOpts = {}) {
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         timedOut = true;
+        stopIdleWatchdog();
         if (child.pid) killProcessTree(child.pid);
         scheduleForceFinish();
       }, timeoutMs);
     }
 
+    if (idleTimeoutMs > 0) {
+      const pollMs = Math.max(100, Math.min(1000, Math.floor(idleTimeoutMs / 2) || 1000));
+      idleTimer = setInterval(() => {
+        if (settled) return;
+        if (typeof heartbeat === 'function') {
+          try {
+            const external = Number(heartbeat());
+            if (Number.isFinite(external) && external > lastActivityAt) lastActivityAt = external;
+          } catch { /* ignore heartbeat callback errors */ }
+        }
+        if (Date.now() - lastActivityAt >= idleTimeoutMs) {
+          idleTimedOut = true;
+          stopIdleWatchdog();
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (child.pid) killProcessTree(child.pid);
+          scheduleForceFinish();
+        }
+      }, pollMs);
+      idleTimer?.unref?.();
+    }
+
     child.stdout?.on('data', (chunk) => {
       const text = chunk.toString('utf8');
+      lastActivityAt = Date.now();
       stdout += text;
       if (onStdout) onStdout(text);
     });
 
     child.stderr?.on('data', (chunk) => {
       const text = chunk.toString('utf8');
+      lastActivityAt = Date.now();
       stderr += text;
       if (onStderr) onStderr(text);
     });
