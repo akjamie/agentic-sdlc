@@ -1385,7 +1385,7 @@ export async function runReviewFixLoop({
         'Commit your fix to the current branch in this worktree.',
         '',
         'Review feedback:',
-        String(review.text || 'REQUEST_CHANGES').slice(0, 4000),
+        String(review.text || 'REQUEST_CHANGES'),
       ].join('\n');
 
       const logPath = path.join(sddRunDir(repoRoot, slug, runId || 'review'), `${fixTaskId}.log`);
