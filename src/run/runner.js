@@ -461,7 +461,7 @@ export async function runChangeDag(changeId, opts = {}) {
           return;
         }
 
-        if (result?.redReport && !result.redReport.isValidRed && mode !== 'goal') {
+        if (result?.redReport && !result.redReport.isValidRed) {
           emit(appendEvent(repoRoot, slug, {
             runId,
             type: 'blocked',

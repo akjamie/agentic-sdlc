@@ -683,7 +683,7 @@ export function createHarnessExecutor({
     }
 
     let greenCommit = commits[commits.length - 1];
-    const redCommit = commits.length >= 2 ? commits[0] : null;
+    let redCommit = commits.length >= 2 ? commits[0] : null;
     const mustHaveRed = requireRedCommit ?? Boolean(pol?.runner?.require_red_commit);
     if (mustHaveRed && !redCommit) {
       return { blocked: true, reason: 'missing_red_commit (policy runner.require_red_commit=true requires separate Red and Green commits)' };
@@ -738,14 +738,15 @@ export function createHarnessExecutor({
     }
 
     let redReportDigest = null;
+    let redInvalidReason = null;
 
-    if (redCommit) {
+    const verifyRedCommit = async (rCommit, gCommit) => {
       const currentHeadRef = git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { allowFail: true }) || '';
-      const returnRef = (currentHeadRef && currentHeadRef !== 'HEAD') ? currentHeadRef : greenCommit;
+      const returnRef = (currentHeadRef && currentHeadRef !== 'HEAD') ? currentHeadRef : gCommit;
       try {
-        const coOut = git(['checkout', '-q', '--detach', redCommit], worktreePath, { allowFail: true });
+        const coOut = git(['checkout', '-q', '--detach', rCommit], worktreePath, { allowFail: true });
         if (coOut === null) {
-          return { blocked: true, reason: `red_worktree_checkout_failed:${redCommit}` };
+          return { blocked: true, reason: `red_worktree_checkout_failed:${rCommit}` };
         }
         const redRun = await runTrustedTestInWorktree({
           repoRoot,
@@ -762,16 +763,73 @@ export function createHarnessExecutor({
         });
         const bootstrapManifests = ['package.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'go.mod', 'Cargo.toml', 'pyproject.toml'];
         const isGreenfieldBootstrapRed = redRun.source === 'greenfield:allowlisted'
-          && bootstrapManifests.some((m) => !fs.existsSync(path.join(worktreePath, m)) && git(['cat-file', '-e', `${greenCommit}:${m}`], worktreePath, { allowFail: true }) !== null);
-        if (!redRun.report.isValidRed && !isGreenfieldBootstrapRed && (mode !== 'goal' || mustHaveRed)) {
+          && bootstrapManifests.some((m) => !fs.existsSync(path.join(worktreePath, m)) && git(['cat-file', '-e', `${gCommit}:${m}`], worktreePath, { allowFail: true }) !== null);
+        if (!redRun.report.isValidRed && !isGreenfieldBootstrapRed) {
+          const detail = `${redRun.stdout || ''}\n${redRun.stderr || ''}`.trim().slice(-1200);
           return {
-            blocked: true,
+            ok: false,
             reason: `invalid_red_report:${redRun.report.errorKind || 'not_assertion_failure'}`,
+            detail,
           };
         }
-        redReportDigest = redRun.report.isValidRed ? redRun.report.reportDigest : null;
+        return { ok: true, digest: redRun.report.isValidRed ? redRun.report.reportDigest : null };
       } finally {
         git(['checkout', '-q', returnRef], worktreePath, { allowFail: true });
+      }
+    };
+
+    if (redCommit) {
+      const redCheck = await verifyRedCommit(redCommit, greenCommit);
+      if (redCheck.blocked) {
+        return { blocked: true, reason: redCheck.reason };
+      }
+      if (!redCheck.ok) {
+        redInvalidReason = redCheck.reason;
+        if (mode === 'goal' && !signal?.aborted) {
+          try {
+            git(['reset', '--hard', baseSha], worktreePath, { allowFail: true });
+            await invokeHarness({
+              harness,
+              role: 'impl',
+              model,
+              cwd: worktreePath,
+              logPath: logPath ? logPath.replace(/\.log$/, '.red-heal.log') : null,
+              signal,
+              adapterOverride,
+              prompt: [
+                prompt,
+                '',
+                `CRITICAL TDD CORRECTION (${redCheck.reason}):`,
+                'Your previous attempt failed TDD Red-phase verification.',
+                redCheck.detail ? `Red test output:\n\`\`\`\n${redCheck.detail}\n\`\`\`` : '',
+                'You MUST produce two commits in order:',
+                '1) Red commit: add/update tests that compile cleanly and genuinely FAIL with assertion error(s) against the unimplemented/buggy behavior.',
+                '2) Green commit: implement the fix/feature without modifying any test files, verify all tests pass, and commit.',
+              ].filter(Boolean).join('\n'),
+            });
+            const healedCommits = (git(['rev-list', '--reverse', `${baseSha}..HEAD`], worktreePath, { allowFail: true }) || '')
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (healedCommits.length >= 2) {
+              greenCommit = healedCommits[healedCommits.length - 1];
+              redCommit = healedCommits[0];
+              const recheck = await verifyRedCommit(redCommit, greenCommit);
+              if (recheck.blocked) return { blocked: true, reason: recheck.reason };
+              if (recheck.ok) {
+                redInvalidReason = null;
+                redReportDigest = recheck.digest;
+              } else {
+                redInvalidReason = recheck.reason;
+              }
+            }
+          } catch { /* fall through to strict block */ }
+        }
+        if (redInvalidReason) {
+          return { blocked: true, reason: redInvalidReason };
+        }
+      } else {
+        redReportDigest = redCheck.digest;
       }
     }
 
