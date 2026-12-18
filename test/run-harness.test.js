@@ -48,7 +48,7 @@ test('Harness Config: validates adapters and resolves CLI > Env > Repo > Global 
 
   // Verify opencode uses `run --auto --format json --model <model>`
   const opencodeArgs = getHarnessAdapter('opencode').buildArgs({ prompt: 'impl', model: 'agent-plan/glm-5.4', role: 'impl' });
-  assert.deepEqual(opencodeArgs, ['run', '--auto', '--format', 'json', '--model', 'agent-plan/glm-5.4']);
+  assert.deepEqual(opencodeArgs, ['run', '--standalone', '--auto', '--format', 'json', '--model', 'agent-plan/glm-5.4']);
 
   assert.throws(() => validateHarness('unknown-cli'), (err) => err.code === 'INVALID_HARNESS');
 
@@ -127,6 +127,65 @@ test('Harness Invocation: writes redacted diagnostic logs and fails closed on no
       () => invokeHarness({ harness: 'agy', prompt: 'x', cwd: tmp, adapterOverride: failAdapter }),
       (err) => err.code === 'HARNESS_FAILED' && /boom/.test(err.message)
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Harness Invocation: idle watchdog fails silently hung harness with HARNESS_STALLED', async () => {
+  const tmp = makeTmpDir('asdlc-hinv-stall-');
+  try {
+    const silentAdapter = {
+      id: 'mock-silent',
+      command: process.execPath,
+      useStdin: false,
+      buildArgs: () => ['-e', 'setTimeout(() => {}, 30000)'],
+    };
+    await assert.rejects(
+      () => invokeHarness({
+        harness: 'agy',
+        role: 'impl',
+        prompt: 'x',
+        cwd: tmp,
+        adapterOverride: silentAdapter,
+        timeoutMs: 5000,
+        idleTimeoutMs: 250,
+      }),
+      (err) => err?.code === 'HARNESS_STALLED'
+        && err.stallTimeoutMs === 250
+        && /stalled after 250ms without progress/.test(err.message)
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Harness Executor: silent harness maps idle watchdog to stalled block reason', async () => {
+  const tmp = makeTmpDir('asdlc-exec-stall-');
+  try {
+    const silentAdapter = {
+      id: 'mock-silent-exec',
+      command: process.execPath,
+      useStdin: false,
+      buildArgs: () => ['-e', 'setTimeout(() => {}, 30000)'],
+    };
+    const executor = createHarnessExecutor({
+      harness: 'opencode',
+      repoRoot: tmp,
+      slug: 'stall-demo',
+      stallTimeoutMs: 200,
+      adapterOverride: silentAdapter,
+    });
+    const res = await executor({
+      task: { id: 'T1', title: 'Silent task', ac: ['AC1'], scope: ['src/**'] },
+      worktreePath: tmp,
+      baseSha: '',
+      baseRef: 'HEAD',
+      runId: 'stall-run',
+      timeoutMs: 5000,
+    });
+    assert.equal(res.blocked, true);
+    assert.equal(res.reason, 'stalled_200ms');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

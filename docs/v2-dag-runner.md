@@ -105,8 +105,9 @@ tasks:
    asdlc go <ID> --from-pr 1                    # Hands-off fix loop for PR review comments
    ```
    `asdlc apply` / `asdlc go` validates `runner.mode` against the change's effective risk level, confidence, and `mandatory_human_review` (and preserves Single-PR topology if a change escalated `L1 -> L2` during implementation with `escalatedInImpl: true`).
+  Liveness uses `runner.stall_timeout_ms` (default `300000` = 5m with no harness event/output or worktree file change) as the inactivity watchdog; `runner.task_timeout_ms` / `task.timeoutMs` (default `900000`) remains the hard cumulative ceiling even while heartbeats continue.
 
-   **TUI Output Example (Compact by Default, `--verbose` for Full Tables):**
+   **TUI Output (Compact by Default; `--quiet` for Summary Only, `--verbose` for Full Logs):**
    ```text
      ▄▀█ █▀ █▀▄ █   █▀▀
      █▀█ ▄█ █▄▀ █▄▄ █▄▄  Agentic Engineering Engine
@@ -115,14 +116,14 @@ tasks:
      13 tasks · 13 pending
      ────────────────────────────────────────────────────────────────
    ▸ [T4] Deck, card identity, and seeded deal (AC9, AC10, AC11)
-     ✓ agent finished in 53.4s (2 commit(s)) · verifying tests...
-     ✓ TDD red -> green -> merged [1/13 done]
+     ✓ [T4] Deck, card identity, and seeded deal · 53.4s, 2 commit(s) [1/13]
 
    ▸ [Review] agy (gemini-4-hydrogen)
-   ✓ All 13 task(s) completed (1.1s) · review: APPROVE (fixRounds=0)
+   ✓ All 13 task(s) completed (1.1s)
    ✓ verify passed (20/22 checks, 2 skipped) · human-gate: auto-merge DENIED
    ✓ Implementation PR automatically created: https://github.com/org/repo/pull/1
    ```
+   Normal mode prints one concise line per completed task plus failures (with log paths) and a compact summary; `--verbose` restores file events, log paths, ACs, and detailed timings; `--quiet` prints only failures/pauses and the final summary. `asdlc status <ID>` similarly hides done tasks by default and supports `--verbose` to list the full DAG.
 
 3. **Inspect DAG State & Ledger**:
    ```bash

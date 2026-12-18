@@ -31,6 +31,8 @@ test('humanizeReason translates internal codes into readable messages', () => {
   assert.match(humanizeReason('harness_quota_exceeded:review:agy'), /quota\/rate limit at review stage \(agy\)/);
   assert.match(humanizeReason('goal_retry_failed:T1:timeout_900000ms'), /T1 failed after retry/);
   assert.equal(isRetryableBlockReason('timeout_300000ms'), true);
+  assert.equal(isRetryableBlockReason('stalled_300000ms'), true);
+  assert.match(humanizeReason('stalled_300000ms'), /no progress for 300s/);
   assert.equal(isRetryableBlockReason('invalid_red_report:compile_or_env'), true);
   assert.equal(isRetryableBlockReason('scope_violation'), false);
   assert.equal(formatDuration(45200), '45.2s');
@@ -61,6 +63,7 @@ test('createApplyTui deduplicates files, caps inline file lines, and prints summ
     reviewModel: 'gemini-4-hydrogen',
     tasksDoc,
     initialState,
+    verbosity: 'verbose',
     stream,
   });
 
@@ -89,8 +92,94 @@ test('createApplyTui deduplicates files, caps inline file lines, and prints summ
   assert.match(out, /\[Review\] agy \(gemini-4-hydrogen\)/);
   assert.match(out, /\[T2\] Task Two \(AC2\)/);
   assert.match(out, /\+2 more file\(s\)/);
-  assert.match(out, /TDD red → green → merged\s+\[2\/2 done\]/);
+  assert.match(out, /✓ \[T2\] Task Two · 12\.3s, 2 commit\(s\) \[2\/2\]/);
   assert.match(out, /All 2 task\(s\) completed/);
+  assert.match(out, /Done \(2\):\s+T1, T2/);
+});
+
+test('createApplyTui normal and quiet modes stay compact and keep failures actionable', () => {
+  const makeTasks = () => ({
+    tasks: [
+      { id: 'T1', title: 'Task One', ac: ['AC1'] },
+      { id: 'T2', title: 'Task Two', ac: ['AC2'] },
+      { id: 'T3', title: 'Task Three', ac: ['AC3'] },
+    ],
+  });
+  const initialState = {
+    tasks: {
+      T1: { status: 'done' },
+      T2: { status: 'pending' },
+      T3: { status: 'pending' },
+    },
+  };
+  const normalStream = makeBufferStream(false);
+  const normal = createApplyTui({
+    slug: 'demo',
+    tasksDoc: makeTasks(),
+    initialState,
+    stream: normalStream,
+  });
+  normal.printBanner();
+  normal.handleProgress({ type: 'log_path', taskId: 'T2', title: 'Task Two', ac: ['AC2'], logPath: '.sdd/T2.log' });
+  normal.handleProgress({ type: 'file', taskId: 'T2', action: 'created', file: 'src/a.js', sizeKb: '1.0' });
+  normal.handleProgress({ type: 'file', taskId: 'T2', action: 'updated', file: 'src/b.js', sizeKb: '2.0' });
+  normal.handleProgress({ type: 'harness_done', taskId: 'T2', durationSec: '12.3', commitCount: 2 });
+  normal.handleEvent({ type: 'merged', taskId: 'T2' });
+  normal.handleProgress({ type: 'log_path', taskId: 'T3', title: 'Task Three', ac: ['AC3'], logPath: '.sdd/T3.log' });
+  normal.handleEvent({ type: 'blocked', taskId: 'T3', payload: { reason: 'harness_quota_exceeded:impl:opencode' } });
+  normal.printSummary({
+    status: 'paused',
+    pausedReason: 'harness_quota_exceeded:impl:opencode',
+    durationMs: 15000,
+    state: {
+      tasks: {
+        T1: { status: 'done' },
+        T2: { status: 'done' },
+        T3: { status: 'blocked' },
+      },
+    },
+  });
+  const normalOut = normalStream.text();
+  assert.doesNotMatch(normalOut, /▸ \[T2\]/);
+  assert.doesNotMatch(normalOut, /log: \.sdd\/T2\.log/);
+  assert.doesNotMatch(normalOut, /src\/a\.js|src\/b\.js|\+1 more file/);
+  assert.match(normalOut, /✓ \[T2\] Task Two · 12\.3s, 2 commit\(s\) \[2\/3\]/);
+  assert.match(normalOut, /harness quota\/rate limit at impl stage/);
+  assert.match(normalOut, /log: \.sdd\/T3\.log/);
+  assert.match(normalOut, /Paused: harness quota\/rate limit/);
+  assert.doesNotMatch(normalOut, /Done \(2\): T1, T2/);
+
+  const quietStream = makeBufferStream(false);
+  const quiet = createApplyTui({
+    slug: 'demo',
+    tasksDoc: makeTasks(),
+    initialState,
+    verbosity: 'quiet',
+    stream: quietStream,
+  });
+  quiet.printBanner();
+  quiet.handleProgress({ type: 'log_path', taskId: 'T2', title: 'Task Two', ac: ['AC2'], logPath: '.sdd/T2.log' });
+  quiet.handleProgress({ type: 'file', taskId: 'T2', action: 'created', file: 'src/a.js', sizeKb: '1.0' });
+  quiet.handleEvent({ type: 'merged', taskId: 'T2' });
+  quiet.handleProgress({ type: 'log_path', taskId: 'T3', title: 'Task Three', ac: ['AC3'], logPath: '.sdd/T3.log' });
+  quiet.handleEvent({ type: 'blocked', taskId: 'T3', payload: { reason: 'harness_quota_exceeded:review:agy' } });
+  quiet.printSummary({
+    status: 'paused',
+    pausedReason: 'harness_quota_exceeded:review:agy',
+    durationMs: 15000,
+    state: {
+      tasks: {
+        T1: { status: 'done' },
+        T2: { status: 'done' },
+        T3: { status: 'blocked' },
+      },
+    },
+  });
+  const quietOut = quietStream.text();
+  assert.doesNotMatch(quietOut, /m2|Agentic Engineering Engine|\[T2\]|Task Two/);
+  assert.match(quietOut, /harness quota\/rate limit at review stage \(agy\)/);
+  assert.match(quietOut, /Paused: harness quota\/rate limit/);
+  assert.match(quietOut, /Blocked \(1\):\s+T3/);
 });
 
 test('renderDagStatusLines formats done, retryable, and pending tasks', () => {
@@ -113,11 +202,52 @@ test('renderDagStatusLines formats done, retryable, and pending tasks', () => {
   assert.equal(s.retryable.length, 1);
   assert.equal(s.pending.length, 1);
 
-  const lines = renderDagStatusLines('demo', tasksDoc, dagState, { stream: makeBufferStream(false) }).join('\n');
+  const lines = renderDagStatusLines('demo', tasksDoc, dagState, {
+    stream: makeBufferStream(false),
+  }).join('\n');
   assert.match(lines, /1\/3 done · 1 retryable · 1 pending/);
-  assert.match(lines, /✓ T1 Init/);
+  assert.doesNotMatch(lines, /✓ T1 Init/);
   assert.match(lines, /↻ T2 Build — timed out after 300s/);
   assert.match(lines, /○ T3 Test/);
+
+  const verboseLines = renderDagStatusLines('demo', tasksDoc, dagState, {
+    stream: makeBufferStream(false),
+    verbose: true,
+  }).join('\n');
+  assert.match(verboseLines, /✓ T1 Init/);
+  assert.match(verboseLines, /↻ T2 Build/);
+  assert.match(verboseLines, /○ T3 Test/);
+});
+
+test('createApplyTui drops running count when a task is interrupted', () => {
+  const stream = makeBufferStream(true);
+  const tasksDoc = {
+    tasks: [
+      { id: 'T1', title: 'Task One' },
+      { id: 'T2', title: 'Task Two' },
+      { id: 'T3', title: 'Task Three' },
+      { id: 'T4', title: 'Task Four' },
+    ],
+  };
+  const tui = createApplyTui({
+    slug: 'demo',
+    tasksDoc,
+    initialState: {
+      tasks: {
+        T1: { status: 'done' },
+        T2: { status: 'done' },
+        T3: { status: 'pending' },
+        T4: { status: 'pending' },
+      },
+    },
+    stream,
+  });
+  tui.printBanner();
+  tui.handleEvent({ type: 'task.started', taskId: 'T3' });
+  tui.handleEvent({ type: 'task.interrupted', taskId: 'T3', payload: { reason: 'aborted' } });
+  tui.handleEvent({ type: 'task.started', taskId: 'T4' });
+  const out = stream.text();
+  assert.match(out, /Overall \(demo\).*2\/4 \(50%\).*1 running · 1 retryable · 0 pending/);
 });
 
 test('createApplyTui renders live Overall parent panel in TTY mode with updating counts', () => {
@@ -158,6 +288,7 @@ test('createPlanTui renders ASDLC header with level/track and round progress', (
     harness: 'opencode',
     model: 'deepseek-v4.1-flash',
     intakeAttached: 'openspec/changes/demo-plan/intake/',
+    verbosity: 'verbose',
     stream,
   });
 
@@ -170,6 +301,24 @@ test('createPlanTui renders ASDLC header with level/track and round progress', (
   assert.match(out, /demo-plan · L2 \(dual-pr\) · harness: opencode \(deepseek-v4\.1-flash\)/);
   assert.match(out, /intake: openspec\/changes\/demo-plan\/intake\//);
   assert.match(out, /\[Spec Round 1\/3\]/);
+  assert.match(out, /log: .*round-1\.log/);
   assert.match(out, /\+ proposal\.md \(4\.2 KB\)/);
   assert.match(out, /round 1\/3 completed in 45\.0s/);
+
+  const compactStream = makeBufferStream(false);
+  const compact = createPlanTui({
+    slug: 'demo-plan',
+    harness: 'opencode',
+    stream: compactStream,
+  });
+  compact.printBanner();
+  compact.startRound(1, 3, '.sdd/plan/round-1.log');
+  compact.handleFile('created', 'proposal.md', '4.2');
+  compact.handleIdle(130, 130);
+  compact.finishRound(1, 3, '45.0');
+  const compactOut = compactStream.text();
+  assert.doesNotMatch(compactOut, /log: \.sdd\/plan/);
+  assert.doesNotMatch(compactOut, /\+ proposal\.md/);
+  assert.match(compactOut, /still running 'opencode' \(idle 130s/);
+  assert.match(compactOut, /round 1\/3 completed in 45\.0s/);
 });

@@ -328,6 +328,87 @@ test('goal mode repairs an invalid Red commit and hands prior changes to statele
   }
 });
 
+test('integration failure after alreadySatisfied pauses without reverting the base commit', async () => {
+  const dir = setupTempRepo('goal-noop-integration');
+  try {
+    fs.writeFileSync(path.join(dir, 'src', 'a.js'), 'export const a = 2;\n', 'utf8');
+    gitExec(['add', 'src/a.js'], dir);
+    gitExec(['commit', '-m', 'chore: sentinel base work'], dir);
+    const baseSha = gitExec(['rev-parse', 'HEAD'], dir);
+    const res = await runChangeDag('goal-noop-integration', {
+      repoRoot: dir,
+      baseRef: 'main',
+      mode: 'goal',
+      concurrency: 1,
+      inPlace: true,
+      integrationTestEvery: 1,
+      testCommandOverride: `${JSON.stringify(process.execPath)} -e "console.error('int fail'); process.exit(1)"`,
+      executor: async () => ({
+        alreadySatisfied: true,
+        greenCommit: baseSha,
+        reportDigest: 'sha256:noop',
+      }),
+    });
+    assert.equal(res.status, 'paused');
+    assert.equal(res.pausedReason, 'integration_baseline_failed:exit_1');
+    assert.equal(res.state.tasks.T1.reason, 'integration_baseline_failed:exit_1');
+    assert.equal(gitExec(['rev-parse', 'HEAD'], dir), baseSha, 'base commit must not be reverted or moved');
+    assert.match(fs.readFileSync(path.join(dir, 'src', 'a.js'), 'utf8'), /a = 2/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('goal mode pauses immediately when integration retries are exhausted and skips other ready tasks', async () => {
+  const dir = setupTempRepo('goal-int-exhausted');
+  try {
+    fs.writeFileSync(path.join(dir, '.sdd', 'changes', 'goal-int-exhausted', 'tasks.yaml'), [
+      'version: 1',
+      'tasks:',
+      '  - id: T1',
+      '    title: Task 1',
+      '    ac: [AC1]',
+      '    scope: [src/helper.js]',
+      '  - id: T2',
+      '    title: Task 2',
+      '    ac: [AC1]',
+      '    scope: [src/a.js]',
+    ].join('\n'), 'utf8');
+    gitExec(['add', '.sdd/changes/goal-int-exhausted/tasks.yaml'], dir);
+    gitExec(['commit', '-m', 'test: independent tasks fixture'], dir);
+    let t1Calls = 0;
+    let t2Calls = 0;
+    const res = await runChangeDag('goal-int-exhausted', {
+      repoRoot: dir,
+      baseRef: 'main',
+      mode: 'goal',
+      concurrency: 1,
+      inPlace: true,
+      integrationTestEvery: 1,
+      testCommandOverride: `${JSON.stringify(process.execPath)} -e "console.error('int fail'); process.exit(1)"`,
+      executor: async ({ task, worktreePath }) => {
+        if (task.id === 'T2') {
+          t2Calls += 1;
+          return { blocked: true, reason: 'should_not_run' };
+        }
+        t1Calls += 1;
+        fs.writeFileSync(path.join(worktreePath, 'src', 'helper.js'), `export const helper = ${t1Calls};\n`, 'utf8');
+        gitExec(['add', 'src/helper.js'], worktreePath);
+        gitExec(['commit', '-m', `feat(T1): helper attempt ${t1Calls}`], worktreePath);
+        return { greenCommit: gitExec(['rev-parse', 'HEAD'], worktreePath), reportDigest: 'sha256:t1' };
+      },
+    });
+    assert.equal(t1Calls, 2, 'T1 should get its bounded integration retry');
+    assert.equal(t2Calls, 0, 'ready T2 must not start after T1 integration retries are exhausted');
+    assert.equal(res.status, 'paused');
+    assert.match(res.pausedReason, /^goal_retry_failed:T1:max_iterations_exhausted:2 \(integration_test_failed:exit_1\)$/);
+    assert.equal(res.state.tasks.T1.status, 'blocked');
+    assert.equal(res.state.tasks.T2.status, 'pending');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('goal mode pauses with a stage reason when a task still fails after its retry', async () => {
   const dir = setupTempRepo('goal-retry-fail');
   try {
@@ -371,6 +452,39 @@ test('goal mode pauses with a stage reason when a task still fails after its ret
     assert.equal(res.status, 'paused');
     assert.match(res.pausedReason, /^goal_retry_failed:T1:trusted_test_failed:assertion$/);
     assert.equal(res.state.tasks.T1.status, 'blocked');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runner reports watchdog timeout as blocked timeout_<ms>ms, not interrupted aborted', async () => {
+  const dir = setupTempRepo('goal-watchdog-timeout');
+  try {
+    fs.writeFileSync(path.join(dir, '.sdd', 'changes', 'goal-watchdog-timeout', 'tasks.yaml'), [
+      'version: 1',
+      'tasks:',
+      '  - id: T1',
+      '    title: Task 1',
+      '    ac: [AC1]',
+      '    scope: [src/a.js]',
+      '    timeoutMs: 80',
+    ].join('\n'), 'utf8');
+    gitExec(['add', '.sdd/changes/goal-watchdog-timeout/tasks.yaml'], dir);
+    gitExec(['commit', '-m', 'test: watchdog fixture'], dir);
+    let sawAbort = false;
+    const res = await runChangeDag('goal-watchdog-timeout', {
+      repoRoot: dir,
+      baseRef: 'main',
+      mode: 'guided',
+      concurrency: 1,
+      executor: async ({ signal }) => {
+        signal.addEventListener('abort', () => { sawAbort = true; });
+        await new Promise(() => {});
+      },
+    });
+    assert.equal(sawAbort, true);
+    assert.equal(res.state.tasks.T1.status, 'blocked');
+    assert.equal(res.state.tasks.T1.reason, 'timeout_80ms');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

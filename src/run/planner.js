@@ -266,6 +266,7 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
     harness: hCfg.harness,
     model: hCfg.implModel,
     intakeAttached: intakeNote ? `openspec/changes/${slug}/intake/` : '',
+    verbosity: opts.quiet ? 'quiet' : (opts.verbose ? 'verbose' : 'normal'),
   });
   if (!opts.json) {
     tui.printBanner();

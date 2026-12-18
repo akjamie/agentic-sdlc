@@ -274,6 +274,7 @@ export async function runChangeDag(changeId, opts = {}) {
         requeuedSet.add(t.id);
       }
     }
+    let initialGoalPauseReason = null;
     for (const tid of requeuedSet) {
       const prevTask = state.tasks[tid];
       const prevReason = prevTask?.reason || 'recovered_from_previous_run';
@@ -281,12 +282,16 @@ export async function runChangeDag(changeId, opts = {}) {
       const iterLimit = taskDef?.maxIterations ?? maxIterations;
       const countsAgainstBudget = /^integration_test_failed/.test(prevReason);
       if (countsAgainstBudget && (prevTask?.iterations || 0) >= iterLimit) {
+        const exhaustedReason = `max_iterations_exhausted:${prevTask.iterations} (${prevReason})`;
         emit(appendEvent(repoRoot, slug, {
           runId,
           type: 'blocked',
           taskId: tid,
-          payload: { reason: `max_iterations_exhausted:${prevTask.iterations} (${prevReason})` },
+          payload: { reason: exhaustedReason },
         }));
+        if (mode === 'goal' && !initialGoalPauseReason) {
+          initialGoalPauseReason = `goal_retry_failed:${tid}:${exhaustedReason}`;
+        }
       } else {
         emit(appendEvent(repoRoot, slug, {
           runId,
@@ -302,7 +307,7 @@ export async function runChangeDag(changeId, opts = {}) {
     const activeTaskAborts = new Set();
     const retryCounts = new Map();
     const tasksById = new Map(tasksDoc.tasks.map((t) => [t.id, t]));
-    let pauseReason = null;
+    let pauseReason = initialGoalPauseReason;
     let mergedCount = 0;
     let wavesSinceCheckpoint = 0;
     let currentWave = new Set();
@@ -532,9 +537,12 @@ export async function runChangeDag(changeId, opts = {}) {
             if (wt.sharedIntegration) {
               git(['checkout', '-q', intWt.branch], intWt.worktreePath);
             }
+            const preMergeHead = (git(['rev-parse', 'HEAD'], intWt.worktreePath, { allowFail: true }) || '').trim() || wt.baseSha;
             const merged = result?.alreadySatisfied
               ? { ok: true, mergeCommit: result.greenCommit }
               : mergeTaskNoFf(intWt.worktreePath, wt.branch, task.id);
+            const mergeNoop = Boolean(result?.alreadySatisfied)
+              || (merged.ok && merged.mergeCommit === preMergeHead);
             if (merged.ok) {
               emit(appendEvent(repoRoot, slug, {
                 runId,
@@ -543,6 +551,7 @@ export async function runChangeDag(changeId, opts = {}) {
                 payload: {
                   mergeCommit: merged.mergeCommit,
                   taskBranch: wt.branch,
+                  ...(mergeNoop ? { noop: true } : {}),
                 },
               }));
               mergedCount += 1;
@@ -559,57 +568,103 @@ export async function runChangeDag(changeId, opts = {}) {
                   commandOverride: testCommandOverride,
                 });
                 if (!intTest.report.passed) {
-                  // Revert the failing merge on the integration branch (no rebase) and verify revert succeeded
-                  let revertOut = git(['revert', '-m', '1', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
-                  if (revertOut === null) {
-                    git(['revert', '--abort'], intWt.worktreePath, { allowFail: true });
-                    revertOut = git(['revert', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
-                  }
-                  if (revertOut === null) {
-                    git(['revert', '--abort'], intWt.worktreePath, { allowFail: true });
+                  if (mergeNoop) {
+                    // No commit was introduced by this task; never revert the pre-existing base commit.
+                    const baseReason = `integration_baseline_failed:exit_${intTest.exitCode}`;
                     emit(appendEvent(repoRoot, slug, {
                       runId,
                       type: 'blocked',
                       taskId: task.id,
-                      payload: {
-                        reason: `integration_test_failed_and_revert_failed:exit_${intTest.exitCode}`,
-                        mergeCommit: merged.mergeCommit,
-                      },
+                      payload: { reason: baseReason, preMergeHead },
                     }));
+                    if (!pauseReason) {
+                      pauseReason = baseReason;
+                      for (const c of activeTaskAborts) {
+                        if (c !== taskAbort) c.abort();
+                      }
+                    }
                   } else {
-                    const revertCommit = (git(['rev-parse', 'HEAD'], intWt.worktreePath, { allowFail: true }) || '').trim();
-                    const intFailReason = `integration_test_failed:exit_${intTest.exitCode}`;
-                    emit(appendEvent(repoRoot, slug, {
-                      runId,
-                      type: 'task.interrupted',
-                      taskId: task.id,
-                      payload: {
-                        reason: intFailReason,
-                        revertedMerge: merged.mergeCommit,
-                        revertCommit: revertCommit || null,
-                      },
-                    }));
-                    if (mode === 'goal') {
-                      const prevAttempt = retryCounts.get(task.id) || 0;
-                      const iterLimit = task.maxIterations ?? maxIterations;
-                      if (prevAttempt + 1 < iterLimit) {
-                        retryCounts.set(task.id, prevAttempt + 1);
-                        emit(appendEvent(repoRoot, slug, {
-                          runId,
-                          type: 'task.requeued',
-                          taskId: task.id,
-                          payload: { reason: intFailReason },
-                        }));
-                      } else {
+                    // Revert only the real merge commit introduced above and verify the tree is restored.
+                    const revertOut = git(['revert', '-m', '1', '--no-edit', merged.mergeCommit], intWt.worktreePath, { allowFail: true });
+                    if (revertOut === null) {
+                      git(['revert', '--abort'], intWt.worktreePath, { allowFail: true });
+                      const revertFailReason = `integration_revert_failed:exit_${intTest.exitCode}`;
+                      emit(appendEvent(repoRoot, slug, {
+                        runId,
+                        type: 'blocked',
+                        taskId: task.id,
+                        payload: { reason: revertFailReason, mergeCommit: merged.mergeCommit, preMergeHead },
+                      }));
+                      if (!pauseReason) {
+                        pauseReason = revertFailReason;
+                        for (const c of activeTaskAborts) {
+                          if (c !== taskAbort) c.abort();
+                        }
+                      }
+                    } else {
+                      const revertedTreeMatches = git(
+                        ['diff', '--quiet', preMergeHead, 'HEAD'],
+                        intWt.worktreePath,
+                        { allowFail: true }
+                      ) !== null;
+                      if (!revertedTreeMatches) {
+                        git(['reset', '--hard', preMergeHead], intWt.worktreePath, { allowFail: true });
+                        const mismatchReason = `integration_revert_mismatch:exit_${intTest.exitCode}`;
                         emit(appendEvent(repoRoot, slug, {
                           runId,
                           type: 'blocked',
                           taskId: task.id,
-                          payload: { reason: `max_iterations_exhausted:${prevAttempt + 1} (${intFailReason})` },
+                          payload: { reason: mismatchReason, mergeCommit: merged.mergeCommit, preMergeHead },
                         }));
+                        if (!pauseReason) {
+                          pauseReason = mismatchReason;
+                          for (const c of activeTaskAborts) {
+                            if (c !== taskAbort) c.abort();
+                          }
+                        }
+                      } else {
+                        const revertCommit = (git(['rev-parse', 'HEAD'], intWt.worktreePath, { allowFail: true }) || '').trim();
+                        const intFailReason = `integration_test_failed:exit_${intTest.exitCode}`;
+                        emit(appendEvent(repoRoot, slug, {
+                          runId,
+                          type: 'task.interrupted',
+                          taskId: task.id,
+                          payload: {
+                            reason: intFailReason,
+                            revertedMerge: merged.mergeCommit,
+                            revertCommit: revertCommit || null,
+                          },
+                        }));
+                        if (mode === 'goal') {
+                          const prevAttempt = retryCounts.get(task.id) || 0;
+                          const iterLimit = task.maxIterations ?? maxIterations;
+                          if (prevAttempt + 1 < iterLimit) {
+                            retryCounts.set(task.id, prevAttempt + 1);
+                            emit(appendEvent(repoRoot, slug, {
+                              runId,
+                              type: 'task.requeued',
+                              taskId: task.id,
+                              payload: { reason: intFailReason },
+                            }));
+                          } else {
+                            const exhaustedReason = `max_iterations_exhausted:${prevAttempt + 1} (${intFailReason})`;
+                            emit(appendEvent(repoRoot, slug, {
+                              runId,
+                              type: 'blocked',
+                              taskId: task.id,
+                              payload: { reason: exhaustedReason },
+                            }));
+                            if (!pauseReason) {
+                              pauseReason = `goal_retry_failed:${task.id}:${exhaustedReason}`;
+                              for (const c of activeTaskAborts) {
+                                if (c !== taskAbort) c.abort();
+                              }
+                            }
+                          }
+                        } else {
+                          pauseReason = 'integration_test_failed';
+                        }
                       }
-                    } else {
-                      pauseReason = 'integration_test_failed';
                     }
                   }
                 }
@@ -635,12 +690,19 @@ export async function runChangeDag(changeId, opts = {}) {
             retryCounts.set(task.id, attempts);
             const limit = task.maxIterations ?? maxIterations;
             if (attempts >= limit) {
+              const conflictReason = `merge_conflict_after_${attempts}_attempts`;
               emit(appendEvent(repoRoot, slug, {
                 runId,
                 type: 'blocked',
                 taskId: task.id,
-                payload: { reason: `merge_conflict_after_${attempts}_attempts` },
+                payload: { reason: conflictReason },
               }));
+              if (mode === 'goal' && !pauseReason) {
+                pauseReason = `goal_retry_failed:${task.id}:${conflictReason}`;
+                for (const c of activeTaskAborts) {
+                  if (c !== taskAbort) c.abort();
+                }
+              }
             }
             resolveMerge();
           }).catch(rejectMerge);
@@ -648,17 +710,7 @@ export async function runChangeDag(changeId, opts = {}) {
       } catch (err) {
         const isAborted = err?.code === 'ABORTED' || taskAbort.signal.aborted || signal?.aborted;
         const isSlotTimeout = err?.code === 'SLOT_TIMEOUT';
-        if (isAborted || isSlotTimeout) {
-          if (isSlotTimeout) pauseReason = 'slot_timeout';
-          if (started) {
-            emit(appendEvent(repoRoot, slug, {
-              runId,
-              type: 'task.interrupted',
-              taskId: task.id,
-              payload: { reason: isSlotTimeout ? 'slot_timeout' : 'aborted' },
-            }));
-          }
-        } else if (err?.code === 'HARNESS_QUOTA_EXCEEDED') {
+        if (err?.code === 'HARNESS_QUOTA_EXCEEDED') {
           const stage = err.stage || (err.role === 'review' ? 'review' : 'impl');
           const reason = `harness_quota_exceeded:${stage}${err.harness ? `:${err.harness}` : ''}`;
           if (!pauseReason) {
@@ -673,15 +725,38 @@ export async function runChangeDag(changeId, opts = {}) {
             taskId: task.id,
             payload: { reason, ...(err.detail ? { detail: err.detail } : {}) },
           }));
-        } else {
-          const reason = timedOut || err?.code === 'HARNESS_TIMEOUT' || err?.code === 'TASK_TIMEOUT'
-            ? `timeout_${timeoutMs}ms`
-            : (err?.message || 'task_failed');
+        } else if (err?.code === 'HARNESS_STALLED') {
+          const stallMs = Number(err.stallTimeoutMs) || 0;
           emit(appendEvent(repoRoot, slug, {
             runId,
             type: 'blocked',
             taskId: task.id,
-            payload: { reason },
+            payload: { reason: stallMs > 0 ? `stalled_${stallMs}ms` : 'stalled' },
+          }));
+        } else if (timedOut || err?.code === 'TASK_TIMEOUT' || err?.code === 'HARNESS_TIMEOUT') {
+          // Watchdog abort sets taskAbort.signal.aborted; classify timeout BEFORE user/parent abort.
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason: `timeout_${timeoutMs}ms` },
+          }));
+        } else if (isAborted || isSlotTimeout) {
+          if (isSlotTimeout) pauseReason = 'slot_timeout';
+          if (started) {
+            emit(appendEvent(repoRoot, slug, {
+              runId,
+              type: 'task.interrupted',
+              taskId: task.id,
+              payload: { reason: isSlotTimeout ? 'slot_timeout' : 'aborted' },
+            }));
+          }
+        } else {
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason: err?.message || 'task_failed' },
           }));
         }
       } finally {
@@ -743,6 +818,25 @@ export async function runChangeDag(changeId, opts = {}) {
         concurrency,
         runningTaskIds: [...inFlight.keys()],
       });
+
+      // Goal mode: if any task is already exhausted/failed-after-retry while other
+      // work is ready or in flight, pause immediately instead of running the rest
+      // of the DAG against a broken integration base. When nothing else is pending,
+      // fall through to the convergence block so anti-thrashing reasons stay intact.
+      if (mode === 'goal' && !pauseReason && (selected.length > 0 || inFlight.size > 0)) {
+        const fatalBlocked = Object.values(loopState.tasks || {}).find((t) => {
+          if (t.status !== 'blocked') return false;
+          const reason = String(t.reason || '');
+          if (reason === 'upstream_dependency_blocked' || reason === 'spec_gap') return false;
+          if (/^max_iterations_exhausted/.test(reason)) return true;
+          return (goalTaskRetries.get(t.id) || 0) >= effectiveMaxTaskRetries;
+        });
+        if (fatalBlocked) {
+          pauseReason = `goal_retry_failed:${fatalBlocked.id}:${fatalBlocked.reason || 'blocked'}`;
+          for (const c of activeTaskAborts) c.abort();
+          continue;
+        }
+      }
 
       for (const blockedId of downstreamBlocked) {
         if (loopState.tasks[blockedId]?.status === 'pending') {

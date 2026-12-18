@@ -13,7 +13,7 @@ import {
   acquireSlot,
   isProcessAlive,
 } from '../src/run/locks.js';
-import { spawnSupervised } from '../src/run/process.js';
+import { spawnSupervised, formatShellCommand } from '../src/run/process.js';
 
 function makeTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -165,6 +165,71 @@ test('M0 Process Supervision: kills entire process tree (parent + grandchild) on
         await new Promise((r) => setTimeout(r, 30));
       }
       assert.equal(isProcessAlive(gcPid), false, `grandchild PID ${gcPid} should have been terminated`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M0 Process Supervision: idle watchdog kills silent child before hard timeout', async () => {
+  const res = await spawnSupervised(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+    timeoutMs: 5000,
+    idleTimeoutMs: 300,
+  });
+  assert.equal(res.idleTimedOut, true);
+  assert.equal(res.timedOut, false);
+  assert.ok(res.durationMs < 3000, `expected idle kill near 300ms, got ${res.durationMs}ms`);
+});
+
+test('M0 Process Supervision: periodic output resets idle watchdog and hard timeout still applies', async () => {
+  const script = "setInterval(() => process.stdout.write('.'), 100); setTimeout(() => {}, 30000);";
+  const res = await spawnSupervised(process.execPath, ['-e', script], {
+    timeoutMs: 1000,
+    idleTimeoutMs: 450,
+  });
+  assert.equal(res.idleTimedOut, false);
+  assert.equal(res.timedOut, true);
+  assert.ok(res.stdout.length > 0);
+});
+
+test('M0 Process Supervision: external heartbeat resets idle watchdog and hard timeout still applies', async () => {
+  let lastExternal = Date.now();
+  const beat = setInterval(() => { lastExternal = Date.now(); }, 100);
+  try {
+    const res = await spawnSupervised(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+      timeoutMs: 900,
+      idleTimeoutMs: 350,
+      heartbeat: () => lastExternal,
+    });
+    assert.equal(res.idleTimedOut, false);
+    assert.equal(res.timedOut, true);
+  } finally {
+    clearInterval(beat);
+  }
+});
+
+test('M0 Process Supervision: kills shell-wrapped child and grandchild on timeout', async () => {
+  const tmp = makeTmpDir('asdlc-shell-tree-');
+  const pidFile = path.join(tmp, 'grandchild.pid');
+  const scriptFile = path.join(tmp, 'parent.cjs');
+  try {
+    fs.writeFileSync(scriptFile, `
+      const { spawn } = require('node:child_process');
+      const fs = require('node:fs');
+      const gc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid), 'utf8');
+      console.log('PARENT_READY');
+      setTimeout(() => {}, 30000);
+    `, 'utf8');
+    const cmd = formatShellCommand(process.execPath, [scriptFile]);
+    const res = await spawnSupervised(cmd, { shell: true, timeoutMs: 500 });
+    assert.equal(res.timedOut, true);
+    if (fs.existsSync(pidFile)) {
+      const gcPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      for (let i = 0; i < 20 && isProcessAlive(gcPid); i += 1) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(isProcessAlive(gcPid), false, `shell grandchild PID ${gcPid} should be terminated`);
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

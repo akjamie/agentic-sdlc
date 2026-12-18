@@ -536,6 +536,8 @@ export function register(program) {
     .option('--auto-pr', 'automatically open Spec PR for L2/L3 (Dual-PR) changes after lint passes')
     .option('--no-auto-pr', 'disable automatic Spec PR creation')
     .option('--no-auto-go', 'stop after spec authoring & lint even in goal mode')
+    .option('--verbose', 'show planner file events, log paths, and detailed progress')
+    .option('--quiet', 'only show failures and final results')
     .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')
     .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())
     .addOption(new Option('--level <level>', 'internal governance level override (hidden)').hideHelp())
