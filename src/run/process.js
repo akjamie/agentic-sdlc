@@ -2,6 +2,18 @@ import { spawn, spawnSync } from 'node:child_process';
 import os from 'node:os';
 
 /**
+ * Default wall-clock budget for executing one task's harness phase.
+ * Kept in one place so runner, harness executor, and `asdlc apply` cannot drift.
+ */
+export const DEFAULT_TASK_TIMEOUT_MS = 900000;
+
+/**
+ * Extra watchdog grace for deterministic verification/self-heal work that happens
+ * after the harness phase (trusted tests have their own per-run timeouts).
+ */
+export const DEFAULT_EXECUTOR_VERIFICATION_GRACE_MS = 660000;
+
+/**
  * Kill a process and its entire descendant tree.
  * On Windows, uses `taskkill /F /T /PID <pid>` with fallback to `process.kill`.
  * On POSIX, kills the process group `-pid` when detached, with fallback to `pid`.

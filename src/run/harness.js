@@ -4,9 +4,9 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { sddRunDir, changeDir, resolveTasksYamlPath } from '../lib/paths.js';
 import { git, lastCommitTouching } from '../lib/git.js';
-import { fail } from '../lib/errors.js';
+import { fail, AsdlcError } from '../lib/errors.js';
 import { loadPolicy, changeLockedPaths } from '../lib/policy.js';
-import { spawnSupervised, formatShellCommand } from './process.js';
+import { spawnSupervised, formatShellCommand, DEFAULT_TASK_TIMEOUT_MS } from './process.js';
 import { appendEvent, loadLedger, deriveState } from './ledger.js';
 import { runTrustedTestInWorktree, resolveTrustedTestCommand, isWorktreeClean, getDirtyWorktreePaths } from './testing.js';
 import { isTestFile } from '../lib/tdd.js';
@@ -14,6 +14,20 @@ import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNo
 import { isScopeWithinEnvelope } from './tasks-schema.js';
 
 const SAFE_MODEL_RE = /^[A-Za-z0-9._:/-]+$/;
+
+// Conservative quota/rate-limit classifier for harness diagnostics. Applied to the
+// concise extracted error summary (not the full transcript) to avoid matching test data.
+const QUOTA_ERROR_RE = /(?:\bquota\b|insufficient[_\s-]*(?:quota|credits?|balance)|usage[_\s-]*limit(?:ed|s)?\b|rate[\s_-]*limit(?:ed|s)?\b|too\s+many\s+requests|status(?:Code)?["'\s:=]*429\b|billing|credit\s+balance|out\s+of\s+credits|exceeded\s+(?:your\s+)?(?:current\s+)?(?:quota|usage|limit)|配额|额度|余额|限流|超限)/i;
+
+export function isQuotaErrorText(text = '') {
+  return QUOTA_ERROR_RE.test(String(text || ''));
+}
+
+export function harnessQuotaPauseReason(err) {
+  if (err?.code !== 'HARNESS_QUOTA_EXCEEDED') return null;
+  const stage = err.stage || (err.role === 'review' ? 'review' : 'impl');
+  return `harness_quota_exceeded:${stage}${err.harness ? `:${err.harness}` : ''}`;
+}
 
 function extractHarnessErrorSummary(stderr = '', stdout = '') {
   const combined = `${stderr || ''}\n${stdout || ''}`.trim();
@@ -26,10 +40,13 @@ function extractHarnessErrorSummary(stderr = '', stdout = '') {
         const obj = JSON.parse(line);
         const errObj = obj?.error && typeof obj.error === 'object' ? obj.error : null;
         if (obj?.type === 'error' || errObj) {
-          const code = errObj?.type || errObj?.code || '';
-          const msg = errObj?.message || obj?.message || '';
+          const code = errObj?.type || errObj?.code || errObj?.name || '';
+          const data = errObj?.data && typeof errObj.data === 'object' ? errObj.data : null;
+          const msg = errObj?.message || data?.message || obj?.message || '';
+          const status = data?.statusCode || errObj?.statusCode || errObj?.status || '';
           if (msg) {
-            return redactSecrets(code ? `${code}: ${msg}` : msg).slice(0, 260);
+            const prefix = [code, status].filter(Boolean).join(' ');
+            return redactSecrets(prefix ? `${prefix}: ${msg}` : msg).slice(0, 260);
           }
         }
       } catch { /* not valid JSON line */ }
@@ -431,6 +448,22 @@ export async function invokeHarness({
   }
   if (res.exitCode !== 0) {
     const snippet = extractHarnessErrorSummary(res.stderr, res.stdout);
+    if (isQuotaErrorText(snippet)) {
+      const stage = role === 'review' ? 'review' : 'impl';
+      const err = new AsdlcError(
+        `Harness '${adapter.id}' reported a quota/rate-limit error during ${stage} stage${snippet ? `: ${snippet}` : ''}`,
+        {
+          code: 'HARNESS_QUOTA_EXCEEDED',
+          hint: logPath ? `Inspect diagnostic log at ${logPath}` : undefined,
+        }
+      );
+      err.stage = stage;
+      err.role = role;
+      err.harness = adapter.id;
+      err.model = safeModel;
+      err.detail = snippet;
+      throw err;
+    }
     fail(`Harness '${adapter.id}' exited with code ${res.exitCode}${snippet ? `: ${snippet}` : ''}`, {
       code: 'HARNESS_FAILED',
       hint: logPath ? `Inspect diagnostic log at ${logPath}` : undefined,
@@ -508,6 +541,7 @@ export function createHarnessExecutor({
     testSlotCapacity = 1,
     env,
     signal,
+    timeoutMs: taskTimeoutMsArg = null,
   }) => {
     const effectiveRunId = activeRunId || runId || 'run';
     const pol = loadPolicy(repoRoot, { baseRef });
@@ -556,6 +590,14 @@ export function createHarnessExecutor({
     };
 
     const startedAt = Date.now();
+    const requestedTimeoutMs = taskTimeoutMsArg ?? task.timeoutMs ?? (Number(pol?.runner?.task_timeout_ms) || DEFAULT_TASK_TIMEOUT_MS);
+    const taskTimeoutMs = Number.isFinite(Number(requestedTimeoutMs)) && Number(requestedTimeoutMs) > 0
+      ? Number(requestedTimeoutMs)
+      : DEFAULT_TASK_TIMEOUT_MS;
+    // The harness budget is cumulative across the initial attempt, Red-heal, and
+    // Green self-heal so a single task attempt can never silently outlive its timeout.
+    // Deterministic test runs have their own per-run timeouts and do not consume it.
+    let harnessBudgetRemainingMs = taskTimeoutMs;
     let lastActivityAt = startedAt;
     let lastIdleLogAt = startedAt;
     let prevSnap = snapshotWorktreeFiles();
@@ -591,30 +633,57 @@ export function createHarnessExecutor({
     monitor?.unref?.();
 
     let out;
-    const invokeOnce = (sid) => invokeHarness({
+    const invokeWithinBudget = async (invokeArgs) => {
+      if (harnessBudgetRemainingMs <= 0) {
+        const err = new Error(`Task '${task.id}' harness budget exhausted after ${taskTimeoutMs}ms`);
+        err.code = 'HARNESS_TIMEOUT';
+        err.budgetExhausted = true;
+        throw err;
+      }
+      const callStartedAt = Date.now();
+      try {
+        return await invokeHarness({
+          ...invokeArgs,
+          timeoutMs: harnessBudgetRemainingMs,
+        });
+      } catch (err) {
+        if (err?.code === 'HARNESS_TIMEOUT') {
+          err.budgetExhausted = true;
+        }
+        throw err;
+      } finally {
+        harnessBudgetRemainingMs = Math.max(0, harnessBudgetRemainingMs - (Date.now() - callStartedAt));
+      }
+    };
+    const baseInvokeArgs = {
       harness,
       role: 'impl',
       model,
       prompt,
       cwd: worktreePath,
       env,
-      timeoutMs: task.timeoutMs ?? (Number(pol?.runner?.task_timeout_ms) || 600000),
       signal,
-      logPath,
       allowAutoApprove: autoApprove,
-      sessionId: sid,
       adapterOverride,
       onStdout: () => { lastActivityAt = Date.now(); },
       onStderr: () => { lastActivityAt = Date.now(); },
-    });
+    };
     try {
       const sidToUse = reuseSession ? sharedImplSessionId : null;
       try {
-        out = await invokeOnce(sidToUse);
+        out = await invokeWithinBudget({ ...baseInvokeArgs, logPath, sessionId: sidToUse });
       } catch (err) {
-        if (sidToUse && !signal?.aborted) {
+        // Retrying a stale resume session is useful, but retrying a hard timeout/quota/abort
+        // only burns the wall-clock budget again. Preserve the first attempt's log file too.
+        const canRetryFresh = Boolean(sidToUse)
+          && !signal?.aborted
+          && err?.code !== 'HARNESS_TIMEOUT'
+          && err?.code !== 'HARNESS_QUOTA_EXCEEDED'
+          && err?.code !== 'ABORTED';
+        if (canRetryFresh) {
           sharedImplSessionId = null;
-          out = await invokeOnce(null);
+          const retryLogPath = logPath ? logPath.replace(/\.log$/, '.resume-retry.log') : null;
+          out = await invokeWithinBudget({ ...baseInvokeArgs, logPath: retryLogPath, sessionId: null });
         } else {
           throw err;
         }
@@ -622,6 +691,11 @@ export function createHarnessExecutor({
       if (reuseSession && out?.sessionId) {
         sharedImplSessionId = out.sessionId;
       }
+    } catch (err) {
+      if (err?.code === 'HARNESS_TIMEOUT' || err?.budgetExhausted) {
+        return { blocked: true, reason: `timeout_${taskTimeoutMs}ms` };
+      }
+      throw err;
     } finally {
       if (monitor) clearInterval(monitor);
     }
@@ -806,16 +880,10 @@ export function createHarnessExecutor({
           try {
             const priorRedContext = buildPriorAttemptContext(baseSha, greenCommit);
             git(['reset', '--hard', baseSha], worktreePath, { allowFail: true });
-            const redHealOut = await invokeHarness({
+            const redHealOut = await invokeWithinBudget({
               harness,
               role: 'impl',
               model,
-              cwd: worktreePath,
-              env,
-              logPath: logPath ? logPath.replace(/\.log$/, '.red-heal.log') : null,
-              signal,
-              sessionId: adapterSupportsResume ? taskSessionId : null,
-              adapterOverride,
               prompt: [
                 prompt,
                 priorRedContext,
@@ -827,6 +895,12 @@ export function createHarnessExecutor({
                 '1) Red commit: add/update tests that compile cleanly and genuinely FAIL with assertion error(s) against the unimplemented/buggy behavior.',
                 '2) Green commit: implement the fix/feature without modifying any test files, verify all tests pass, and commit.',
               ].filter(Boolean).join('\n'),
+              cwd: worktreePath,
+              env,
+              logPath: logPath ? logPath.replace(/\.log$/, '.red-heal.log') : null,
+              signal,
+              sessionId: adapterSupportsResume ? taskSessionId : null,
+              adapterOverride,
             });
             taskSessionId = redHealOut?.sessionId || taskSessionId;
             const healedCommits = (git(['rev-list', '--reverse', `${baseSha}..HEAD`], worktreePath, { allowFail: true }) || '')
@@ -845,7 +919,13 @@ export function createHarnessExecutor({
                 redInvalidReason = recheck.reason;
               }
             }
-          } catch { /* fall through to strict block */ }
+          } catch (redHealErr) {
+            if (redHealErr?.code === 'HARNESS_QUOTA_EXCEEDED' || redHealErr?.code === 'ABORTED') throw redHealErr;
+            if (redHealErr?.code === 'HARNESS_TIMEOUT' || redHealErr?.budgetExhausted) {
+              return { blocked: true, reason: `timeout_${taskTimeoutMs}ms` };
+            }
+            /* fall through to strict block */
+          }
         }
         if (redInvalidReason) {
           return { blocked: true, reason: redInvalidReason };
@@ -893,16 +973,10 @@ export function createHarnessExecutor({
       const failTail = `${testRun.stdout || ''}\n${testRun.stderr || ''}`.trim().slice(-2500);
       const priorContext = buildPriorAttemptContext(baseSha, greenCommit);
       try {
-        const healOut = await invokeHarness({
+        const healOut = await invokeWithinBudget({
           harness,
           role: 'impl',
           model,
-          cwd: worktreePath,
-          env,
-          logPath: logPath ? logPath.replace(/\.log$/, `.heal-${healRound}.log`) : null,
-          signal,
-          sessionId: adapterSupportsResume ? taskSessionId : null,
-          adapterOverride,
           prompt: [
             `Task ${task.id} (${task.title}) failed trusted verification (heal round ${healRound}/${maxTaskHealRounds}): ${testRun.command}`,
             priorContext,
@@ -914,6 +988,12 @@ export function createHarnessExecutor({
             '',
             'Fix the root cause in the implementation (do NOT weaken tests or edit openspec/ files), run tests to confirm, and commit your fix.',
           ].filter(Boolean).join('\n'),
+          cwd: worktreePath,
+          env,
+          logPath: logPath ? logPath.replace(/\.log$/, `.heal-${healRound}.log`) : null,
+          signal,
+          sessionId: adapterSupportsResume ? taskSessionId : null,
+          adapterOverride,
         });
         taskSessionId = healOut?.sessionId || taskSessionId;
         const dirtyHeal = (git(['status', '--porcelain'], worktreePath, { allowFail: true }) || '').trim();
@@ -936,6 +1016,10 @@ export function createHarnessExecutor({
           ignorePrefixes: inPlaceIgnore,
         });
       } catch (healErr) {
+        if (healErr?.code === 'HARNESS_QUOTA_EXCEEDED' || healErr?.code === 'ABORTED') throw healErr;
+        if (healErr?.code === 'HARNESS_TIMEOUT' || healErr?.budgetExhausted) {
+          return { blocked: true, reason: `timeout_${taskTimeoutMs}ms` };
+        }
         if (logPath) {
           try { fs.appendFileSync(logPath, `\n[self-heal round ${healRound} error] ${healErr?.message || healErr}\n`, 'utf8'); } catch { /* ignore */ }
         }

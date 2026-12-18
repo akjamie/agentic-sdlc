@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { runChangeDag } from '../src/run/runner.js';
-import { createHarnessExecutor, getHarnessAdapter } from '../src/run/harness.js';
-import { runGoalSupervisorStep } from '../src/commands/apply.js';
+import { createHarnessExecutor, getHarnessAdapter, invokeHarness, isQuotaErrorText, runReviewFixLoop } from '../src/run/harness.js';
+import { ensureTasksYamlForApply, runGoalSupervisorStep, runV2ApplyPipeline } from '../src/commands/apply.js';
 
 function gitExec(args, cwd) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -324,6 +324,281 @@ test('goal mode repairs an invalid Red commit and hands prior changes to statele
     assert.match(repairPrompt, /first attempt/);
   } finally {
     try { fs.rmSync(promptCapture, { force: true }); } catch { /* best-effort temp cleanup */ }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('goal mode pauses with a stage reason when a task still fails after its retry', async () => {
+  const dir = setupTempRepo('goal-retry-fail');
+  try {
+    // Independent T2 finishes between T1's two failed attempts so anti-thrashing does not mask the retry cap.
+    fs.writeFileSync(path.join(dir, '.sdd', 'changes', 'goal-retry-fail', 'tasks.yaml'), [
+      'version: 1',
+      'tasks:',
+      '  - id: T1',
+      '    title: Task 1',
+      '    ac: [AC1]',
+      '    scope: [src/a.js]',
+      '  - id: T2',
+      '    title: Task 2',
+      '    ac: [AC1]',
+      '    scope: [src/helper.js]',
+    ].join('\n'), 'utf8');
+    gitExec(['add', '.sdd/changes/goal-retry-fail/tasks.yaml'], dir);
+    gitExec(['commit', '-m', 'test: independent T1/T2 scopes'], dir);
+
+    let t1Calls = 0;
+    let t2Calls = 0;
+    const res = await runChangeDag('goal-retry-fail', {
+      repoRoot: dir,
+      baseRef: 'main',
+      mode: 'goal',
+      concurrency: 2,
+      executor: async ({ task, worktreePath }) => {
+        if (task.id === 'T1') {
+          t1Calls += 1;
+          return { blocked: true, reason: 'trusted_test_failed:assertion' };
+        }
+        t2Calls += 1;
+        fs.writeFileSync(path.join(worktreePath, 'src', 'helper.js'), 'export const helper = true;\n', 'utf8');
+        gitExec(['add', 'src/helper.js'], worktreePath);
+        gitExec(['commit', '-m', 'feat(T2): helper'], worktreePath);
+        return { greenCommit: gitExec(['rev-parse', 'HEAD'], worktreePath), reportDigest: 'sha256:t2' };
+      },
+    });
+    assert.equal(t1Calls, 2, 'T1 should be retried exactly once');
+    assert.equal(t2Calls, 1);
+    assert.equal(res.status, 'paused');
+    assert.match(res.pausedReason, /^goal_retry_failed:T1:trusted_test_failed:assertion$/);
+    assert.equal(res.state.tasks.T1.status, 'blocked');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('goal mode pauses immediately on harness quota errors with impl/review stage reason', async () => {
+  const dir = setupTempRepo('goal-quota');
+  try {
+    const quotaErr = Object.assign(new Error('quota exceeded'), {
+      code: 'HARNESS_QUOTA_EXCEEDED',
+      stage: 'impl',
+      role: 'impl',
+      harness: 'opencode',
+      detail: 'insufficient_quota: quota exceeded',
+    });
+    const res = await runChangeDag('goal-quota', {
+      repoRoot: dir,
+      baseRef: 'main',
+      mode: 'goal',
+      concurrency: 1,
+      executor: async () => { throw quotaErr; },
+    });
+    assert.equal(res.status, 'paused');
+    assert.equal(res.pausedReason, 'harness_quota_exceeded:impl:opencode');
+    assert.equal(res.state.tasks.T1.reason, 'harness_quota_exceeded:impl:opencode');
+
+    const ledgerLines = fs.readFileSync(path.join(dir, '.sdd', 'changes', 'goal-quota', 'runner-events.jsonl'), 'utf8')
+      .trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const pausedEvent = ledgerLines.find((e) => e.type === 'run.paused');
+    assert.equal(pausedEvent?.payload?.reason, 'harness_quota_exceeded:impl:opencode');
+    const blockedEvent = ledgerLines.find((e) => e.type === 'blocked');
+    assert.equal(blockedEvent?.payload?.reason, 'harness_quota_exceeded:impl:opencode');
+    assert.match(blockedEvent?.payload?.detail || '', /quota exceeded/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('invokeHarness classifies quota/rate-limit failures with stage metadata and ignores ordinary test text', async () => {
+  assert.equal(isQuotaErrorText('AssertionError: rate limiting test failed at 429 response check'), false);
+  assert.equal(isQuotaErrorText('APIError 429: Rate limit exceeded: quota'), true);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-quota-'));
+  try {
+    const quotaAdapter = {
+      id: 'mock-quota',
+      command: process.execPath,
+      useStdin: false,
+      buildArgs: () => [
+        '-e',
+        'console.log(JSON.stringify({type:"error", error:{type:"APIError", data:{statusCode:429, message:"Quota exceeded for this billing period"}}})); process.exit(1);',
+      ],
+    };
+    await assert.rejects(
+      () => invokeHarness({ harness: 'opencode', role: 'review', prompt: 'x', cwd: tmp, adapterOverride: quotaAdapter }),
+      (err) => err?.code === 'HARNESS_QUOTA_EXCEEDED'
+        && err.stage === 'review'
+        && err.harness === 'mock-quota'
+        && /review stage/.test(err.message)
+        && /quota|rate limit/i.test(err.message)
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('harness executor caps cumulative agent budget, does not retry HARNESS_TIMEOUT with a fresh session, and returns timeout reason', async () => {
+  const dir = setupTempRepo('goal-budget');
+  const counter = path.join(dir, 'calls.txt');
+  try {
+    const adapter = {
+      id: 'mock-budget',
+      command: process.execPath,
+      useStdin: true,
+      supportsSessionResume: true,
+      buildArgs: () => ['-e', [
+        "const fs = require('node:fs');",
+        "const { execFileSync } = require('node:child_process');",
+        "let prompt = ''; process.stdin.on('data', (c) => prompt += c); process.stdin.on('end', () => {",
+        "  if (prompt.includes('task T1 for') || prompt.includes('Task T1 ')) {",
+        "    fs.writeFileSync('test/a.test.js', \"import test from 'node:test';\\nimport assert from 'node:assert/strict';\\nimport { a } from '../src/a.js';\\ntest('a', () => assert.equal(a, 2));\\n\");",
+        "    execFileSync('git', ['add', 'test/a.test.js']); execFileSync('git', ['commit', '-m', 'test: red']);",
+        "    fs.writeFileSync('src/a.js', 'export const a = 2;\\n');",
+        "    execFileSync('git', ['add', 'src/a.js']); execFileSync('git', ['commit', '-m', 'feat: green']);",
+        "    console.log(JSON.stringify({ sessionId: 'shared-sess', result: 'ok' }));",
+        "    process.exit(0);",
+        "  }",
+        "  fs.appendFileSync('calls.txt', '1\\n');",
+        "  setTimeout(() => {}, 5000);",
+        "});",
+      ].join(' ')],
+    };
+    const executor = createHarnessExecutor({
+      harness: 'opencode',
+      repoRoot: dir,
+      slug: 'goal-budget',
+      mode: 'goal',
+      reuseSession: true,
+      testCommandOverride: 'node --test test/a.test.js',
+      adapterOverride: adapter,
+    });
+    const baseSha1 = gitExec(['rev-parse', 'HEAD'], dir);
+    const first = await executor({
+      task: { id: 'T1', title: 'Budget warmup', ac: ['AC1'], scope: ['src/a.js', 'test/a.test.js'] },
+      worktreePath: dir,
+      baseSha: baseSha1,
+      baseRef: 'main',
+      runId: 'budget-run',
+      env: {},
+    });
+    assert.notEqual(first.blocked, true, JSON.stringify(first));
+    assert.equal(first.sessionId, 'shared-sess');
+
+    const baseSha2 = gitExec(['rev-parse', 'HEAD'], dir);
+    const second = await executor({
+      task: { id: 'T2', title: 'Budget hang', ac: ['AC1'], scope: ['src/a.js'] },
+      worktreePath: dir,
+      baseSha: baseSha2,
+      baseRef: 'main',
+      runId: 'budget-run',
+      env: {},
+      timeoutMs: 250,
+    });
+    assert.equal(second.blocked, true);
+    assert.equal(second.reason, 'timeout_250ms');
+    const callCount = fs.existsSync(counter) ? fs.readFileSync(counter, 'utf8').trim().split(/\r?\n/).filter(Boolean).length : 0;
+    assert.equal(callCount, 1, 'HARNESS_TIMEOUT must not be retried with a fresh session');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runV2ApplyPipeline pauses with a review stage reason when the review harness reports quota', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-apply-review-quota-'));
+  try {
+    gitExec(['init', '-b', 'main'], dir);
+    gitExec(['config', 'user.email', 'test@example.com'], dir);
+    gitExec(['config', 'user.name', 'Test'], dir);
+    const slug = 'review-quota-apply';
+    fs.mkdirSync(path.join(dir, 'src', 'demo'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'test', 'demo'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'openspec', 'changes', slug, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }), 'utf8');
+    fs.writeFileSync(path.join(dir, 'openspec', 'config.yaml'), 'schema: agentic-repo-change\ntest:\n  runner: "node --test"\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'src', 'demo', 'app.js'), 'export function ok() { return false; }\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'test', 'demo', 'base.test.js'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('base', () => assert.equal(1, 1));\n", 'utf8');
+    const cdir = path.join(dir, 'openspec', 'changes', slug);
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: L1\nstatus: ready_for_impl\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n\n## Impact\n\n```yaml\npaths:\n  - src/demo/**\n  - test/demo/**\n```\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\nE2E apply review quota test.\n## ADDED Requirements\n### Requirement: App\nThe system SHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: works (test: test/demo/app.test.js)\n## Test Strategy\nUnit\n', 'utf8');
+    gitExec(['add', '-A'], dir);
+    gitExec(['commit', '-m', 'seed change'], dir);
+    const prep = ensureTasksYamlForApply(dir, slug);
+    assert.equal(prep.ready, true);
+    const execScript = `
+const fs = require('fs'); const path = require('path'); const { execFileSync } = require('child_process');
+const cwd = process.cwd();
+const prompt = fs.readFileSync(0, 'utf8');
+if (prompt.includes('independent code reviewer') || prompt.includes('verdict')) {
+  console.log(JSON.stringify({type:'error', error:{type:'APIError', data:{statusCode:429, message:'Usage limit reached for quota'}}}));
+  process.exit(1);
+}
+fs.mkdirSync(path.join(cwd, 'src', 'demo'), { recursive: true });
+fs.mkdirSync(path.join(cwd, 'test', 'demo'), { recursive: true });
+fs.writeFileSync(path.join(cwd, 'test', 'demo', 'app.test.js'), "import test from 'node:test';\\nimport assert from 'node:assert/strict';\\nimport { ok } from '../../src/demo/app.js';\\ntest('ac1', () => assert.equal(ok(), true));\\n");
+execFileSync('git', ['add', '-A'], { cwd });
+execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'test(T1): red'], { cwd });
+fs.writeFileSync(path.join(cwd, 'src', 'demo', 'app.js'), 'export function ok() { return true; }\\n');
+execFileSync('git', ['add', '-A'], { cwd });
+execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'feat(T1): green'], { cwd });
+console.log(JSON.stringify({ sessionId: 'impl-1', result: 'ok', text: 'done' }));
+`;
+    const adapter = {
+      id: 'mock-apply-review-quota',
+      command: process.execPath,
+      useStdin: true,
+      probeArgs: ['-e', 'console.log("fake-apply 2.0.0")'],
+      buildArgs: () => ['-e', execScript],
+      parseOutput: (stdout) => {
+        const line = String(stdout).trim().split(/\r?\n/).pop();
+        try { return { text: JSON.parse(line)?.result || 'ok', sessionId: JSON.parse(line)?.sessionId || null, json: JSON.parse(line) }; }
+        catch { return { text: String(stdout), sessionId: null, json: null }; }
+      },
+    };
+    const out = await runV2ApplyPipeline({
+      changeId: slug,
+      repoRoot: dir,
+      slug,
+      tasksYamlPath: prep.path,
+      opts: { protectedBranch: 'main', runnerMode: 'goal', json: true },
+      adapterOverride: adapter,
+    });
+    assert.equal(out.exitCode, 1);
+    assert.equal(out.res.status, 'paused');
+    assert.equal(out.res.pausedReason, 'harness_quota_exceeded:review:mock-apply-review-quota');
+    assert.match(out.res.stageError || '', /review stage/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runReviewFixLoop propagates review harness quota failures with review stage metadata', async () => {
+  const dir = setupTempRepo('goal-review-quota');
+  try {
+    const quotaAdapter = {
+      id: 'mock-review-quota',
+      command: process.execPath,
+      useStdin: false,
+      buildArgs: () => [
+        '-e',
+        'console.log(JSON.stringify({type:"error", error:{type:"APIError", data:{statusCode:429, message:"Rate limit exceeded: quota"}}})); process.exit(1);',
+      ],
+    };
+    const baseSha = gitExec(['rev-parse', 'HEAD'], dir);
+    await assert.rejects(
+      () => runReviewFixLoop({
+        implHarness: 'opencode',
+        reviewHarness: 'agy',
+        repoRoot: dir,
+        slug: 'goal-review-quota',
+        runId: 'review-quota-run',
+        integrationBranch: baseSha,
+        baseRef: 'main',
+        reviewAdapterOverride: quotaAdapter,
+      }),
+      (err) => err?.code === 'HARNESS_QUOTA_EXCEEDED' && err.stage === 'review' && err.harness === 'mock-review-quota'
+    );
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

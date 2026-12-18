@@ -28,6 +28,8 @@ test('humanizeReason translates internal codes into readable messages', () => {
   assert.match(humanizeReason('timeout_600000ms'), /timed out after 600s/);
   assert.match(humanizeReason('invalid_red_report:compile_or_env'), /compile\/env error/);
   assert.match(humanizeReason('checkpoint_wave_completed'), /wave checkpoint/);
+  assert.match(humanizeReason('harness_quota_exceeded:review:agy'), /quota\/rate limit at review stage \(agy\)/);
+  assert.match(humanizeReason('goal_retry_failed:T1:timeout_900000ms'), /T1 failed after retry/);
   assert.equal(isRetryableBlockReason('timeout_300000ms'), true);
   assert.equal(isRetryableBlockReason('invalid_red_report:compile_or_env'), true);
   assert.equal(isRetryableBlockReason('scope_violation'), false);
