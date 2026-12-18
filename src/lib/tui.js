@@ -69,6 +69,22 @@ export function humanizeReason(reason = '') {
   if (r.startsWith('risk_escalated_to_guided:')) {
     return `risk escalated to guided mode (${r.slice('risk_escalated_to_guided:'.length)})`;
   }
+  if (r.startsWith('harness_quota_exceeded:')) {
+    const parts = r.slice('harness_quota_exceeded:'.length).split(':');
+    const stage = parts[0] || 'impl';
+    const harness = parts.slice(1).join(':');
+    return `harness quota/rate limit at ${stage} stage${harness ? ` (${harness})` : ''} — paused`;
+  }
+  if (r.startsWith('goal_retry_failed:')) {
+    const rest = r.slice('goal_retry_failed:'.length);
+    const sep = rest.indexOf(':');
+    const taskId = sep >= 0 ? rest.slice(0, sep) : rest;
+    const why = sep >= 0 ? rest.slice(sep + 1) : 'blocked';
+    return `${taskId} failed after retry (${why}) — paused`;
+  }
+  if (r.startsWith('goal_rounds_exhausted:')) {
+    return `goal retry rounds exhausted (${r.slice('goal_rounds_exhausted:'.length)}) — paused`;
+  }
   if (r === 'aborted') {
     return 'interrupted by user (will auto-retry on resume)';
   }
@@ -449,6 +465,9 @@ export function createApplyTui({
     }
 
     if (status === 'paused') {
+      if (pausedReason && (/^harness_quota_exceeded:/.test(pausedReason) || /^goal_retry_failed:/.test(pausedReason))) {
+        writeLine(`  ${c.dim(`Stage reason: ${pausedReason}`)}`);
+      }
       writeLine(`  ${c.dim(`Next: run \`asdlc apply ${slug}\` to continue, or \`asdlc status ${slug}\` for details.`)}`);
     } else if (status !== 'completed') {
       writeLine(`  ${c.dim(`Next: run \`asdlc status ${slug}\` to inspect blocked tasks.`)}`);

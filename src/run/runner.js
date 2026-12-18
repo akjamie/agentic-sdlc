@@ -40,6 +40,7 @@ import {
 } from './worktree.js';
 import { selectReadyTasks } from './scheduler.js';
 import { checkGreenNoTestEdits, runTrustedTestInWorktree, getDirtyWorktreePaths } from './testing.js';
+import { DEFAULT_TASK_TIMEOUT_MS } from './process.js';
 
 function sha256Text(text) {
   return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
@@ -98,7 +99,9 @@ export async function runChangeDag(changeId, opts = {}) {
     baseRef = null,
     mode = 'guided',
     maxIterations = 2,
-    defaultTimeoutMs = 600000,
+    defaultTimeoutMs = DEFAULT_TASK_TIMEOUT_MS,
+    postTimeoutGraceMs = 0,
+    maxTaskRetries = null,
     lockDir = null,
     slotWaitTimeoutMs = 60000,
     integrationTestEvery = null,
@@ -178,6 +181,10 @@ export async function runChangeDag(changeId, opts = {}) {
     const effectiveIntegrationEvery = integrationTestEvery ?? policy?.runner?.integration_every ?? 0;
     const effectiveTestSlots = testSlotCapacity ?? policy?.runner?.test_slots ?? 1;
     const effectiveMaxGoalRounds = maxGoalRounds ?? policy?.runner?.max_goal_rounds ?? 4;
+    const policyRetries = Number(policy?.runner?.max_task_retries);
+    const effectiveMaxTaskRetries = Number.isInteger(maxTaskRetries) && maxTaskRetries >= 0
+      ? maxTaskRetries
+      : (Number.isInteger(policyRetries) && policyRetries >= 0 ? policyRetries : 1);
     const envCheck = validateImpactEnvelope(impact.paths, {
       repoRoot,
       policy,
@@ -292,6 +299,7 @@ export async function runChangeDag(changeId, opts = {}) {
 
     // 4. Async DAG scheduling loop
     const inFlight = new Map();
+    const activeTaskAborts = new Set();
     const retryCounts = new Map();
     const tasksById = new Map(tasksDoc.tasks.map((t) => [t.id, t]));
     let pauseReason = null;
@@ -299,6 +307,7 @@ export async function runChangeDag(changeId, opts = {}) {
     let wavesSinceCheckpoint = 0;
     let currentWave = new Set();
     let goalRound = 0;
+    const goalTaskRetries = new Map();
     let noProgressRounds = 0;
     let prevGoalDoneCount = Object.values(deriveState(loadLedger(repoRoot, slug), tasksDoc).tasks)
       .filter((t) => t.status === 'done' || t.status === 'skipped').length;
@@ -309,10 +318,13 @@ export async function runChangeDag(changeId, opts = {}) {
       let started = false;
       let preserveTaskBranch = false;
       const taskAbort = new AbortController();
+      activeTaskAborts.add(taskAbort);
       const onParentAbort = () => taskAbort.abort();
       if (signal) signal.addEventListener('abort', onParentAbort, { once: true });
 
-      const timeoutMs = task.timeoutMs ?? defaultTimeoutMs;
+      const configuredTimeoutMs = task.timeoutMs ?? defaultTimeoutMs;
+      const timeoutMs = configuredTimeoutMs;
+      const watchdogTimeoutMs = configuredTimeoutMs + Math.max(0, Number(postTimeoutGraceMs) || 0);
       let timer = null;
       let timedOut = false;
 
@@ -373,15 +385,16 @@ export async function runChangeDag(changeId, opts = {}) {
           testSlotCapacity: effectiveTestSlots,
           env: { ASDLC_TASK_ID: task.id },
           signal: taskAbort.signal,
+          timeoutMs: configuredTimeoutMs,
         }));
 
-        const timeoutPromise = timeoutMs > 0
+        const timeoutPromise = watchdogTimeoutMs > 0
           ? new Promise((_, reject) => {
             timer = setTimeout(() => {
               timedOut = true;
               taskAbort.abort();
               reject(Object.assign(new Error(`Task '${task.id}' timed out after ${timeoutMs}ms`), { code: 'TASK_TIMEOUT' }));
-            }, timeoutMs);
+            }, watchdogTimeoutMs);
           })
           : null;
 
@@ -633,7 +646,7 @@ export async function runChangeDag(changeId, opts = {}) {
           }).catch(rejectMerge);
         });
       } catch (err) {
-        const isAborted = err?.code === 'ABORTED' || signal?.aborted;
+        const isAborted = err?.code === 'ABORTED' || taskAbort.signal.aborted || signal?.aborted;
         const isSlotTimeout = err?.code === 'SLOT_TIMEOUT';
         if (isAborted || isSlotTimeout) {
           if (isSlotTimeout) pauseReason = 'slot_timeout';
@@ -645,8 +658,23 @@ export async function runChangeDag(changeId, opts = {}) {
               payload: { reason: isSlotTimeout ? 'slot_timeout' : 'aborted' },
             }));
           }
+        } else if (err?.code === 'HARNESS_QUOTA_EXCEEDED') {
+          const stage = err.stage || (err.role === 'review' ? 'review' : 'impl');
+          const reason = `harness_quota_exceeded:${stage}${err.harness ? `:${err.harness}` : ''}`;
+          if (!pauseReason) {
+            pauseReason = reason;
+            for (const c of activeTaskAborts) {
+              if (c !== taskAbort) c.abort();
+            }
+          }
+          emit(appendEvent(repoRoot, slug, {
+            runId,
+            type: 'blocked',
+            taskId: task.id,
+            payload: { reason, ...(err.detail ? { detail: err.detail } : {}) },
+          }));
         } else {
-          const reason = timedOut
+          const reason = timedOut || err?.code === 'HARNESS_TIMEOUT' || err?.code === 'TASK_TIMEOUT'
             ? `timeout_${timeoutMs}ms`
             : (err?.message || 'task_failed');
           emit(appendEvent(repoRoot, slug, {
@@ -657,6 +685,7 @@ export async function runChangeDag(changeId, opts = {}) {
           }));
         }
       } finally {
+        activeTaskAborts.delete(taskAbort);
         if (timer) clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onParentAbort);
         if (wt) {
@@ -790,6 +819,15 @@ export async function runChangeDag(changeId, opts = {}) {
           const upstreamBlocked = allTasksList.filter(
             (t) => t.status === 'blocked' && t.reason === 'upstream_dependency_blocked'
           );
+          const exhaustedBlocked = allTasksList.filter(
+            (t) => t.status === 'blocked' && /^max_iterations_exhausted/.test(String(t.reason || ''))
+          );
+
+          if (exhaustedBlocked.length > 0) {
+            const first = exhaustedBlocked[0];
+            pauseReason = `goal_retry_failed:${first.id}:${first.reason || 'blocked'}`;
+            continue;
+          }
 
           if (nonUpstreamBlocked.length > 0 && goalRound < effectiveMaxGoalRounds) {
             if (doneCountNow > prevGoalDoneCount) {
@@ -802,6 +840,18 @@ export async function runChangeDag(changeId, opts = {}) {
             if (noProgressRounds >= 2) {
               // Anti-thrashing circuit breaker: 2 consecutive outer rounds with 0 net progress
               pauseReason = 'anti_thrashing_no_progress';
+              continue;
+            }
+
+            // Goal mode may retry a blocked task, but if the retry still fails we pause
+            // for a human instead of silently cycling or advancing with a broken dependency.
+            const retryExhausted = nonUpstreamBlocked.filter(
+              (t) => (goalTaskRetries.get(t.id) || 0) >= effectiveMaxTaskRetries
+            );
+            if (retryExhausted.length > 0) {
+              const first = retryExhausted[0];
+              pauseReason = `goal_retry_failed:${first.id}:${first.reason || 'blocked'}`;
+              for (const c of activeTaskAborts) c.abort();
               continue;
             }
 
@@ -819,6 +869,11 @@ export async function runChangeDag(changeId, opts = {}) {
                   round: goalRound + 1,
                 });
               } catch (err) {
+                if (err?.code === 'HARNESS_QUOTA_EXCEEDED') {
+                  const stage = err.stage || (err.role === 'review' ? 'review' : 'impl');
+                  pauseReason = `harness_quota_exceeded:${stage}${err.harness ? `:${err.harness}` : ''}`;
+                  continue;
+                }
                 supervisorResult = { ok: false, reason: err?.message || 'supervisor_callback_failed' };
               }
               if (supervisorResult?.ok === false) {
@@ -828,6 +883,9 @@ export async function runChangeDag(changeId, opts = {}) {
             }
 
             goalRound += 1;
+            for (const bt of nonUpstreamBlocked) {
+              goalTaskRetries.set(bt.id, (goalTaskRetries.get(bt.id) || 0) + 1);
+            }
             for (const bt of [...nonUpstreamBlocked, ...upstreamBlocked]) {
               retryCounts.delete(bt.id);
               emit(appendEvent(repoRoot, slug, {
@@ -838,6 +896,10 @@ export async function runChangeDag(changeId, opts = {}) {
               }));
             }
             currentWave = new Set();
+            continue;
+          }
+          if (nonUpstreamBlocked.length > 0) {
+            pauseReason = `goal_rounds_exhausted:${goalRound}/${effectiveMaxGoalRounds}`;
             continue;
           }
         }

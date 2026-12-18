@@ -12,11 +12,12 @@ import { isSinglePrLevel, readEffectiveLevel, resolveTopology } from '../lib/lev
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
-import { createHarnessExecutor, runReviewFixLoop, probeHarness, invokeHarness } from '../run/harness.js';
+import { createHarnessExecutor, runReviewFixLoop, probeHarness, invokeHarness, harnessQuotaPauseReason } from '../run/harness.js';
+import { DEFAULT_TASK_TIMEOUT_MS, DEFAULT_EXECUTOR_VERIFICATION_GRACE_MS } from '../run/process.js';
 import { parseTasksYaml, parseImpactPaths } from '../run/tasks-schema.js';
 import { runTrustedTestInWorktree } from '../run/testing.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from '../run/worktree.js';
-import { loadLedger, deriveState } from '../run/ledger.js';
+import { loadLedger, deriveState, appendEvent } from '../run/ledger.js';
 import { computePlanDrift, renderPlanDriftSummary } from '../run/plan-evolution.js';
 import { generateTasksYamlFromSpecs } from '../run/planner.js';
 import { assess, loadLatestAssessment } from '../assess/index.js';
@@ -66,6 +67,34 @@ function printTriageThreads(triage, prRef) {
  * Advisory: any internal failure is treated as no-escalation; deterministic gates still
  * protect the run (SDD §6 legality matrix).
  */
+/**
+ * Convert a harness quota/rate-limit failure into a recorded pause with an explicit
+ * stage reason (`harness_quota_exceeded:<stage>[:<harness>]`) and stop the pipeline.
+ */
+function pauseOnHarnessQuota({ err, repoRoot, slug, runId, opts = {}, res = null }) {
+  const reason = harnessQuotaPauseReason(err);
+  if (!reason) return null;
+  if (!opts.json) {
+    log.error(`[${slug}] ${err?.message || reason}`);
+  }
+  appendEvent(repoRoot, slug, {
+    runId: runId || res?.runId || null,
+    type: 'run.paused',
+    payload: {
+      reason,
+      stage: err?.stage || null,
+      harness: err?.harness || null,
+      detail: err?.detail || err?.message || null,
+    },
+  });
+  if (res) {
+    res.status = 'paused';
+    res.pausedReason = reason;
+    res.stageError = err?.message || reason;
+  }
+  return reason;
+}
+
 function createMidRunRiskCheck(repoRoot, slug, baseBranch) {
   return async ({ mergedCount }) => {
     try {
@@ -585,6 +614,7 @@ export async function runGoalSupervisorStep({
     if (!merge.ok) return { ok: false, reason: merge.conflict ? 'supervisor_merge_conflict' : 'supervisor_merge_failed' };
     return { ok: true, commit: merge.mergeCommit };
   } catch (err) {
+    if (err?.code === 'HARNESS_QUOTA_EXCEEDED') throw err;
     log.warn(`[${slug}] Goal supervisor failed: ${err.message}`);
     return { ok: false, reason: 'supervisor_execution_failed' };
   } finally {
@@ -744,7 +774,8 @@ export async function runV2ApplyPipeline({
         : null,
       integrationTestEvery: integrationEvery,
       testSlotCapacity: testSlots,
-      defaultTimeoutMs: Number(pol?.runner?.task_timeout_ms) || 900000,
+      defaultTimeoutMs: Number(pol?.runner?.task_timeout_ms) || DEFAULT_TASK_TIMEOUT_MS,
+      postTimeoutGraceMs: DEFAULT_EXECUTOR_VERIFICATION_GRACE_MS,
       signal: ac.signal,
       onEvent: (ev) => {
         if (opts.json) return;
@@ -789,24 +820,31 @@ export async function runV2ApplyPipeline({
         tui.printReviewStart(hCfg.reviewHarness, hCfg.reviewModel);
       }
       const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
-      reviewLoopResult = await runReviewFixLoop({
-        implHarness: hCfg.harness,
-        implModel: hCfg.implModel,
-        reviewHarness: hCfg.reviewHarness,
-        reviewModel: hCfg.reviewModel,
-        repoRoot,
-        slug,
-        runId: res.runId,
-        integrationBranch: res.integrationBranch,
-        baseRef: baseBranch,
-        tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
-        signal: ac.signal,
-        inPlace: Boolean(opts.inPlace),
-        implAdapterOverride: adapterOverride,
-        reviewAdapterOverride: adapterOverride,
-      });
-      res.review = reviewLoopResult.review;
-      res.reviewFixRounds = reviewLoopResult.rounds;
+      try {
+        reviewLoopResult = await runReviewFixLoop({
+          implHarness: hCfg.harness,
+          implModel: hCfg.implModel,
+          reviewHarness: hCfg.reviewHarness,
+          reviewModel: hCfg.reviewModel,
+          repoRoot,
+          slug,
+          runId: res.runId,
+          integrationBranch: res.integrationBranch,
+          baseRef: baseBranch,
+          tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
+          signal: ac.signal,
+          inPlace: Boolean(opts.inPlace),
+          implAdapterOverride: adapterOverride,
+          reviewAdapterOverride: adapterOverride,
+        });
+        res.review = reviewLoopResult.review;
+        res.reviewFixRounds = reviewLoopResult.rounds;
+      } catch (err) {
+        if (!pauseOnHarnessQuota({ err, repoRoot, slug, runId: res.runId, opts, res })) throw err;
+        reviewLoopResult = { ok: false, rounds: 0, reason: res.pausedReason, review: null };
+        res.reviewError = err?.message || res.pausedReason;
+        res.state = deriveState(loadLedger(repoRoot, slug), parsedTasks.ok ? parsedTasks.doc : null);
+      }
     }
   } finally {
     process.removeListener('SIGINT', onSig);
@@ -818,6 +856,7 @@ export async function runV2ApplyPipeline({
   } else {
     tui.printSummary({
       status: res.status,
+      pausedReason: res.pausedReason || null,
       durationMs: res.durationMs,
       state: res.state,
     });
