@@ -20,6 +20,7 @@ import {
 } from '../src/run/harness.js';
 import { loadLedger, deriveState } from '../src/run/ledger.js';
 import { runChangeDag } from '../src/run/runner.js';
+import { git } from '../src/lib/git.js';
 
 function makeTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -351,6 +352,22 @@ test('Review Verdict & Security (B2 & Major 2): rejects false APPROVE, prompt ec
   assert.equal(parseReviewVerdict({ text: 'Respond with verdict: APPROVE or REQUEST_CHANGES' }), null);
   // B2: conflicting standalone lines -> null
   assert.equal(parseReviewVerdict({ text: 'APPROVE\nREQUEST_CHANGES' }), null);
+  // Fenced JSON block at end of review (common LLM formatting) -> parsed
+  assert.equal(
+    parseReviewVerdict({
+      text: '## Blocking findings\n1. issue\n\n```json\n{"verdict": "REQUEST_CHANGES"}\n```',
+    }),
+    'REQUEST_CHANGES'
+  );
+  assert.equal(
+    parseReviewVerdict({ text: 'LGTM\n```json\n{"verdict": "APPROVE"}\n```' }),
+    'APPROVE'
+  );
+  // Conflicting fenced verdicts still fail closed
+  assert.equal(
+    parseReviewVerdict({ text: '```json\n{"verdict": "APPROVE"}\n```\n```json\n{"verdict": "REQUEST_CHANGES"}\n```' }),
+    null
+  );
 
   // Major 2: model injection guard
   assert.throws(() => validateModelName('glm-5.4 && calc.exe'), (err) => err.code === 'INVALID_MODEL');

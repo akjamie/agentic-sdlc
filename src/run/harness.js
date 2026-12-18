@@ -1105,15 +1105,25 @@ export function parseReviewVerdict(out) {
   }
 
   const found = new Set();
-  for (const line of String(out?.text ?? '').split(/\r?\n/)) {
-    const m = line.match(/^\s*(?:verdict\s*:\s*)?(APPROVE|REQUEST_CHANGES)\s*$/i);
+  const add = (v) => {
+    const norm = String(v ?? '').toUpperCase().trim();
+    if (norm === 'APPROVE' || norm === 'REQUEST_CHANGES') found.add(norm);
+  };
+  for (const rawLine of String(out?.text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^```/i.test(line)) continue;
+    const m = line.match(/^(?:verdict\s*:\s*)?(APPROVE|REQUEST_CHANGES)$/i);
     if (m) {
-      found.add(m[1].toUpperCase());
+      add(m[1]);
       continue;
     }
-    const jm = line.match(/^\s*\{\s*"verdict"\s*:\s*"(APPROVE|REQUEST_CHANGES)"\s*\}\s*$/i);
-    if (jm) {
-      found.add(jm[1].toUpperCase());
+    if (line.startsWith('{') && line.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === 'object' && parsed.verdict !== undefined) {
+          add(parsed.verdict);
+        }
+      } catch { /* ignore non-JSON prose lines */ }
     }
   }
   return found.size === 1 ? [...found][0] : null;
