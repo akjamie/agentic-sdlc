@@ -113,6 +113,8 @@ export async function runChangeDag(changeId, opts = {}) {
     preReviewCheckpoint = false,
     checkpointEvery = 1,
     onRiskCheck = null,
+    maxGoalRounds = null,
+    onGoalSupervisor = null,
   } = opts;
 
   if (!repoRoot) fail('runChangeDag requires repoRoot', { code: 'INVALID_ARGS' });
@@ -175,6 +177,7 @@ export async function runChangeDag(changeId, opts = {}) {
     const policy = loadPolicy(repoRoot, { baseRef: baseRef || 'HEAD' });
     const effectiveIntegrationEvery = integrationTestEvery ?? policy?.runner?.integration_every ?? 0;
     const effectiveTestSlots = testSlotCapacity ?? policy?.runner?.test_slots ?? 1;
+    const effectiveMaxGoalRounds = maxGoalRounds ?? policy?.runner?.max_goal_rounds ?? 4;
     const envCheck = validateImpactEnvelope(impact.paths, {
       repoRoot,
       policy,
@@ -295,6 +298,10 @@ export async function runChangeDag(changeId, opts = {}) {
     let mergedCount = 0;
     let wavesSinceCheckpoint = 0;
     let currentWave = new Set();
+    let goalRound = 0;
+    let noProgressRounds = 0;
+    let prevGoalDoneCount = Object.values(deriveState(loadLedger(repoRoot, slug), tasksDoc).tasks)
+      .filter((t) => t.status === 'done' || t.status === 'skipped').length;
 
     const launchTask = async (task) => {
       let workerSlot = null;
@@ -763,6 +770,74 @@ export async function runChangeDag(changeId, opts = {}) {
           }
           if (risk?.escalate) {
             pauseReason = risk.reason || 'risk_escalated_to_guided';
+            continue;
+          }
+        }
+
+        // Outer Goal-Mode Convergence Loop + Anti-Thrashing Circuit Breaker + Meta-Supervisor
+        if (mode === 'goal' && !signal?.aborted && !pauseReason) {
+          // `loopState` predates the downstream-blocked events just appended above;
+          // reload so the convergence round requeues those tasks together with their failed dependency.
+          const convergenceState = deriveState(loadLedger(repoRoot, slug), tasksDoc);
+          const allTasksList = Object.values(convergenceState.tasks || {});
+          const doneCountNow = allTasksList.filter((t) => t.status === 'done' || t.status === 'skipped').length;
+          const nonUpstreamBlocked = allTasksList.filter(
+            (t) => t.status === 'blocked'
+              && t.reason !== 'upstream_dependency_blocked'
+              && t.reason !== 'spec_gap'
+              && !/^max_iterations_exhausted/.test(String(t.reason || ''))
+          );
+          const upstreamBlocked = allTasksList.filter(
+            (t) => t.status === 'blocked' && t.reason === 'upstream_dependency_blocked'
+          );
+
+          if (nonUpstreamBlocked.length > 0 && goalRound < effectiveMaxGoalRounds) {
+            if (doneCountNow > prevGoalDoneCount) {
+              noProgressRounds = 0;
+            } else {
+              noProgressRounds += 1;
+            }
+            prevGoalDoneCount = doneCountNow;
+
+            if (noProgressRounds >= 2) {
+              // Anti-thrashing circuit breaker: 2 consecutive outer rounds with 0 net progress
+              pauseReason = 'anti_thrashing_no_progress';
+              continue;
+            }
+
+            if ((noProgressRounds >= 1 || nonUpstreamBlocked.length >= 2) && typeof onGoalSupervisor === 'function') {
+              let supervisorResult;
+              try {
+                supervisorResult = await onGoalSupervisor({
+                  slug,
+                  repoRoot,
+                  runId,
+                  integrationBranch: intWt.branch,
+                  worktreePath: intWt.worktreePath,
+                  blockedTasks: nonUpstreamBlocked,
+                  tasksDoc,
+                  round: goalRound + 1,
+                });
+              } catch (err) {
+                supervisorResult = { ok: false, reason: err?.message || 'supervisor_callback_failed' };
+              }
+              if (supervisorResult?.ok === false) {
+                pauseReason = `goal_supervisor_failed:${supervisorResult.reason || 'unknown_reason'}`;
+                continue;
+              }
+            }
+
+            goalRound += 1;
+            for (const bt of [...nonUpstreamBlocked, ...upstreamBlocked]) {
+              retryCounts.delete(bt.id);
+              emit(appendEvent(repoRoot, slug, {
+                runId,
+                type: 'task.requeued',
+                taskId: bt.id,
+                payload: { reason: `goal_outer_round_${goalRound}` },
+              }));
+            }
+            currentWave = new Set();
             continue;
           }
         }

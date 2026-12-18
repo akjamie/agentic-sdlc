@@ -14,6 +14,8 @@ import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
 import { createHarnessExecutor, runReviewFixLoop, probeHarness, invokeHarness } from '../run/harness.js';
 import { parseTasksYaml, parseImpactPaths } from '../run/tasks-schema.js';
+import { runTrustedTestInWorktree } from '../run/testing.js';
+import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from '../run/worktree.js';
 import { loadLedger, deriveState } from '../run/ledger.js';
 import { computePlanDrift, renderPlanDriftSummary } from '../run/plan-evolution.js';
 import { generateTasksYamlFromSpecs } from '../run/planner.js';
@@ -491,6 +493,106 @@ export function classifyApplyRoute({ proposalText = '', hasTasksYaml = false, ex
 }
 
 /**
+ * Goal-mode Meta-Supervisor step: diagnoses shared/cross-task blockers on the integration branch,
+ * stages new and modified files safely, enforces Impact scope + lock guards + trusted tests,
+ * and rolls back on any violation or failure.
+ */
+export async function runGoalSupervisorStep({
+  slug,
+  repoRoot,
+  baseBranch,
+  runId,
+  integrationBranch,
+  integrationWorktreePath,
+  hCfg,
+  signal = null,
+  adapterOverride = null,
+  blockedTasks = [],
+  round = 1,
+  harnessInvoker = invokeHarness,
+  testRunner = runTrustedTestInWorktree,
+}) {
+  const proposalPath = path.join(changeDir(repoRoot, slug), 'proposal.md');
+  if (!exists(proposalPath)) return { ok: false, reason: 'supervisor_missing_proposal' };
+  const impact = parseImpactPaths(readText(proposalPath));
+  if (!impact.found || impact.error || impact.paths.length === 0) {
+    return { ok: false, reason: 'supervisor_invalid_impact_envelope' };
+  }
+
+  // Never let the supervisor stage pre-existing files from the main checkout (notably --in-place).
+  // Its edits happen on a clean task branch based on the current integration branch.
+  const supervisorTaskId = `goal-supervisor-r${round}`;
+  const wt = createTaskWorktree(repoRoot, slug, runId, supervisorTaskId, { fromRef: integrationBranch });
+  const supervisorWorktreePath = wt.worktreePath;
+  const summary = blockedTasks.map((t) => `- ${t.id}: ${t.reason || 'blocked'}`).join('\n');
+  log.warn(`[${slug}] Goal supervisor (round ${round}): diagnosing ${blockedTasks.length} blocked task(s)...`);
+
+  try {
+    await harnessInvoker({
+      harness: hCfg.harness,
+      role: 'impl',
+      model: hCfg.implModel,
+      cwd: supervisorWorktreePath,
+      signal,
+      adapterOverride,
+      prompt: [
+        `Goal-mode Meta-Supervisor (round ${round}) for change '${slug}'.`,
+        'The following DAG tasks failed and blocked downstream progress:',
+        summary,
+        '',
+        'Inspect shared repo configuration (root/workspace package.json, test scripts, tsconfig, shared exports) and fix any shared infrastructure or cross-task blocker on the integration branch.',
+        'Rules: do NOT weaken tests, delete assertions, modify openspec/ files, or edit files outside the declared Impact paths. Commit your fixes before exiting.',
+      ].join('\n'),
+    });
+
+    // The isolated worktree starts clean, so smart staging cannot capture unrelated user files.
+    stageImplementationChanges(supervisorWorktreePath);
+    const staged = (git(['diff', '--cached', '--name-only'], supervisorWorktreePath, { allowFail: true }) || '').trim();
+    if (staged) {
+      git(['commit', '-m', `fix(${slug}): supervisor resolve shared blocker (round ${round})`], supervisorWorktreePath);
+    }
+
+    const postHead = headSha(supervisorWorktreePath);
+    if (postHead === wt.baseSha) return { ok: false, reason: 'supervisor_no_changes' };
+
+    const locked = changeLockedPaths(slug);
+    const scopeCheck = checkWorktreeScope(supervisorWorktreePath, wt.baseSha, impact.paths);
+    const touchedLocked = scopeCheck.changed.filter((f) => locked.some((l) => f === l || f.startsWith(`${l}/`)));
+    if (touchedLocked.length > 0) {
+      return { ok: false, reason: 'supervisor_locked_path_violation' };
+    }
+    if (!scopeCheck.ok) {
+      log.warn(`[${slug}] Goal supervisor modified out-of-envelope path(s): ${scopeCheck.violations.join(', ')}.`);
+      return { ok: false, reason: 'supervisor_scope_violation' };
+    }
+
+    const testRun = await testRunner({
+      repoRoot,
+      worktreePath: supervisorWorktreePath,
+      baseRef: baseBranch,
+      taskId: supervisorTaskId,
+      runId,
+      signal,
+      requireClean: true,
+      ignorePrefixes: [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/'],
+    });
+    if (!testRun?.report?.passed) {
+      log.warn(`[${slug}] Goal supervisor changes failed trusted tests.`);
+      return { ok: false, reason: 'supervisor_trusted_test_failed' };
+    }
+
+    const merge = mergeTaskNoFf(integrationWorktreePath, wt.branch, supervisorTaskId);
+    if (!merge.ok) return { ok: false, reason: merge.conflict ? 'supervisor_merge_conflict' : 'supervisor_merge_failed' };
+    return { ok: true, commit: merge.mergeCommit };
+  } catch (err) {
+    log.warn(`[${slug}] Goal supervisor failed: ${err.message}`);
+    return { ok: false, reason: 'supervisor_execution_failed' };
+  } finally {
+    removeTaskWorktree(repoRoot, supervisorWorktreePath, wt.branch);
+  }
+}
+
+/**
  * Execute the V2 DAG + independent review pipeline for `asdlc apply`.
  * Exported so tests can exercise `apply` -> `completed` -> `runReviewFixLoop` with `adapterOverride`.
  */
@@ -625,6 +727,21 @@ export async function runV2ApplyPipeline({
       preReviewCheckpoint: runnerMode === 'guided',
       checkpointEvery: pol?.runner?.checkpoint_every ?? 1,
       onRiskCheck: runnerMode === 'goal' ? createMidRunRiskCheck(repoRoot, slug, baseBranch) : null,
+      onGoalSupervisor: runnerMode === 'goal'
+        ? async ({ blockedTasks, round, integrationBranch, worktreePath: intWtPath, runId }) => runGoalSupervisorStep({
+            slug,
+            repoRoot,
+            baseBranch,
+            runId,
+            integrationBranch,
+            integrationWorktreePath: intWtPath,
+            hCfg,
+            signal: ac.signal,
+            adapterOverride,
+            blockedTasks,
+            round,
+          })
+        : null,
       integrationTestEvery: integrationEvery,
       testSlotCapacity: testSlots,
       defaultTimeoutMs: Number(pol?.runner?.task_timeout_ms) || 900000,

@@ -2,6 +2,17 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.1.0] - 2026-12-18 — Goal Mode Convergence & Recovery
+
+### Added
+- **Goal-mode dual loop (`src/run/runner.js`, `src/run/harness.js`)**: Added bounded DAG convergence, a no-progress circuit breaker, and shared-blocker supervision. Goal-mode TDD recovery validates Red commits and runs bounded test-failure repair rounds.
+- **Stateless harness recovery (`src/run/harness.js`)**: Declared session-resume support per harness and pass prior changes to harnesses that cannot resume a session.
+
+### Fixed
+- **Supervisor safety (`src/commands/apply.js`)**: Run shared-blocker repairs in an isolated task worktree and merge them only after locked-path, Impact-scope, and trusted-test checks pass.
+- **Goal DAG recovery (`src/run/runner.js`)**: Requeue downstream tasks using the latest ledger state after a blocked dependency is retried; pause with a clear reason when supervision fails or the no-progress breaker trips.
+- **Harness repair context (`src/run/harness.js`)**: Preserve the configured environment across Red-phase and trusted-test self-heal invocations.
+
 ## [2.0.0-alpha.4] - 2026-12-15 — Greenfield Init & `git.org`
 
 ### Added

@@ -29,6 +29,8 @@ The rule:
 - **CLI is the thin shell**: parse args → call core → format output → set exit code.
 - **IDE skills are conversation**: they call the CLI, interpret output, guide the human, and coordinate multi-step flows the CLI can't do alone (e.g., the grilling interview).
 
+The local DAG runner is part of the `asdlc apply` execution path. It owns task scheduling, isolated worktrees, recovery, and runner evidence; `runner.mode` selects its execution pace. It does not replace the IDE skill workflow or change `workflow_mode`, which continues to govern risk, PR topology, and merge authority. See the [DAG runner guide](v2-dag-runner.md) for current operational behavior.
+
 ---
 
 ## Plane 1 — Core Library (what already exists is mostly correct)
@@ -291,7 +293,7 @@ Skill adds:
 CLI does:
   asdlc apply <ID>
     → guard: spec must be approved
-    → prints "implement with /opsx-apply"
+    → continues through the installed `/asdlc-apply` skill or configured local DAG runner
 
 Skill adds:
   1. Run asdlc apply <ID>

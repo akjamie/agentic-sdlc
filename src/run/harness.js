@@ -113,6 +113,7 @@ export const HARNESS_ADAPTERS = {
     command: 'agy',
     probeArgs: ['--version'],
     useStdin: true,
+    supportsSessionResume: false,
     buildArgs({ model, role, allowAutoApprove = true }) {
       const args = ['--input-format', 'text', '--output-format', 'json'];
       if (role === 'review') {
@@ -131,6 +132,7 @@ export const HARNESS_ADAPTERS = {
     command: 'claude',
     probeArgs: ['--version'],
     useStdin: true,
+    supportsSessionResume: true,
     buildArgs({ model, role, allowAutoApprove = true, sessionId = null }) {
       const args = ['-p', '--output-format', 'json'];
       if (role !== 'review' && allowAutoApprove) {
@@ -150,6 +152,7 @@ export const HARNESS_ADAPTERS = {
     command: 'codex',
     probeArgs: ['--version'],
     useStdin: true,
+    supportsSessionResume: false,
     buildArgs({ model, role, allowAutoApprove = true }) {
       if (role === 'review') return ['review', '-'];
       const args = ['exec'];
@@ -166,6 +169,7 @@ export const HARNESS_ADAPTERS = {
     command: 'opencode',
     probeArgs: ['--version'],
     useStdin: true,
+    supportsSessionResume: true,
     buildArgs({ model, role, allowAutoApprove = true, sessionId = null }) {
       const args = ['run'];
       if (role !== 'review' && allowAutoApprove) args.push('--auto');
@@ -621,6 +625,19 @@ export function createHarnessExecutor({
     } finally {
       if (monitor) clearInterval(monitor);
     }
+    let taskSessionId = out?.sessionId || null;
+    const adapterSupportsResume = Boolean((adapterOverride || getHarnessAdapter(harness)).supportsSessionResume);
+    const buildPriorAttemptContext = (fromSha, toSha) => {
+      if (adapterSupportsResume && taskSessionId) return '';
+      const priorDiff = (git(['diff', '--no-ext-diff', '--unified=2', `${fromSha}..${toSha}`], worktreePath, { allowFail: true }) || '').trim();
+      if (!priorDiff) return '';
+      const context = priorDiff.length <= 6000
+        ? priorDiff
+        : `${priorDiff.slice(0, 3000)}\n... prior diff truncated ...\n${priorDiff.slice(-3000)}`;
+      return context
+        ? `Prior attempt changes (stateless harness context):\n\`\`\`diff\n${context}\n\`\`\``
+        : '';
+    };
 
     const revListRaw = git(['rev-list', '--reverse', `${baseSha}..HEAD`], worktreePath, { allowFail: true }) || '';
     const commits = revListRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -683,7 +700,7 @@ export function createHarnessExecutor({
     }
 
     let greenCommit = commits[commits.length - 1];
-    const redCommit = commits.length >= 2 ? commits[0] : null;
+    let redCommit = commits.length >= 2 ? commits[0] : null;
     const mustHaveRed = requireRedCommit ?? Boolean(pol?.runner?.require_red_commit);
     if (mustHaveRed && !redCommit) {
       return { blocked: true, reason: 'missing_red_commit (policy runner.require_red_commit=true requires separate Red and Green commits)' };
@@ -701,10 +718,10 @@ export function createHarnessExecutor({
     if (!effectiveTaskTestCmd && scopedTestFiles.length > 0) {
       try {
         const baseTrusted = resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath });
-        if (baseTrusted.source === 'greenfield:allowlisted') {
+        if (baseTrusted.source === 'greenfield:allowlisted' || baseTrusted.source.endsWith(':package.json')) {
           taskAllowUnstructured = true;
         }
-        if (/^(?:npx(?:\s+--no-install)?\s+vitest\s+run|npx\s+jest|node\s+--test)\s*$/i.test(baseTrusted.command)) {
+        if (/^(?:npm\s+test|npx(?:\s+--no-install)?\s+vitest\s+run|npx\s+jest|node\s+--test)\s*$/i.test(baseTrusted.command)) {
           // If all scoped test files belong to one workspace with its own package.json test script,
           // run via `npm test --prefix <ws>` so workspace vitest.config (e.g. jsdom/setupFiles) is loaded.
           const wsDirs = [...new Set(scopedTestFiles.map((f) => {
@@ -738,14 +755,15 @@ export function createHarnessExecutor({
     }
 
     let redReportDigest = null;
+    let redInvalidReason = null;
 
-    if (redCommit) {
+    const verifyRedCommit = async (rCommit, gCommit) => {
       const currentHeadRef = git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { allowFail: true }) || '';
-      const returnRef = (currentHeadRef && currentHeadRef !== 'HEAD') ? currentHeadRef : greenCommit;
+      const returnRef = (currentHeadRef && currentHeadRef !== 'HEAD') ? currentHeadRef : gCommit;
       try {
-        const coOut = git(['checkout', '-q', '--detach', redCommit], worktreePath, { allowFail: true });
+        const coOut = git(['checkout', '-q', '--detach', rCommit], worktreePath, { allowFail: true });
         if (coOut === null) {
-          return { blocked: true, reason: `red_worktree_checkout_failed:${redCommit}` };
+          return { blocked: true, reason: `red_worktree_checkout_failed:${rCommit}` };
         }
         const redRun = await runTrustedTestInWorktree({
           repoRoot,
@@ -762,16 +780,78 @@ export function createHarnessExecutor({
         });
         const bootstrapManifests = ['package.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'go.mod', 'Cargo.toml', 'pyproject.toml'];
         const isGreenfieldBootstrapRed = redRun.source === 'greenfield:allowlisted'
-          && bootstrapManifests.some((m) => !fs.existsSync(path.join(worktreePath, m)) && git(['cat-file', '-e', `${greenCommit}:${m}`], worktreePath, { allowFail: true }) !== null);
+          && bootstrapManifests.some((m) => !fs.existsSync(path.join(worktreePath, m)) && git(['cat-file', '-e', `${gCommit}:${m}`], worktreePath, { allowFail: true }) !== null);
         if (!redRun.report.isValidRed && !isGreenfieldBootstrapRed) {
+          const detail = `${redRun.stdout || ''}\n${redRun.stderr || ''}`.trim().slice(-1200);
           return {
-            blocked: true,
+            ok: false,
             reason: `invalid_red_report:${redRun.report.errorKind || 'not_assertion_failure'}`,
+            detail,
           };
         }
-        redReportDigest = redRun.report.isValidRed ? redRun.report.reportDigest : null;
+        return { ok: true, digest: redRun.report.isValidRed ? redRun.report.reportDigest : null };
       } finally {
         git(['checkout', '-q', returnRef], worktreePath, { allowFail: true });
+      }
+    };
+
+    if (redCommit) {
+      const redCheck = await verifyRedCommit(redCommit, greenCommit);
+      if (redCheck.blocked) {
+        return { blocked: true, reason: redCheck.reason };
+      }
+      if (!redCheck.ok) {
+        redInvalidReason = redCheck.reason;
+        if (mode === 'goal' && !signal?.aborted) {
+          try {
+            const priorRedContext = buildPriorAttemptContext(baseSha, greenCommit);
+            git(['reset', '--hard', baseSha], worktreePath, { allowFail: true });
+            const redHealOut = await invokeHarness({
+              harness,
+              role: 'impl',
+              model,
+              cwd: worktreePath,
+              env,
+              logPath: logPath ? logPath.replace(/\.log$/, '.red-heal.log') : null,
+              signal,
+              sessionId: adapterSupportsResume ? taskSessionId : null,
+              adapterOverride,
+              prompt: [
+                prompt,
+                priorRedContext,
+                '',
+                `CRITICAL TDD CORRECTION (${redCheck.reason}):`,
+                'Your previous attempt failed TDD Red-phase verification.',
+                redCheck.detail ? `Red test output:\n\`\`\`\n${redCheck.detail}\n\`\`\`` : '',
+                'You MUST produce two commits in order:',
+                '1) Red commit: add/update tests that compile cleanly and genuinely FAIL with assertion error(s) against the unimplemented/buggy behavior.',
+                '2) Green commit: implement the fix/feature without modifying any test files, verify all tests pass, and commit.',
+              ].filter(Boolean).join('\n'),
+            });
+            taskSessionId = redHealOut?.sessionId || taskSessionId;
+            const healedCommits = (git(['rev-list', '--reverse', `${baseSha}..HEAD`], worktreePath, { allowFail: true }) || '')
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (healedCommits.length >= 2) {
+              greenCommit = healedCommits[healedCommits.length - 1];
+              redCommit = healedCommits[0];
+              const recheck = await verifyRedCommit(redCommit, greenCommit);
+              if (recheck.blocked) return { blocked: true, reason: recheck.reason };
+              if (recheck.ok) {
+                redInvalidReason = null;
+                redReportDigest = recheck.digest;
+              } else {
+                redInvalidReason = recheck.reason;
+              }
+            }
+          } catch { /* fall through to strict block */ }
+        }
+        if (redInvalidReason) {
+          return { blocked: true, reason: redInvalidReason };
+        }
+      } else {
+        redReportDigest = redCheck.digest;
       }
     }
 
@@ -785,6 +865,7 @@ export function createHarnessExecutor({
       testSlotCapacity,
       signal,
       commandOverride: effectiveTaskTestCmd,
+      allowUnstructured: taskAllowUnstructured,
       requireClean: true,
       ignorePrefixes: inPlaceIgnore,
     });
@@ -800,25 +881,31 @@ export function createHarnessExecutor({
         testSlotCapacity,
         signal,
         commandOverride: effectiveTaskTestCmd,
+        allowUnstructured: taskAllowUnstructured,
         requireClean: true,
         ignorePrefixes: inPlaceIgnore,
       });
     }
 
-    if (!testRun.report.passed && mode === 'goal' && !signal?.aborted) {
-      // Recursive Self-Improve: invoke harness once with exact failing test output to fix & commit
+    const maxTaskHealRounds = mode === 'goal' ? 2 : 0;
+    for (let healRound = 1; healRound <= maxTaskHealRounds && !testRun.report.passed && !signal?.aborted; healRound += 1) {
+      // Recursive Self-Improve: resume same session when supported; otherwise inject prior diff summary
       const failTail = `${testRun.stdout || ''}\n${testRun.stderr || ''}`.trim().slice(-2500);
+      const priorContext = buildPriorAttemptContext(baseSha, greenCommit);
       try {
-        await invokeHarness({
+        const healOut = await invokeHarness({
           harness,
           role: 'impl',
           model,
           cwd: worktreePath,
-          logPath: logPath ? logPath.replace(/\.log$/, '.heal.log') : null,
+          env,
+          logPath: logPath ? logPath.replace(/\.log$/, `.heal-${healRound}.log`) : null,
           signal,
+          sessionId: adapterSupportsResume ? taskSessionId : null,
           adapterOverride,
           prompt: [
-            `Task ${task.id} (${task.title}) failed trusted verification: ${testRun.command}`,
+            `Task ${task.id} (${task.title}) failed trusted verification (heal round ${healRound}/${maxTaskHealRounds}): ${testRun.command}`,
+            priorContext,
             '',
             'Failing test output:',
             '```',
@@ -826,19 +913,20 @@ export function createHarnessExecutor({
             '```',
             '',
             'Fix the root cause in the implementation (do NOT weaken tests or edit openspec/ files), run tests to confirm, and commit your fix.',
-          ].join('\n'),
+          ].filter(Boolean).join('\n'),
         });
+        taskSessionId = healOut?.sessionId || taskSessionId;
         const dirtyHeal = (git(['status', '--porcelain'], worktreePath, { allowFail: true }) || '').trim();
         if (dirtyHeal) {
           git(['add', '-u'], worktreePath, { allowFail: true });
-          git(['commit', '-m', `fix(${task.id}): self-heal trusted test failure`], worktreePath, { allowFail: true });
+          git(['commit', '-m', `fix(${task.id}): self-heal trusted test failure (round ${healRound})`], worktreePath, { allowFail: true });
         }
         greenCommit = git(['rev-parse', 'HEAD'], worktreePath, { allowFail: true })?.trim() || greenCommit;
         testRun = await runTrustedTestInWorktree({
           repoRoot,
           worktreePath,
           baseRef,
-          taskId: `${task.id}-healed`,
+          taskId: `${task.id}-healed-${healRound}`,
           runId: effectiveRunId,
           testSlotCapacity,
           signal,
@@ -849,8 +937,9 @@ export function createHarnessExecutor({
         });
       } catch (healErr) {
         if (logPath) {
-          try { fs.appendFileSync(logPath, `\n[self-heal error] ${healErr?.message || healErr}\n`, 'utf8'); } catch { /* ignore */ }
+          try { fs.appendFileSync(logPath, `\n[self-heal round ${healRound} error] ${healErr?.message || healErr}\n`, 'utf8'); } catch { /* ignore */ }
         }
+        break;
       }
     }
 
