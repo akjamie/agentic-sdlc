@@ -1,6 +1,6 @@
-# V2 Local DAG Runner Guide (`v2.0.0`)
+# Local DAG Runner Guide (`v2.1.0`)
 
-This guide covers the **V2 Local DAG Runner** (`asdlc apply` / `asdlc go`) and standalone `asdlc new` planning flow in `@akjamie/agentic-sdlc@2.0.0`. All existing V1 IDE Skills workflows remain fully backward-compatible when `--guard-only --agent` is used or `tasks.yaml` is absent.
+This guide covers the local DAG Runner (`asdlc apply` / `asdlc go`) and standalone `asdlc new` planning flow in `@akjamie/agentic-sdlc@2.1.0`. Existing IDE skill workflows remain available; runner execution is selected through `runner.mode` or `--runner-mode` and is independent of `workflow_mode` risk governance.
 
 ---
 

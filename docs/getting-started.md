@@ -419,6 +419,6 @@ sequenceDiagram
 
 - **[Spec Format Reference (`spec-format.md`)](./spec-format.md)**: In-depth worked examples of R0–R8 pass/fail criteria and troubleshooting.
 - **[CLI Command Reference (`usage.md`)](./usage.md)**: Complete parameter guide, flags, and exit codes for all commands.
-- **[System Architecture (`about.md`)](./about.md)**: Whitepaper on L0–L3 Adaptive Governance and the Neuro-Symbolic Risk Engine.
+- **[System Architecture](./architecture.md)**: Codebase structure, CLI boundaries, and IDE skill integration.
 - **[Environment Doctor (`doctor.md`)](./doctor.md)**: Diagnostics and automated `--fix` remediation for system health.
 - **[Glossary (`glossary.md`)](./glossary.md)**: Standard terminology (`approvedSha`, God Node, Living Spec).

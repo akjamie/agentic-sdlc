@@ -69,7 +69,7 @@ This one command:
 - `/asdlc-approve` — Stage 4: Git-anchored `specSha` lock & transition to `READY_FOR_IMPL`.
 - `/asdlc-apply` — Stage 5: Guarded task-level TDD implementation loop.
 - `/asdlc-test` — Stage 5.5: Execute AC test runners mapped to requirements.
-- `/asdlc-verify` — Stage 6: Audit 12 enterprise quality gates.
+- `/asdlc-verify` — Stage 6: Audit 16 core gates / 22 atomic checks.
 - `/asdlc-archive` — Stage 7: Merge deltas to living specs & refresh AST graph.
 - `/asdlc-status` — Change orientation or compact repository portfolio view.
 - `/asdlc-doctor` — Toolchain diagnostic check validating per-tool command & skill health.
@@ -128,7 +128,7 @@ git fetch origin
 asdlc approve TECH-1234
 ```
 
-### 4. Implement — `asdlc apply <ID>`, then `/opsx-apply`
+### 4. Implement — `asdlc apply <ID>`
 
 ```bash
 asdlc apply TECH-1234
@@ -136,8 +136,7 @@ asdlc apply TECH-1234
 asdlc apply TECH-1234 --from-pr #42
 ```
 
-Refuses if the spec is not approved. Then implement with `/opsx-apply` in your
-IDE using task-level TDD + converge.
+The applicable governance path checks spec approval before implementation. In an IDE workflow, the installed `/asdlc-apply` skill guides task-level TDD and convergence. When a local DAG plan is available, `asdlc apply` can run it with the configured `guided` or `goal` runner mode; see the [DAG runner guide](v2-dag-runner.md).
 
 ### 5. Acceptance Tests — `asdlc test <ID>`
 
