@@ -188,7 +188,10 @@ export const HARNESS_ADAPTERS = {
     useStdin: true,
     supportsSessionResume: true,
     buildArgs({ model, role, allowAutoApprove = true, sessionId = null }) {
-      const args = ['run'];
+      // Always use a private server (`--standalone`). Without it `opencode run` attaches
+      // to the shared background service, so killing the CLI process on timeout/abort
+      // leaves the agent session running and able to mutate the shared worktree later.
+      const args = ['run', '--standalone'];
       if (role !== 'review' && allowAutoApprove) args.push('--auto');
       args.push('--format', 'json');
       if (role !== 'review' && sessionId) args.push('--session', sessionId);

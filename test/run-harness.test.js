@@ -48,7 +48,7 @@ test('Harness Config: validates adapters and resolves CLI > Env > Repo > Global 
 
   // Verify opencode uses `run --auto --format json --model <model>`
   const opencodeArgs = getHarnessAdapter('opencode').buildArgs({ prompt: 'impl', model: 'agent-plan/glm-5.4', role: 'impl' });
-  assert.deepEqual(opencodeArgs, ['run', '--auto', '--format', 'json', '--model', 'agent-plan/glm-5.4']);
+  assert.deepEqual(opencodeArgs, ['run', '--standalone', '--auto', '--format', 'json', '--model', 'agent-plan/glm-5.4']);
 
   assert.throws(() => validateHarness('unknown-cli'), (err) => err.code === 'INVALID_HARNESS');
 

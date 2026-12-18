@@ -69,11 +69,11 @@ test('parseJsonOutput extracts sessionID and adapters pass sessionId only for no
   const oc = getHarnessAdapter('opencode');
   assert.deepEqual(
     oc.buildArgs({ model: 'm1', role: 'impl', allowAutoApprove: true, sessionId: 'ses_abc123' }),
-    ['run', '--auto', '--format', 'json', '--session', 'ses_abc123', '--model', 'm1']
+    ['run', '--standalone', '--auto', '--format', 'json', '--session', 'ses_abc123', '--model', 'm1']
   );
   assert.deepEqual(
     oc.buildArgs({ model: 'm1', role: 'review', allowAutoApprove: true, sessionId: 'ses_abc123' }),
-    ['run', '--format', 'json', '--model', 'm1']
+    ['run', '--standalone', '--format', 'json', '--model', 'm1']
   );
 
   const cl = getHarnessAdapter('claude');
