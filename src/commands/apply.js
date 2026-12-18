@@ -625,6 +625,33 @@ export async function runV2ApplyPipeline({
       preReviewCheckpoint: runnerMode === 'guided',
       checkpointEvery: pol?.runner?.checkpoint_every ?? 1,
       onRiskCheck: runnerMode === 'goal' ? createMidRunRiskCheck(repoRoot, slug, baseBranch) : null,
+      onGoalSupervisor: runnerMode === 'goal'
+        ? async ({ blockedTasks, round, worktreePath: intWtPath }) => {
+            const summary = blockedTasks.map((t) => `- ${t.id}: ${t.reason || 'blocked'}`).join('\n');
+            log.warn(`[${slug}] Goal supervisor (round ${round}): diagnosing ${blockedTasks.length} blocked task(s)...`);
+            await invokeHarness({
+              harness: hCfg.harness,
+              role: 'impl',
+              model: hCfg.implModel,
+              cwd: intWtPath,
+              signal: ac.signal,
+              adapterOverride,
+              prompt: [
+                `Goal-mode Meta-Supervisor (round ${round}) for change '${slug}'.`,
+                'The following DAG tasks failed and blocked downstream progress:',
+                summary,
+                '',
+                'Inspect shared repo configuration (root/workspace package.json, test scripts, tsconfig, shared exports) and fix any shared infrastructure or cross-task blocker on the integration branch.',
+                'Rules: do NOT weaken tests, delete assertions, or modify openspec/ files. Commit your fixes before exiting.',
+              ].join('\n'),
+            });
+            const dirtySup = (git(['status', '--porcelain'], intWtPath, { allowFail: true }) || '').trim();
+            if (dirtySup) {
+              git(['add', '-u'], intWtPath, { allowFail: true });
+              git(['commit', '-m', `fix(${slug}): supervisor resolve shared blocker (round ${round})`], intWtPath, { allowFail: true });
+            }
+          }
+        : null,
       integrationTestEvery: integrationEvery,
       testSlotCapacity: testSlots,
       defaultTimeoutMs: Number(pol?.runner?.task_timeout_ms) || 900000,

@@ -621,6 +621,7 @@ export function createHarnessExecutor({
     } finally {
       if (monitor) clearInterval(monitor);
     }
+    let taskSessionId = out?.sessionId || null;
 
     const revListRaw = git(['rev-list', '--reverse', `${baseSha}..HEAD`], worktreePath, { allowFail: true }) || '';
     const commits = revListRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -788,13 +789,14 @@ export function createHarnessExecutor({
         if (mode === 'goal' && !signal?.aborted) {
           try {
             git(['reset', '--hard', baseSha], worktreePath, { allowFail: true });
-            await invokeHarness({
+            const redHealOut = await invokeHarness({
               harness,
               role: 'impl',
               model,
               cwd: worktreePath,
               logPath: logPath ? logPath.replace(/\.log$/, '.red-heal.log') : null,
               signal,
+              sessionId: taskSessionId,
               adapterOverride,
               prompt: [
                 prompt,
@@ -807,6 +809,7 @@ export function createHarnessExecutor({
                 '2) Green commit: implement the fix/feature without modifying any test files, verify all tests pass, and commit.',
               ].filter(Boolean).join('\n'),
             });
+            taskSessionId = redHealOut?.sessionId || taskSessionId;
             const healedCommits = (git(['rev-list', '--reverse', `${baseSha}..HEAD`], worktreePath, { allowFail: true }) || '')
               .split(/\r?\n/)
               .map((s) => s.trim())
@@ -843,6 +846,7 @@ export function createHarnessExecutor({
       testSlotCapacity,
       signal,
       commandOverride: effectiveTaskTestCmd,
+      allowUnstructured: taskAllowUnstructured,
       requireClean: true,
       ignorePrefixes: inPlaceIgnore,
     });
@@ -858,25 +862,28 @@ export function createHarnessExecutor({
         testSlotCapacity,
         signal,
         commandOverride: effectiveTaskTestCmd,
+        allowUnstructured: taskAllowUnstructured,
         requireClean: true,
         ignorePrefixes: inPlaceIgnore,
       });
     }
 
-    if (!testRun.report.passed && mode === 'goal' && !signal?.aborted) {
-      // Recursive Self-Improve: invoke harness once with exact failing test output to fix & commit
+    const maxTaskHealRounds = mode === 'goal' ? 2 : 0;
+    for (let healRound = 1; healRound <= maxTaskHealRounds && !testRun.report.passed && !signal?.aborted; healRound += 1) {
+      // Recursive Self-Improve: resume same session with exact failing test output to fix & commit
       const failTail = `${testRun.stdout || ''}\n${testRun.stderr || ''}`.trim().slice(-2500);
       try {
-        await invokeHarness({
+        const healOut = await invokeHarness({
           harness,
           role: 'impl',
           model,
           cwd: worktreePath,
-          logPath: logPath ? logPath.replace(/\.log$/, '.heal.log') : null,
+          logPath: logPath ? logPath.replace(/\.log$/, `.heal-${healRound}.log`) : null,
           signal,
+          sessionId: taskSessionId,
           adapterOverride,
           prompt: [
-            `Task ${task.id} (${task.title}) failed trusted verification: ${testRun.command}`,
+            `Task ${task.id} (${task.title}) failed trusted verification (heal round ${healRound}/${maxTaskHealRounds}): ${testRun.command}`,
             '',
             'Failing test output:',
             '```',
@@ -886,17 +893,18 @@ export function createHarnessExecutor({
             'Fix the root cause in the implementation (do NOT weaken tests or edit openspec/ files), run tests to confirm, and commit your fix.',
           ].join('\n'),
         });
+        taskSessionId = healOut?.sessionId || taskSessionId;
         const dirtyHeal = (git(['status', '--porcelain'], worktreePath, { allowFail: true }) || '').trim();
         if (dirtyHeal) {
           git(['add', '-u'], worktreePath, { allowFail: true });
-          git(['commit', '-m', `fix(${task.id}): self-heal trusted test failure`], worktreePath, { allowFail: true });
+          git(['commit', '-m', `fix(${task.id}): self-heal trusted test failure (round ${healRound})`], worktreePath, { allowFail: true });
         }
         greenCommit = git(['rev-parse', 'HEAD'], worktreePath, { allowFail: true })?.trim() || greenCommit;
         testRun = await runTrustedTestInWorktree({
           repoRoot,
           worktreePath,
           baseRef,
-          taskId: `${task.id}-healed`,
+          taskId: `${task.id}-healed-${healRound}`,
           runId: effectiveRunId,
           testSlotCapacity,
           signal,
@@ -907,8 +915,9 @@ export function createHarnessExecutor({
         });
       } catch (healErr) {
         if (logPath) {
-          try { fs.appendFileSync(logPath, `\n[self-heal error] ${healErr?.message || healErr}\n`, 'utf8'); } catch { /* ignore */ }
+          try { fs.appendFileSync(logPath, `\n[self-heal round ${healRound} error] ${healErr?.message || healErr}\n`, 'utf8'); } catch { /* ignore */ }
         }
+        break;
       }
     }
 
