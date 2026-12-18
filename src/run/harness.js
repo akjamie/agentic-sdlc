@@ -113,6 +113,7 @@ export const HARNESS_ADAPTERS = {
     command: 'agy',
     probeArgs: ['--version'],
     useStdin: true,
+    supportsSessionResume: false,
     buildArgs({ model, role, allowAutoApprove = true }) {
       const args = ['--input-format', 'text', '--output-format', 'json'];
       if (role === 'review') {
@@ -131,6 +132,7 @@ export const HARNESS_ADAPTERS = {
     command: 'claude',
     probeArgs: ['--version'],
     useStdin: true,
+    supportsSessionResume: true,
     buildArgs({ model, role, allowAutoApprove = true, sessionId = null }) {
       const args = ['-p', '--output-format', 'json'];
       if (role !== 'review' && allowAutoApprove) {
@@ -150,6 +152,7 @@ export const HARNESS_ADAPTERS = {
     command: 'codex',
     probeArgs: ['--version'],
     useStdin: true,
+    supportsSessionResume: false,
     buildArgs({ model, role, allowAutoApprove = true }) {
       if (role === 'review') return ['review', '-'];
       const args = ['exec'];
@@ -166,6 +169,7 @@ export const HARNESS_ADAPTERS = {
     command: 'opencode',
     probeArgs: ['--version'],
     useStdin: true,
+    supportsSessionResume: true,
     buildArgs({ model, role, allowAutoApprove = true, sessionId = null }) {
       const args = ['run'];
       if (role !== 'review' && allowAutoApprove) args.push('--auto');
@@ -622,6 +626,18 @@ export function createHarnessExecutor({
       if (monitor) clearInterval(monitor);
     }
     let taskSessionId = out?.sessionId || null;
+    const adapterSupportsResume = Boolean((adapterOverride || getHarnessAdapter(harness)).supportsSessionResume);
+    const buildPriorAttemptContext = (fromSha, toSha) => {
+      if (adapterSupportsResume && taskSessionId) return '';
+      const priorDiff = (git(['diff', '--no-ext-diff', '--unified=2', `${fromSha}..${toSha}`], worktreePath, { allowFail: true }) || '').trim();
+      if (!priorDiff) return '';
+      const context = priorDiff.length <= 6000
+        ? priorDiff
+        : `${priorDiff.slice(0, 3000)}\n... prior diff truncated ...\n${priorDiff.slice(-3000)}`;
+      return context
+        ? `Prior attempt changes (stateless harness context):\n\`\`\`diff\n${context}\n\`\`\``
+        : '';
+    };
 
     const revListRaw = git(['rev-list', '--reverse', `${baseSha}..HEAD`], worktreePath, { allowFail: true }) || '';
     const commits = revListRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -788,18 +804,21 @@ export function createHarnessExecutor({
         redInvalidReason = redCheck.reason;
         if (mode === 'goal' && !signal?.aborted) {
           try {
+            const priorRedContext = buildPriorAttemptContext(baseSha, greenCommit);
             git(['reset', '--hard', baseSha], worktreePath, { allowFail: true });
             const redHealOut = await invokeHarness({
               harness,
               role: 'impl',
               model,
               cwd: worktreePath,
+              env,
               logPath: logPath ? logPath.replace(/\.log$/, '.red-heal.log') : null,
               signal,
-              sessionId: taskSessionId,
+              sessionId: adapterSupportsResume ? taskSessionId : null,
               adapterOverride,
               prompt: [
                 prompt,
+                priorRedContext,
                 '',
                 `CRITICAL TDD CORRECTION (${redCheck.reason}):`,
                 'Your previous attempt failed TDD Red-phase verification.',
@@ -870,20 +889,23 @@ export function createHarnessExecutor({
 
     const maxTaskHealRounds = mode === 'goal' ? 2 : 0;
     for (let healRound = 1; healRound <= maxTaskHealRounds && !testRun.report.passed && !signal?.aborted; healRound += 1) {
-      // Recursive Self-Improve: resume same session with exact failing test output to fix & commit
+      // Recursive Self-Improve: resume same session when supported; otherwise inject prior diff summary
       const failTail = `${testRun.stdout || ''}\n${testRun.stderr || ''}`.trim().slice(-2500);
+      const priorContext = buildPriorAttemptContext(baseSha, greenCommit);
       try {
         const healOut = await invokeHarness({
           harness,
           role: 'impl',
           model,
           cwd: worktreePath,
+          env,
           logPath: logPath ? logPath.replace(/\.log$/, `.heal-${healRound}.log`) : null,
           signal,
-          sessionId: taskSessionId,
+          sessionId: adapterSupportsResume ? taskSessionId : null,
           adapterOverride,
           prompt: [
             `Task ${task.id} (${task.title}) failed trusted verification (heal round ${healRound}/${maxTaskHealRounds}): ${testRun.command}`,
+            priorContext,
             '',
             'Failing test output:',
             '```',
@@ -891,7 +913,7 @@ export function createHarnessExecutor({
             '```',
             '',
             'Fix the root cause in the implementation (do NOT weaken tests or edit openspec/ files), run tests to confirm, and commit your fix.',
-          ].join('\n'),
+          ].filter(Boolean).join('\n'),
         });
         taskSessionId = healOut?.sessionId || taskSessionId;
         const dirtyHeal = (git(['status', '--porcelain'], worktreePath, { allowFail: true }) || '').trim();

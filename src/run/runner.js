@@ -776,7 +776,10 @@ export async function runChangeDag(changeId, opts = {}) {
 
         // Outer Goal-Mode Convergence Loop + Anti-Thrashing Circuit Breaker + Meta-Supervisor
         if (mode === 'goal' && !signal?.aborted && !pauseReason) {
-          const allTasksList = Object.values(loopState.tasks || {});
+          // `loopState` predates the downstream-blocked events just appended above;
+          // reload so the convergence round requeues those tasks together with their failed dependency.
+          const convergenceState = deriveState(loadLedger(repoRoot, slug), tasksDoc);
+          const allTasksList = Object.values(convergenceState.tasks || {});
           const doneCountNow = allTasksList.filter((t) => t.status === 'done' || t.status === 'skipped').length;
           const nonUpstreamBlocked = allTasksList.filter(
             (t) => t.status === 'blocked'
@@ -798,21 +801,30 @@ export async function runChangeDag(changeId, opts = {}) {
 
             if (noProgressRounds >= 2) {
               // Anti-thrashing circuit breaker: 2 consecutive outer rounds with 0 net progress
-              break;
+              pauseReason = 'anti_thrashing_no_progress';
+              continue;
             }
 
             if ((noProgressRounds >= 1 || nonUpstreamBlocked.length >= 2) && typeof onGoalSupervisor === 'function') {
+              let supervisorResult;
               try {
-                await onGoalSupervisor({
+                supervisorResult = await onGoalSupervisor({
                   slug,
                   repoRoot,
+                  runId,
                   integrationBranch: intWt.branch,
                   worktreePath: intWt.worktreePath,
                   blockedTasks: nonUpstreamBlocked,
                   tasksDoc,
                   round: goalRound + 1,
                 });
-              } catch { /* non-fatal supervisor error; proceed to requeue */ }
+              } catch (err) {
+                supervisorResult = { ok: false, reason: err?.message || 'supervisor_callback_failed' };
+              }
+              if (supervisorResult?.ok === false) {
+                pauseReason = `goal_supervisor_failed:${supervisorResult.reason || 'unknown_reason'}`;
+                continue;
+              }
             }
 
             goalRound += 1;
