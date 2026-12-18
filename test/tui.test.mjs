@@ -302,6 +302,7 @@ test('createApplyTui renders review verdicts and review-fix phase progress', () 
   assert.match(out, /\[review-fix 1\/2\] opencode \(m1\)/);
   assert.match(out, /\[review-fix 1\/2\] merged/);
   assert.match(out, /\[Review after fix 1\] agy: APPROVE/);
+  assert.doesNotMatch(out, /running '/);
 });
 
 test('createPlanTui renders ASDLC header with level/track and round progress', () => {

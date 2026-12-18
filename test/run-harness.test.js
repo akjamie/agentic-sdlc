@@ -379,6 +379,68 @@ test('Review Verdict & Security (B2 & Major 2): rejects false APPROVE, prompt ec
   assert.equal(streamed.text, 'ok');
 });
 
+test('invokeReviewSession caps inline diff for large changes and exposes full diff file', async () => {
+  const { execFileSync: run } = await import('node:child_process');
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-review-big-'));
+  try {
+    run('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+    run('git', ['config', 'user.name', 't'], { cwd: repo });
+    run('git', ['config', 'user.email', 't@x'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n', 'utf8');
+    run('git', ['add', 'base.txt'], { cwd: repo });
+    run('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    run('git', ['checkout', '-q', '-b', 'int'], { cwd: repo });
+    const line = 'y'.repeat(1000);
+    const big = Array.from({ length: 1500 }, (_, i) => `${line}-${i}`).join('\n');
+    fs.writeFileSync(path.join(repo, 'big.txt'), `${big}\n`, 'utf8');
+    fs.writeFileSync(path.join(repo, 'package-lock.json'), `{"lock":"${line}"}\n`, 'utf8');
+    run('git', ['add', '.'], { cwd: repo });
+    run('git', ['commit', '-m', 'big'], { cwd: repo, stdio: 'ignore' });
+
+    const capturePath = path.join(repo, 'capture.json');
+    const adapter = {
+      id: 'mock-big-review',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => [
+        '-e',
+        `const fs = require('fs'); let d = '';
+         process.stdin.on('data', (c) => d += c);
+         process.stdin.on('end', () => {
+           fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
+             promptLen: d.length,
+             diffFileSize: fs.statSync('.asdlc-review.diff').size,
+             hasTruncatedNote: d.includes('Inline diff preview (truncated'),
+             hasFullDiffPointer: d.includes('.asdlc-review.diff'),
+           }));
+           console.log(JSON.stringify({ sessionId: 'rev-big', verdict: 'APPROVE' }));
+         });`,
+      ],
+    };
+
+    const res = await invokeReviewSession({
+      harness: 'opencode',
+      model: 'm1',
+      repoRoot: repo,
+      slug: 'big-demo',
+      runId: 'r-big',
+      integrationBranch: 'int',
+      baseRef: 'main',
+      adapterOverride: adapter,
+    });
+    assert.equal(res.verdict, 'APPROVE');
+    assert.notEqual(res.diffDigest, 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+    const capture = JSON.parse(fs.readFileSync(capturePath, 'utf8'));
+    assert.ok(capture.diffFileSize > 1_000_000, `expected full diff file >1MB, got ${capture.diffFileSize}`);
+    assert.ok(capture.promptLen < 200_000, `expected capped prompt, got ${capture.promptLen}`);
+    assert.equal(capture.hasTruncatedNote, true);
+    assert.equal(capture.hasFullDiffPointer, true);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('Harness Probe: probeHarnessSync passes for real binary and fails for missing binary', () => {
   const passRes = probeHarnessSync('agy', {
     adapterOverride: { id: 'mock-bin', command: process.execPath, probeArgs: ['--version'] },

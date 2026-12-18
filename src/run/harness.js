@@ -1164,6 +1164,7 @@ export async function invokeReviewSession({
   signal = null,
   adapterOverride = null,
 }) {
+  const REVIEW_INLINE_DIFF_MAX_CHARS = 120000;
   const headSha = (git(['rev-parse', integrationBranch], repoRoot, { allowFail: true }) || '').trim();
   const diffText = git(['diff', `${baseRef}..${integrationBranch}`], repoRoot, { allowFail: true }) || '';
   const diffDigest = `sha256:${crypto.createHash('sha256').update(diffText, 'utf8').digest('hex')}`;
@@ -1175,17 +1176,20 @@ export async function invokeReviewSession({
 
   const specSha = readChangeSpecSha(repoRoot, slug, baseRef);
   const planHash = readPlanHash(repoRoot, slug, existing);
-
-  const prompt = [
-    `You are an independent code reviewer (Player != Referee) for change '${slug}'.`,
-    `Review the full diff below for spec conformance, correctness, security, and test fidelity.`,
-    `You are in a read-only environment with NO shell/command execution permissions. Do NOT invoke Bash or any shell/command tool — base your review strictly on the diff below (and read-only file reads if needed).`,
-    `End your response with a single JSON object {"verdict": "APPROVE"} or {"verdict": "REQUEST_CHANGES"}, or a standalone final line 'verdict: APPROVE' / 'verdict: REQUEST_CHANGES'.`,
-    '',
-    '```diff',
-    diffText,
-    '```',
-  ].join('\n');
+  const diffStat = git(['diff', '--stat', `${baseRef}..${integrationBranch}`], repoRoot, { allowFail: true }) || '';
+  const previewDiff = git([
+    'diff',
+    `${baseRef}..${integrationBranch}`,
+    '--',
+    '.',
+    ':(exclude)package-lock.json',
+    ':(exclude)pnpm-lock.yaml',
+    ':(exclude)yarn.lock',
+  ], repoRoot, { allowFail: true }) || diffText;
+  const inlineDiff = previewDiff.length > REVIEW_INLINE_DIFF_MAX_CHARS
+    ? previewDiff.slice(0, REVIEW_INLINE_DIFF_MAX_CHARS)
+    : previewDiff;
+  const truncated = previewDiff.length > REVIEW_INLINE_DIFF_MAX_CHARS;
 
   const logPath = path.join(sddRunDir(repoRoot, slug, runId || 'review'), 'independent-review.log');
   const reviewWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${runId || 'review'}-review-${Date.now().toString(36)}`);
@@ -1198,6 +1202,29 @@ export async function invokeReviewSession({
         code: 'REVIEW_WORKTREE_FAILED',
       });
     }
+    const fullDiffFilePath = '.asdlc-review.diff';
+    fs.writeFileSync(path.join(reviewWtPath, fullDiffFilePath), diffText, 'utf8');
+
+    const prompt = [
+      `You are an independent code reviewer (Player != Referee) for change '${slug}'.`,
+      `Review the change for spec conformance, correctness, security, and test fidelity.`,
+      `You are in a read-only environment with NO shell/command execution permissions. Do NOT invoke Bash or any shell/command tool — base your review strictly on the diff below and read-only file reads in this worktree.`,
+      `The complete diff is also available at ${fullDiffFilePath} (read it in chunks if needed).`,
+      `End your response with a single JSON object {"verdict": "APPROVE"} or {"verdict": "REQUEST_CHANGES"}, or a standalone final line 'verdict: APPROVE' / 'verdict: REQUEST_CHANGES'.`,
+      '',
+      'Changed files (diff --stat):',
+      '```',
+      diffStat,
+      '```',
+      '',
+      truncated
+        ? `Inline diff preview (truncated to ${REVIEW_INLINE_DIFF_MAX_CHARS} of ${previewDiff.length} chars; lockfiles excluded — read ${fullDiffFilePath} for the full diff):`
+        : 'Diff:',
+      '```diff',
+      inlineDiff,
+      '```',
+    ].join('\n');
+
     out = await invokeHarness({
       harness,
       role: 'review',

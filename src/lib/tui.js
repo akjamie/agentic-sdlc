@@ -267,9 +267,6 @@ export function createApplyTui({
   let activeTaskId = '';
   let activeTaskLabel = '';
   let activeStartedAt = 0;
-  let phaseTimer = null;
-  let phaseStartedAt = 0;
-  let phaseLabel = '';
 
   const taskRuntime = new Map();
   const getTaskRt = (id) => {
@@ -353,26 +350,6 @@ export function createApplyTui({
     if (c.isTTY && panelEnabled) {
       renderPanel();
     }
-  };
-
-  const stopPhaseHeartbeat = () => {
-    if (phaseTimer) {
-      clearInterval(phaseTimer);
-      phaseTimer = null;
-    }
-    phaseLabel = '';
-  };
-
-  const startPhaseHeartbeat = (label) => {
-    stopPhaseHeartbeat();
-    if (isQuiet) return;
-    phaseLabel = label;
-    phaseStartedAt = Date.now();
-    phaseTimer = setInterval(() => {
-      if (!phaseLabel) return;
-      writeLine(`  ${c.dim(`… ${phaseLabel} (${formatDuration(Date.now() - phaseStartedAt)})`)}`);
-    }, 60000);
-    phaseTimer?.unref?.();
   };
 
   const printBanner = () => {
@@ -541,7 +518,6 @@ export function createApplyTui({
     }
     if (ev.type === 'run.paused' || ev.type === 'run.finished') {
       stopTicker();
-      stopPhaseHeartbeat();
       panelEnabled = false;
       clearSpinner();
     }
@@ -549,39 +525,31 @@ export function createApplyTui({
 
   const printReviewStart = (rHarness = reviewHarness || harness, rModel = reviewModel || model) => {
     stopTicker();
-    stopPhaseHeartbeat();
     panelEnabled = false;
     clearSpinner();
     if (isQuiet) return;
     writeLine('');
     writeLine(`${c.cyan('▸')} ${c.bold('[Review]')} ${rHarness}${rModel ? ` ${c.dim(`(${rModel})`)}` : ''}`);
-    startPhaseHeartbeat(`[Review] running '${rHarness}'`);
   };
 
   const handleReviewProgress = (ev) => {
     if (!ev) return;
     if (ev.type === 'review_start') {
-      stopPhaseHeartbeat();
       if (isQuiet) return;
       const label = `[Review after fix ${ev.afterFixRound}]`;
       writeLine(`${c.cyan('▸')} ${c.bold(label)} ${ev.harness || reviewHarness || 'review'}${ev.model ? ` ${c.dim(`(${ev.model})`)}` : ''}`);
-      startPhaseHeartbeat(`${label} running '${ev.harness || reviewHarness || 'review'}'`);
     } else if (ev.type === 'review_done') {
-      stopPhaseHeartbeat();
       if (isQuiet) return;
       const label = ev.afterFixRound ? `[Review after fix ${ev.afterFixRound}]` : '[Review]';
       const verdict = String(ev.verdict || 'UNKNOWN').toUpperCase();
       const icon = verdict === 'APPROVE' ? c.green('✓') : c.yellow('↻');
       writeLine(`  ${icon} ${c.bold(label)} ${ev.harness || reviewHarness || 'review'}: ${verdict}${ev.skipped ? ' (cached)' : ''}`);
     } else if (ev.type === 'review_fix_start') {
-      stopPhaseHeartbeat();
       if (isQuiet) return;
       const label = `[review-fix ${ev.round}/${ev.maxRounds}]`;
       writeLine(`  ${c.cyan('▸')} ${c.bold(label)} ${ev.harness || harness}${ev.model ? ` (${ev.model})` : ''}`);
       if (isVerbose && ev.logPath) writeLine(`    ${c.dim(`log: ${ev.logPath}`)}`);
-      startPhaseHeartbeat(`${label} running '${ev.harness || harness}'`);
     } else if (ev.type === 'review_fix_done') {
-      stopPhaseHeartbeat();
       if (isQuiet) return;
       const label = `[review-fix ${ev.round}/${ev.maxRounds}]`;
       if (ev.ok) {
@@ -595,14 +563,12 @@ export function createApplyTui({
 
   const printInterrupting = () => {
     stopTicker();
-    stopPhaseHeartbeat();
     panelEnabled = false;
     writeLine(`\n${c.yellow('⚠')} Interrupting gracefully (finishing cleanup, press Ctrl+C again to force exit)...`);
   };
 
   const printSummary = ({ status, pausedReason = null, durationMs = 0, state = null } = {}) => {
     stopTicker();
-    stopPhaseHeartbeat();
     panelEnabled = false;
     clearSpinner();
     const summary = summarizeDagTasks(tasksDoc, state);
