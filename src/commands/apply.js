@@ -798,7 +798,10 @@ export async function runV2ApplyPipeline({
         repoRoot,
         mode: runnerMode,
         slug,
-        reuseSession: (opts.concurrency ?? 1) === 1,
+        // Keep each task in a fresh harness session: reusing one session across the
+        // DAG causes context/tool-output accumulation and makes later tasks slower
+        // and less deterministic. In-task heal rounds still resume the task session.
+        reuseSession: false,
         adapterOverride,
         onProgress: opts.json ? null : (ev) => tui.handleProgress(ev),
       }),

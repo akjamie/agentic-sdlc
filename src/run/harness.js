@@ -541,7 +541,8 @@ export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], depe
     '2. Only modify or create files matching the Allowed Scope above that are directly required for this task.',
     '3. Follow TDD: commit failing test first (red), then commit minimal implementation (green) without modifying test files in the green commit.',
     '4. Do NOT edit openspec/changes/*/proposal.md, specs/**, or tasks.yaml.',
-    '5. Do NOT inspect .asdlc/ or .sdd/ directories (worktrees, run logs, tasks.yaml, or ledger).'
+    '5. Do NOT inspect .asdlc/ or .sdd/ directories (worktrees, run logs, tasks.yaml, or ledger).',
+    "6. Work efficiently: read only files directly needed for this task's ACs/scope; avoid reading unrelated test suites or repeatedly running full coverage. Use targeted tests while iterating, then run the trusted test command once after implementation. Keep your final response concise."
   );
   return lines.join('\n');
 }
