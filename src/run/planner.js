@@ -54,6 +54,10 @@ export function buildSpecAuthoringPrompt({ slug, requirement, round = 1, intakeN
     '- If there are no open questions, settle the `## Open questions` section (leave it as `<!-- none -->`) and finalize every artifact above.',
     '',
     'Do NOT create git commits. Do NOT modify files outside openspec/changes/' + slug + '/.',
+    '',
+    'Efficiency: OpenCode CLI does not stream step output while the model is reasoning. Keep exploration focused on',
+    'the files needed to author these artifacts (explore.md, clarifications.md, intake notes, relevant source/types);',
+    'avoid reading entire test suites unless required, and author artifacts in small focused tool calls promptly.',
   ];
   if (answered.length > 0) {
     lines.push('', 'Human answers to your previously raised questions:');
@@ -224,7 +228,10 @@ function askViaStdin(questions) {
 function resolvePlanStallTimeoutMs(opts = {}, pol = null) {
   const configured = opts.planStallTimeoutMs ?? pol?.runner?.plan_stall_timeout_ms;
   const ms = Number(configured);
-  return Number.isFinite(ms) && ms > 0 ? ms : 180000;
+  // OpenCode CLI emits no stdout while a reasoning step is generating (events
+  // arrive at step boundaries). A 5-minute silence budget avoids killing valid
+  // long reasoning turns while still surfacing a genuinely dead stream.
+  return Number.isFinite(ms) && ms > 0 ? ms : 300000;
 }
 
 function resolvePlanStallRetries(opts = {}, pol = null) {

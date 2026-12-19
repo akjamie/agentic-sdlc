@@ -569,7 +569,7 @@ export function register(program) {
     .option('--harness <name>', 'planning/spec harness adapter (default: opencode): agy | claude | codex | opencode')
     .option('--model <model>', 'override the planning harness model')
     .option('--plan-rounds <n>', 'max clarification rounds when driving the planning harness standalone (default: 3)')
-    .option('--plan-stall-timeout-ms <ms>', 'planning harness idle stall timeout in ms (default: 180000)')
+    .option('--plan-stall-timeout-ms <ms>', 'planning harness idle stall timeout in ms (default: 300000)')
     .option('--plan-stall-retries <n>', 'retries after a planning harness stall (default: 1)')
     .option('--json', 'output machine-readable JSON (for --from-pr)')
     .option('--scaffold-only', 'only scaffold change directory and explore.md in terminal without an AI agent')

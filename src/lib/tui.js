@@ -720,20 +720,20 @@ export function createPlanTui({
     if (isQuiet) return;
     const stallLabel = stallTimeoutSec > 0 ? ` / stall ${stallTimeoutSec}s` : '';
     if (c.isTTY) {
-      activeLabel = `waiting on '${harness}' (idle ${idleSec}s${stallLabel})`;
+      activeLabel = `waiting on '${harness}' (no output ${idleSec}s${stallLabel})`;
       if (idleSec >= 60 && idleSec - lastIdleLogged >= 60) {
         lastIdleLogged = idleSec;
         const logHint = activeLogPath ? ` · log: ${activeLogPath}` : '';
-        writeLine(`  ${c.dim(`… no output from '${harness}' for ${idleSec}s (total ${totalSec}s)${logHint} — press Ctrl+C to abort`)}`);
+        writeLine(`  ${c.dim(`… '${harness}' is working on a reasoning step (CLI outputs at step boundaries; ${idleSec}s since last event · total ${totalSec}s)${logHint} — Ctrl+C to abort`)}`);
       } else {
         renderSpinner();
       }
     } else if (isVerbose && idleSec >= 60 && idleSec - lastIdleLogged >= 60) {
       lastIdleLogged = idleSec;
-      writeLine(`  ${c.dim(`… waiting on '${harness}' (idle ${idleSec}s${stallLabel} · total ${totalSec}s)`)}`);
+      writeLine(`  ${c.dim(`… waiting on '${harness}' (no output ${idleSec}s${stallLabel} · total ${totalSec}s)`)}`);
     } else if (isNormal && idleSec >= 120 && idleSec - lastIdleLogged >= 120) {
       lastIdleLogged = idleSec;
-      writeLine(`  ${c.dim(`… still running '${harness}' (idle ${idleSec}s · total ${totalSec}s)`)}`);
+      writeLine(`  ${c.dim(`… '${harness}' is still working (no output ${idleSec}s · total ${totalSec}s)`)}`);
     }
   };
 

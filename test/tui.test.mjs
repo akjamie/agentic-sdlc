@@ -345,6 +345,6 @@ test('createPlanTui renders ASDLC header with level/track and round progress', (
   const compactOut = compactStream.text();
   assert.doesNotMatch(compactOut, /log: \.sdd\/plan/);
   assert.doesNotMatch(compactOut, /\+ proposal\.md/);
-  assert.match(compactOut, /still running 'opencode' \(idle 130s/);
+  assert.match(compactOut, /'opencode' is still working \(no output 130s/);
   assert.match(compactOut, /round 1\/3 completed in 45\.0s/);
 });
