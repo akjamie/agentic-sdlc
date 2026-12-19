@@ -14,9 +14,24 @@ This guide covers the local DAG Runner (`asdlc apply` / `asdlc go`) and standalo
 | **Eligibility** | All levels (`L0`–`L3`), low confidence, `mandatory_human_review` | `L0`/`L1` with non-low confidence and no `mandatory_human_review` |
 | **Checkpoints** | Pauses after each wave and before independent AI review | Runs continuously (`DAG -> Review -> Verify -> Auto-PR`) |
 | **Integration Test Failure** | Reverts merge & pauses (`integration_test_failed`) | **Recursive Self-Improve**: reverts merge, auto-requeues with failure context, and self-heals within `maxIterations` (plus 1 final-integration self-heal round) |
-| **Pre-PR Verify Failure** | Fails closed immediately | Retries once (transient jitter), then invokes impl harness to self-heal + re-review before retrying PR |
+| **Pre-PR Verify Failure** | Fails closed immediately | Retries once, then up to 2 bounded self-heal + re-review rounds before retrying PR; quota pauses immediately and exhausted self-heal rounds fail closed |
 | **PR Creation & Missing Remote** | Manual `asdlc pr` (or `--auto-pr`) | Automatic PR creation (`--no-auto-pr` to disable); auto-creates private GitHub repo via `gh` (`--org` supported) if `origin` is missing |
 | **PR Comment Loop (`--from-pr`)** | Prints triage list for IDE Agent / human | Auto-fixes `actionable` / `suggestion` / AI review comments, re-verifies, pushes & resolves threads |
+
+### Goal-Mode Auto-Fix Contract (Bounded)
+
+In `goal` mode, every recoverable stage self-heals within bounded budgets before stopping:
+
+- Task Red/Green evidence and trusted tests self-heal inside the task executor; blocked tasks are requeued / handled by the goal supervisor.
+- Final integration tests, independent review findings, pre-PR verify failures, and PR review comments invoke the implementation harness and re-verify/re-review before retrying.
+- Auto-fix stops immediately with an explicit reason on fatal conditions: harness quota/rate limit (`harness_quota_exceeded:*`), stall/hard timeout, aborted signal, or exhausted retry/self-heal rounds. Those conditions are surfaced in the ledger/TUI and must not be bypassed.
+- `guided` mode remains checkpoint-based and fails closed for human intervention; IDE skills execute one-shot gates and report failures for the agent/human to handle. Auto-fix loops are orchestration behavior of `asdlc apply` / `asdlc go`, not hidden mutations inside `asdlc test` or `asdlc verify`.
+
+### Tech Lead / Principal Engineer Guidance
+
+- Treat repeated `run.paused` reasons (`harness_quota_exceeded:*`, `stalled_*`, retry exhausted) as operational blockers to route around (quota/capacity/harness), not as permission to lower gates.
+- A huge change should be split upstream into smaller changes/stacked PRs. `asdlc lint` emits a `task count` warning above 15 tasks; use it as an early reviewability signal.
+- Do not feed a monolithic multi-10k-line diff into one review invocation; review failures on such changes are a scope/topology problem, not something to solve by raising timeouts.
 
 Set globally in `~/.asdlc/config.yaml`:
 
@@ -36,8 +51,8 @@ Precedence order:
 
 ### Harness & Model Resolution
 - **`runner.harness`** defaults to `opencode` (`agy | claude | codex | opencode`).
-- **`runner.review.harness`** optionally overrides the harness for independent review; if unset, falls back to `runner.harness`.
-- **`runner.model`** (or `runner.impl_model`) sets the implementation model; **`runner.review.model`** (or `runner.review_model`) optionally overrides the review model and falls back to `runner.model` if unset.
+- **`runner.review.harness`** (aliases: `runner.review_harness`, `runner.reviewHarness`) optionally overrides the harness for independent review; if unset, falls back to `runner.harness`.
+- **`runner.model`** (or `runner.impl_model`) sets the implementation model; **`runner.review.model`** (aliases: `runner.review_model`, `runner.reviewModel`) optionally overrides the review model and falls back to `runner.model` if unset.
 
 ```bash
 asdlc config set runner.harness agy
@@ -86,6 +101,12 @@ tasks:
 
 > **Note:** Do not specify `tokenBudget` in `tasks.yaml` (rejected by schema validation; token budgets belong to the harness). Native `openspec/changes/<ID>/tasks.md` keeps its OpenSpec format and has matching `- [ ]` items checked off in-place; execution state lives under `.sdd/changes/<ID>/`.
 
+**Task design & scheduling rules:**
+- One task is a vertical, independently verifiable slice (usually one Requirement/capability group, 1–5 ACs). Do **not** split Red tests and Green implementation into separate tasks — TDD red→green runs inside each task (enforced by red/green commit evidence).
+- Each task should carry its own narrowed `scope` (task-specific paths/packages), not a copy of the entire Impact envelope. Narrow scopes let the scheduler run non-overlapping tasks concurrently; overlapping scopes are serialized automatically.
+- Dependencies belong to real interface/data dependencies (`dependsOn`), not synthetic fan-in/fan-out heuristics. Deterministic `tasks.yaml` compilation only infers per-task scope from spec test mappings and leaves dependency edges empty unless authored.
+- When `tasks.yaml` is auto-compiled at `apply` start, `tasks.md` is rendered as its read-only projection; hand-authored micro checklists with file/class names should not become a second source of truth. `asdlc lint` warns on task-count spikes (>15) and tasks that mirror the full Impact envelope.
+
 ---
 
 ## 3. Lint, Apply & Inspect DAG Status
@@ -97,6 +118,9 @@ tasks:
    When `tasks.yaml` exists, `asdlc lint` checks:
    - `## Impact` YAML syntax, broad-glob rules, parent directory existence, and spec `(test: <path>)` containment
    - Acyclic DAG, unique IDs, valid `dependsOn` references, AC coverage (no missing or fabricated ACs), and task `scope` containment within the Impact envelope
+   - Emits a non-blocking `task count` warning when a change exceeds 15 tasks (reviewability signal; does not fail lint)
+
+   **Acceptance tests in workspaces**: `asdlc test` is compact by default: one `▸ [Test]` header, one concise line per completed workspace phase (`✓ <workspace> · files · time`), then the final result; raw commands and AC mappings are shown only with `--verbose`, and `--quiet` keeps only failures plus the final summary. It groups mapped test files by their workspace package and runs them from that package directory (for example `npm test -- test/foo.test.tsx`), so workspace config (Vitest `jsdom`, setup files, build pretests) is honored. Playwright specs under `e2e/` run via `playwright test`. This also prevents root-level hoisted runners from discovering stale `.asdlc/worktrees` copies. Custom `test.runner` configuration still overrides workspace grouping.
 
 2. **Pre-implementation Guard & Runner Options**:
    ```bash

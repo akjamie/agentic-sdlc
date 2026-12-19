@@ -99,15 +99,17 @@ export function generateTasksFromSpecs(repoRoot, slug, { force = false } = {}) {
   let sectionNum = 1;
   for (const group of groups.values()) {
     lines.push(`## ${sectionNum}. ${group.requirement} (\`specs/${group.specFile}\`)`);
-    let subNum = 1;
-    for (const ac of group.acs) {
-      const testRef = ac.testPath ? ` (\`${ac.testPath}\`)` : '';
-      lines.push(`- [ ] ${sectionNum}.${subNum} [TEST] Write failing test for ${ac.id}: ${ac.text}${testRef}`);
-      subNum += 1;
-      lines.push(`- [ ] ${sectionNum}.${subNum} [IMPL] Implement minimal code to satisfy ${ac.id}${testRef}`);
-      subNum += 1;
-      taskCount += 2;
-    }
+    const acIds = group.acs.map((ac) => ac.id);
+    const testPaths = [...new Set(group.acs.map((ac) => ac.testPath).filter(Boolean))];
+    const acSummary = acIds.join(', ');
+    const testSummary = testPaths.length > 0
+      ? `tests: ${testPaths.map((p) => `\`${p}\``).join(', ')}`
+      : 'targeted tests';
+    // One vertical-slice task per Requirement group. TDD red->green runs inside
+    // this task (runner enforces red/green commit evidence); do not emit paired
+    // [TEST]/[IMPL] micro-tasks that cause dual task lists and inflated counts.
+    lines.push(`- [ ] ${sectionNum}.1 [SLICE] ${group.requirement}: satisfy ${acSummary} — ${testSummary} verify: ${testPaths.join(', ') || 'targeted tests'} -> PASS`);
+    taskCount += 1;
     lines.push('');
     sectionNum += 1;
   }

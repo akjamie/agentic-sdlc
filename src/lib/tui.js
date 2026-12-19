@@ -90,8 +90,16 @@ export function humanizeReason(reason = '') {
     const why = sep >= 0 ? rest.slice(sep + 1) : 'blocked';
     return `${taskId} failed after retry (${why}) — paused`;
   }
-  if (r.startsWith('goal_rounds_exhausted:')) {
+  if (r === 'goal_rounds_exhausted' || r.startsWith('goal_rounds_exhausted:')) {
     return `goal retry rounds exhausted (${r.slice('goal_rounds_exhausted:'.length)}) — paused`;
+  }
+  if (r.startsWith('integration_test_failed:')) {
+    return `integration test failed (exit ${r.slice('integration_test_failed:exit_'.length) || 'unknown'})`;
+  }
+  const maxIter = r.match(/^max_iterations_exhausted:(\d+)(?:\s*\((.*)\))?$/);
+  if (maxIter) {
+    const inner = maxIter[2] ? ` · ${humanizeReason(maxIter[2])}` : '';
+    return `failed after ${maxIter[1]} attempt(s)${inner}`;
   }
   if (r === 'aborted') {
     return 'interrupted by user (will auto-retry on resume)';
@@ -466,6 +474,14 @@ export function createApplyTui({
       stopTicker();
       const rawReason = ev.payload?.reason || 'aborted';
       if (taskId) statusByTask.set(taskId, isRetryableBlockReason(rawReason) ? 'retryable' : 'pending');
+      if (!isQuiet && String(rawReason).startsWith('integration_test_failed')) {
+        const exitCode = ev.payload?.exitCode ?? String(rawReason).split('exit_')[1] ?? '?';
+        const retry = ev.payload?.retryAttempt && ev.payload?.maxAttempts
+          ? ` · retry ${ev.payload.retryAttempt}/${ev.payload.maxAttempts}`
+          : '';
+        const log = ev.payload?.integrationLog ? ` ${c.dim(`· ${ev.payload.integrationLog}`)}` : '';
+        writeLine(`  ${c.yellow('↻')} ${c.bold(`[${taskId}]`)} integration test failed (exit ${exitCode})${retry}${log}`);
+      }
       if (c.isTTY && panelEnabled) renderPanel();
       return;
     }
@@ -513,6 +529,10 @@ export function createApplyTui({
       if (rt?.logPath && !isVerbose) {
         writeLine(`    ${c.dim(`log: ${rt.logPath}`)}`);
       }
+      const integrationLog = ev.payload?.integrationLog;
+      if (integrationLog && !isVerbose) {
+        writeLine(`    ${c.dim(`integration log: ${integrationLog}`)}`);
+      }
       if (c.isTTY && panelEnabled) renderPanel();
       return;
     }
@@ -530,6 +550,35 @@ export function createApplyTui({
     if (isQuiet) return;
     writeLine('');
     writeLine(`${c.cyan('▸')} ${c.bold('[Review]')} ${rHarness}${rModel ? ` ${c.dim(`(${rModel})`)}` : ''}`);
+  };
+
+  const handleReviewProgress = (ev) => {
+    if (!ev) return;
+    if (ev.type === 'review_start') {
+      if (isQuiet) return;
+      const label = `[Review after fix ${ev.afterFixRound}]`;
+      writeLine(`${c.cyan('▸')} ${c.bold(label)} ${ev.harness || reviewHarness || 'review'}${ev.model ? ` ${c.dim(`(${ev.model})`)}` : ''}`);
+    } else if (ev.type === 'review_done') {
+      if (isQuiet) return;
+      const label = ev.afterFixRound ? `[Review after fix ${ev.afterFixRound}]` : '[Review]';
+      const verdict = String(ev.verdict || 'UNKNOWN').toUpperCase();
+      const icon = verdict === 'APPROVE' ? c.green('✓') : c.yellow('↻');
+      writeLine(`  ${icon} ${c.bold(label)} ${ev.harness || reviewHarness || 'review'}: ${verdict}${ev.skipped ? ' (cached)' : ''}`);
+    } else if (ev.type === 'review_fix_start') {
+      if (isQuiet) return;
+      const label = `[review-fix ${ev.round}/${ev.maxRounds}]`;
+      writeLine(`  ${c.cyan('▸')} ${c.bold(label)} ${ev.harness || harness}${ev.model ? ` (${ev.model})` : ''}`);
+      if (isVerbose && ev.logPath) writeLine(`    ${c.dim(`log: ${ev.logPath}`)}`);
+    } else if (ev.type === 'review_fix_done') {
+      if (isQuiet) return;
+      const label = `[review-fix ${ev.round}/${ev.maxRounds}]`;
+      if (ev.ok) {
+        writeLine(`  ${c.green('✓')} ${c.bold(label)} merged`);
+      } else {
+        const preserved = ev.preservedBranch ? ` · preserved: ${ev.preservedBranch}` : '';
+        writeLine(`  ${c.red('✗')} ${c.bold(label)} failed: ${ev.reason || 'unknown'}${preserved}`);
+      }
+    }
   };
 
   const printInterrupting = () => {
@@ -581,6 +630,7 @@ export function createApplyTui({
     printBanner,
     handleProgress,
     handleEvent,
+    handleReviewProgress,
     printReviewStart,
     printInterrupting,
     printSummary,
@@ -607,6 +657,7 @@ export function createPlanTui({
   let ticker = null;
   let activeLabel = '';
   let activeStartedAt = 0;
+  let activeLogPath = '';
   let lastIdleLogged = 0;
 
   const clearSpinner = () => {
@@ -665,6 +716,7 @@ export function createPlanTui({
   const startRound = (round, maxRounds, logPath) => {
     if (isQuiet) return;
     lastIdleLogged = 0;
+    activeLogPath = logPath || '';
     writeLine('');
     writeLine(`${c.cyan('▸')} ${c.bold(`[Spec Round ${round}/${maxRounds}]`)} authoring spec...`);
     if (isVerbose) writeLine(`  ${c.dim(`log: ${logPath}`)}`);
@@ -684,17 +736,24 @@ export function createPlanTui({
     writeLine(`  ${sym} ${file} ${c.dim(`(${sizeKb} KB)`)}`);
   };
 
-  const handleIdle = (idleSec, totalSec) => {
+  const handleIdle = (idleSec, totalSec, stallTimeoutSec = 0) => {
     if (isQuiet) return;
+    const stallLabel = stallTimeoutSec > 0 ? ` / stall ${stallTimeoutSec}s` : '';
     if (c.isTTY) {
-      activeLabel = `waiting on '${harness}' (idle ${idleSec}s)`;
-      renderSpinner();
+      activeLabel = `waiting on '${harness}' (no output ${idleSec}s${stallLabel})`;
+      if (idleSec >= 60 && idleSec - lastIdleLogged >= 60) {
+        lastIdleLogged = idleSec;
+        const logHint = activeLogPath ? ` · log: ${activeLogPath}` : '';
+        writeLine(`  ${c.dim(`… '${harness}' is working on a reasoning step (CLI outputs at step boundaries; ${idleSec}s since last event · total ${totalSec}s)${logHint} — Ctrl+C to abort`)}`);
+      } else {
+        renderSpinner();
+      }
     } else if (isVerbose && idleSec >= 60 && idleSec - lastIdleLogged >= 60) {
       lastIdleLogged = idleSec;
-      writeLine(`  ${c.dim(`… waiting on '${harness}' (idle ${idleSec}s · total ${totalSec}s)`)}`);
+      writeLine(`  ${c.dim(`… waiting on '${harness}' (no output ${idleSec}s${stallLabel} · total ${totalSec}s)`)}`);
     } else if (isNormal && idleSec >= 120 && idleSec - lastIdleLogged >= 120) {
       lastIdleLogged = idleSec;
-      writeLine(`  ${c.dim(`… still running '${harness}' (idle ${idleSec}s · total ${totalSec}s)`)}`);
+      writeLine(`  ${c.dim(`… '${harness}' is still working (no output ${idleSec}s · total ${totalSec}s)`)}`);
     }
   };
 

@@ -67,6 +67,41 @@ function setupTempRepo(slug = 'demo-goal') {
   return dir;
 }
 
+test('Harness Executor: alreadySatisfied baseline task binds testCmdHash from baseline run', async () => {
+  const dir = setupTempRepo('goal-noop-hash');
+  try {
+    const noopAdapter = {
+      id: 'mock-noop',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => ['-e', "let d=''; process.stdin.on('data',c=>d+=c); process.stdin.on('end',()=>console.log(JSON.stringify({ sessionId: 'noop-sess' })));"],
+    };
+    const executor = createHarnessExecutor({
+      harness: 'opencode',
+      repoRoot: dir,
+      slug: 'goal-noop-hash',
+      mode: 'goal',
+      testCommandOverride: `${JSON.stringify(process.execPath)} -e "console.log('TAP version 13\\nok 1 - pass')"`,
+      adapterOverride: noopAdapter,
+    });
+    const baseSha = gitExec(['rev-parse', 'HEAD'], dir);
+    const res = await executor({
+      task: { id: 'T1', title: 'Already satisfied', ac: ['AC1'], scope: ['src/a.js', 'test/a.test.js'] },
+      worktreePath: dir,
+      baseSha,
+      baseRef: 'main',
+      runId: 'noop-run',
+      env: {},
+    });
+    assert.equal(res.alreadySatisfied, true);
+    assert.ok(res.reportDigest, 'baseline test must bind reportDigest');
+    assert.ok(res.testCmdHash, 'alreadySatisfied must bind testCmdHash from baseline trusted test');
+    assert.ok(res.testFileTreeHash, 'alreadySatisfied must bind testFileTreeHash');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('goal mode outer convergence loop requeues blocked task and completes downstream DAG', async () => {
   const dir = setupTempRepo('goal-conv');
   try {
@@ -378,6 +413,7 @@ test('goal mode pauses immediately when integration retries are exhausted and sk
     gitExec(['commit', '-m', 'test: independent tasks fixture'], dir);
     let t1Calls = 0;
     let t2Calls = 0;
+    const retryContexts = [];
     const res = await runChangeDag('goal-int-exhausted', {
       repoRoot: dir,
       baseRef: 'main',
@@ -386,12 +422,13 @@ test('goal mode pauses immediately when integration retries are exhausted and sk
       inPlace: true,
       integrationTestEvery: 1,
       testCommandOverride: `${JSON.stringify(process.execPath)} -e "console.error('int fail'); process.exit(1)"`,
-      executor: async ({ task, worktreePath }) => {
+      executor: async ({ task, worktreePath, retryContext }) => {
         if (task.id === 'T2') {
           t2Calls += 1;
           return { blocked: true, reason: 'should_not_run' };
         }
         t1Calls += 1;
+        retryContexts.push(retryContext || null);
         fs.writeFileSync(path.join(worktreePath, 'src', 'helper.js'), `export const helper = ${t1Calls};\n`, 'utf8');
         gitExec(['add', 'src/helper.js'], worktreePath);
         gitExec(['commit', '-m', `feat(T1): helper attempt ${t1Calls}`], worktreePath);
@@ -400,10 +437,31 @@ test('goal mode pauses immediately when integration retries are exhausted and sk
     });
     assert.equal(t1Calls, 2, 'T1 should get its bounded integration retry');
     assert.equal(t2Calls, 0, 'ready T2 must not start after T1 integration retries are exhausted');
+    assert.equal(retryContexts.length, 2);
+    assert.equal(retryContexts[0], null, 'first attempt has no prior failure context');
+    const retryCtx = retryContexts[1];
+    assert.ok(retryCtx, 'second attempt must receive integration failure context');
+    assert.equal(retryCtx.reason, 'integration_test_failed:exit_1');
+    assert.equal(retryCtx.exitCode, 1);
+    assert.match(retryCtx.outputTail, /int fail/);
+    assert.match(String(retryCtx.logPath), /integration-T1-a1\.log$/);
+    assert.ok(fs.existsSync(path.join(dir, retryCtx.logPath)), 'integration failure log must be persisted');
+    assert.match(fs.readFileSync(path.join(dir, retryCtx.logPath), 'utf8'), /int fail/);
     assert.equal(res.status, 'paused');
     assert.match(res.pausedReason, /^goal_retry_failed:T1:max_iterations_exhausted:2 \(integration_test_failed:exit_1\)$/);
     assert.equal(res.state.tasks.T1.status, 'blocked');
     assert.equal(res.state.tasks.T2.status, 'pending');
+    const events = fs.readFileSync(path.join(dir, '.sdd', 'changes', 'goal-int-exhausted', 'runner-events.jsonl'), 'utf8')
+      .split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+    assert.equal(
+      events.some((e) => e.type === 'merged' && e.taskId === 'T1'),
+      false,
+      'a task must not be recorded as merged until its integration test passes',
+    );
+    assert.ok(
+      events.some((e) => e.type === 'task.interrupted' && e.taskId === 'T1' && /integration-T1-a1\.log$/.test(String(e.payload?.integrationLog || ''))),
+      'integration failure details must be recorded in the ledger for resume context',
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -681,6 +739,59 @@ console.log(JSON.stringify({ sessionId: 'impl-1', result: 'ok', text: 'done' }))
     assert.equal(out.res.status, 'paused');
     assert.equal(out.res.pausedReason, 'harness_quota_exceeded:review:mock-apply-review-quota');
     assert.match(out.res.stageError || '', /review stage/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('review fix loop preserves in-place WIP branch when aborted mid-fix and reports progress', async () => {
+  const dir = setupTempRepo('goal-review-preserve');
+  try {
+    const reviewAdapter = {
+      id: 'mock-review-changes',
+      command: process.execPath,
+      useStdin: false,
+      buildArgs: () => ['-e', 'console.log(JSON.stringify({ sessionId: "rev-1", verdict: "REQUEST_CHANGES", result: "fix blockers" }));'],
+    };
+    const hangingImplAdapter = {
+      id: 'mock-review-fix-hang',
+      command: process.execPath,
+      useStdin: false,
+      buildArgs: () => ['-e', "require('fs').writeFileSync('src/fix.txt', 'wip-fix\\n'); setTimeout(() => {}, 30000);"],
+    };
+    const progress = [];
+    const ac = new AbortController();
+    const abortTimer = setTimeout(() => ac.abort(), 2000);
+    try {
+      await assert.rejects(
+        () => runReviewFixLoop({
+          implHarness: 'opencode',
+          reviewHarness: 'agy',
+          repoRoot: dir,
+          slug: 'goal-review-preserve',
+          runId: 'preserve-run',
+          integrationBranch: 'main',
+          baseRef: 'main',
+          inPlace: true,
+          signal: ac.signal,
+          implAdapterOverride: hangingImplAdapter,
+          reviewAdapterOverride: reviewAdapter,
+          onProgress: (ev) => progress.push(ev),
+        }),
+        (err) => err?.code === 'ABORTED'
+      );
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    assert.ok(progress.some((e) => e.type === 'review_done' && e.verdict === 'REQUEST_CHANGES'));
+    assert.ok(progress.some((e) => e.type === 'review_fix_start' && e.round === 1));
+    const failedEv = progress.find((e) => e.type === 'review_fix_done' && e.ok === false);
+    assert.ok(failedEv, 'review_fix_done failure event must be emitted');
+    assert.equal(failedEv.preservedBranch, 'asdlc/task/goal-review-preserve/preserve-run/review-fix-1');
+    const branches = gitExec(['branch', '--list', failedEv.preservedBranch], dir);
+    assert.match(branches, /review-fix-1/);
+    assert.equal(gitExec(['show', `${failedEv.preservedBranch}:src/fix.txt`], dir), 'wip-fix');
+    assert.equal(gitExec(['branch', '--show-current'], dir), 'main');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

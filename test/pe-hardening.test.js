@@ -175,11 +175,19 @@ test('WS-3: stageImplementationChanges stages normal code & >5MB assets, skips s
   try {
     fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
     fs.mkdirSync(path.join(repo, 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'apps', 'web', 'test-results'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'openspec', 'changes', 'archive', 'old'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'openspec', 'specs', 'core'), { recursive: true });
 
     // Safe files that SHOULD be staged (including .env.example and an 8MB binary asset < 50MB)
     fs.writeFileSync(path.join(repo, 'src', 'feature.js'), 'export const ok = 1;\n');
     fs.writeFileSync(path.join(repo, '.env.example'), 'API_URL=https://example.com\n');
     fs.writeFileSync(path.join(repo, 'assets', 'demo.bin'), Buffer.alloc(6 * 1024 * 1024, 1)); // 6MB (< 50MB) -> MUST stage!
+
+    // Generated test output and governance sync artifacts must not be swept into an implementation PR.
+    fs.writeFileSync(path.join(repo, 'apps', 'web', 'test-results', '.last-run.json'), '{"status":"passed"}\n');
+    fs.writeFileSync(path.join(repo, 'openspec', 'changes', 'archive', 'old', 'spec.md'), '# old archive\n');
+    fs.writeFileSync(path.join(repo, 'openspec', 'specs', 'core', 'spec.md'), '# living spec sync\n');
 
     // Dangerous / dump / >50MB files that MUST be skipped with warning
     fs.writeFileSync(path.join(repo, '.env.local'), 'SECRET_KEY=supersecret\n');
@@ -205,7 +213,10 @@ test('WS-3: stageImplementationChanges stages normal code & >5MB assets, skips s
     assert.ok(!stagedOut.includes('java_pid123.hprof'), '*.hprof dump must be skipped');
     assert.ok(!stagedOut.includes('debug.log'), '*.log file must be skipped');
     assert.ok(!stagedOut.includes('oversized-51mb.dat'), '>50MB file must be skipped');
-    assert.ok(result.skipped.length >= 5);
+    assert.ok(!stagedOut.includes('apps/web/test-results/.last-run.json'), 'test-results artifact must be skipped');
+    assert.ok(!stagedOut.includes('openspec/changes/archive/old/spec.md'), 'archive sync artifact must be skipped');
+    assert.ok(!stagedOut.includes('openspec/specs/core/spec.md'), 'living spec sync artifact must be skipped');
+    assert.ok(result.skipped.length >= 8);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

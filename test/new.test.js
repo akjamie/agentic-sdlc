@@ -140,5 +140,87 @@ test('newChange: respects explicit --level override option', () => {
   assert.match(meta, /explicitly specified via --level L2/);
 });
 
+test('newChange: --from-issue URL derives change ID from fetched issue title and reuses intake snapshot', () => {
+  const repo = tmpRepo();
+  let fetchCalls = 0;
+  const issueUrl = 'https://github.com/akjamie/guandan/issues/5';
+  const opts = {
+    repoRoot: repo,
+    openspec: false,
+    fromIssue: [issueUrl],
+    ghRunner: () => {
+      fetchCalls += 1;
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          number: 5,
+          title: 'Add hand runtime state machine',
+          body: 'Implement deterministic hand state transitions.',
+          labels: [{ name: 'rules' }],
+          url: issueUrl,
+          comments: [],
+        }),
+      };
+    },
+  };
+  const slug = newChange(null, opts);
+  assert.equal(slug, 'hand-runtime-state-machine');
+  assert.equal(fetchCalls, 1, 'issue prefetch should be reused by intake ingestion');
+  assert.equal(opts.resolvedRequirement, 'Add hand runtime state machine');
+
+  const cdir = path.join(repo, 'openspec', 'changes', slug);
+  const meta = fs.readFileSync(path.join(cdir, '.openspec.yaml'), 'utf8');
+  assert.match(meta, /requirement: "Add hand runtime state machine/);
+  assert.doesNotMatch(meta, /requirement: "https:\/\/github/);
+  const index = fs.readFileSync(path.join(cdir, 'intake', 'index.yaml'), 'utf8');
+  assert.match(index, /title: Add hand runtime state machine/);
+  assert.ok(fs.existsSync(path.join(cdir, 'intake', 'issues', '5.md')));
+});
+
+test('newChange: CJK-only issue title derives English change ID from issue content', () => {
+  const repo = tmpRepo();
+  const issueUrl = 'https://github.com/akjamie/guandan/issues/5';
+  const slug = newChange(null, {
+    repoRoot: repo,
+    openspec: false,
+    fromIssue: [issueUrl],
+    issueFetcher: () => ({
+      provider: 'github',
+      status: 'fetched',
+      title: '[M2] 手牌运行时核心状态机（发牌、回合、出牌/过牌、接风、名次）',
+      content: [
+        '# [GH-5] [M2] 手牌运行时核心状态机（发牌、回合、出牌/过牌、接风、名次）',
+        '- URL: https://github.com/akjamie/guandan/issues/5',
+        '- Labels: rules, testing',
+        '## Description',
+        '在 packages/rules 增加 HandState / HandAction / HandEvent / HandActionResult 与 createHandState / applyHandAction。',
+        '出牌通过 validatePlay 校验，状态不可变且可序列化（WeakMap 禁止）。',
+      ].join('\n'),
+    }),
+  });
+  assert.equal(slug, 'm2-hand-state-action-event');
+  const meta = fs.readFileSync(path.join(repo, 'openspec', 'changes', slug, '.openspec.yaml'), 'utf8');
+  assert.match(meta, /requirement: "\[M2\] 手牌运行时核心状态机/);
+  assert.doesNotMatch(meta, /https-github-com/);
+});
+
+test('newChange: CJK issue with no English content falls back to stable issue reference', () => {
+  const repo = tmpRepo();
+  const issueUrl = 'https://github.com/akjamie/guandan/issues/5';
+  const slug = newChange(null, {
+    repoRoot: repo,
+    openspec: false,
+    fromIssue: [issueUrl],
+    issueFetcher: () => ({
+      provider: 'github',
+      status: 'fetched',
+      title: '[M2] 手牌运行时核心状态机（发牌、回合、出牌/过牌、接风、名次）',
+      content: '# [GH-5] [M2] 手牌运行时核心状态机\n\n## Description\n\n只有中文描述，没有任何英文技术词。',
+    }),
+  });
+  assert.equal(slug, 'issue-5');
+  assert.doesNotMatch(slug, /github|https/);
+});
+
 
 

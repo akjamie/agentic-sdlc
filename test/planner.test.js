@@ -26,6 +26,92 @@ function tmpRepo() {
   return repo;
 }
 
+test('driveSpecAuthoring: applies bounded idle stall timeout to planning harness', async () => {
+  const repo = tmpRepo();
+  try {
+    const slug = newChange('build planner demo module', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'plan-stall',
+      standaloneDrive: true,
+    });
+    const slowAdapter = {
+      id: 'mock-stall',
+      command: process.execPath,
+      useStdin: true,
+      probeArgs: ['-e', 'console.log("fake-stall 1.0.0")'],
+      buildArgs: () => ['-e', 'setTimeout(() => console.log(JSON.stringify({ ok: true })), 5000)'],
+      parseOutput: parseJsonOutput,
+    };
+    await assert.rejects(
+      () => driveSpecAuthoring({
+        repoRoot: repo,
+        slug,
+        requirement: 'build planner demo module',
+        opts: { adapterOverride: slowAdapter, planStallTimeoutMs: 400, planStallRetries: 0 },
+      }),
+      (err) => err?.code === 'HARNESS_STALLED',
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('driveSpecAuthoring: retries a stalled planning harness once with a fresh session', async () => {
+  const repo = tmpRepo();
+  try {
+    const slug = newChange('build planner demo module', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'plan-stall-retry',
+      standaloneDrive: true,
+    });
+    const SCRIPT = `
+const fs = require('fs'); const path = require('path');
+const cwd = process.cwd();
+const marker = path.join(cwd, '.stall-once-marker');
+const cdir = path.join(cwd, 'openspec', 'changes', 'plan-stall-retry');
+if (!fs.existsSync(marker)) {
+  fs.writeFileSync(marker, '1');
+  setTimeout(() => console.log(JSON.stringify({ ok: true })), 5000);
+} else {
+  fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+  fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\\n\\n## Impact\\n\\n\`\`\`yaml\\npaths:\\n  - src/planner-demo/**\\n  - test/planner-demo/**\\n\`\`\`\\n');
+  fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\\nImplements the planner demo capability end-to-end with full test coverage.\\n## ADDED Requirements\\n### Requirement: Demo capability\\nThe system SHALL demo.\\n#### Scenario: S\\n- **GIVEN** x\\n- **WHEN** y\\n- **THEN** z\\n- [ ] AC1: works (test: test/planner-demo/app.test.js)\\n## Test Strategy\\nUnit\\n');
+  fs.writeFileSync(path.join(cdir, 'clarifications.md'), '# Clarifications\\n\\n## Open questions\\n<!-- none -->\\n');
+  console.log(JSON.stringify({ ok: true, sessionId: 'retry-ok', result: 'recovered' }));
+}
+`;
+    const retryAdapter = {
+      id: 'mock-stall-retry',
+      command: process.execPath,
+      useStdin: true,
+      probeArgs: ['-e', 'console.log("fake-stall-retry 1.0.0")'],
+      buildArgs: () => ['-e', SCRIPT],
+      parseOutput: parseJsonOutput,
+    };
+    const lintCode = await driveSpecAuthoring({
+      repoRoot: repo,
+      slug,
+      requirement: 'build planner demo module',
+      opts: {
+        adapterOverride: retryAdapter,
+        planStallTimeoutMs: 400,
+        planStallRetries: 1,
+        planStallRetryDelayMs: 10,
+      },
+    });
+    assert.equal(lintCode, 0, 'retry after transient stall should converge and lint clean');
+    assert.ok(fs.existsSync(path.join(repo, 'openspec', 'changes', slug, 'proposal.md')));
+    assert.ok(
+      fs.existsSync(path.join(repo, '.sdd', 'changes', slug, 'runs', 'plan', 'round-1.attempt-1.log')),
+      'stalled attempt log should be preserved',
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 // Node -e script that behaves like a planning harness across two invocations:
 // round 1 raises an [OPEN] clarification; round 2 finalizes all spec artifacts.
 const FAKE_SCRIPT = `
@@ -112,12 +198,51 @@ test('generateTasksYamlFromSpecs: deterministic DAG from spec ACs + Impact envel
     });
     assert.equal(dag.ok, true);
     assert.deepEqual(parsed.doc.tasks[0].ac, ['AC1', 'AC2']);
-    assert.deepEqual(parsed.doc.tasks[0].scope, ['src/planner-demo/**', 'test/planner-demo/**']);
+    assert.deepEqual(parsed.doc.tasks[0].scope, ['src/planner-demo/**', 'test/planner-demo/app.test.js']);
 
     // Idempotent: a second call does not overwrite
     const again = generateTasksYamlFromSpecs(repo, 'plan-demo');
     assert.equal(again.generated, false);
     assert.equal(again.reason, 'already_exists');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('generateTasksYamlFromSpecs narrows per-task scope and avoids synthetic dependency fan-in', () => {
+  const repo = tmpRepo();
+  try {
+    newChange('build two-module demo', { repoRoot: repo, openspec: false, id: 'scope-demo' });
+    const cdir = path.join(repo, 'openspec', 'changes', 'scope-demo');
+    for (const dir of ['src/alpha', 'src/beta', 'test/alpha', 'test/beta']) {
+      fs.mkdirSync(path.join(repo, dir), { recursive: true });
+    }
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n## Impact\n```yaml\npaths:\n  - src/alpha/**\n  - test/alpha/**\n  - src/beta/**\n  - test/beta/**\n```\n');
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), [
+      '## Purpose', 'Two-module scope inference fixture.', '## ADDED Requirements',
+      '### Requirement: Alpha',
+      'The system SHALL implement alpha.',
+      '#### Scenario: A',
+      '- **GIVEN** a', '- **WHEN** b', '- **THEN** c',
+      '- [ ] AC1: alpha works (test: test/alpha/a.test.js)',
+      '### Requirement: Beta',
+      'The system SHALL implement beta.',
+      '#### Scenario: B',
+      '- **GIVEN** a', '- **WHEN** b', '- **THEN** c',
+      '- [ ] AC2: beta works (test: test/beta/b.test.js)',
+      '## Test Strategy', 'Unit',
+    ].join('\n'));
+    const gen = generateTasksYamlFromSpecs(repo, 'scope-demo');
+    assert.equal(gen.generated, true);
+    const parsed = parseTasksYaml(fs.readFileSync(path.join(repo, '.sdd', 'changes', 'scope-demo', 'tasks.yaml'), 'utf8'));
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.doc.tasks.length, 2);
+    const [alpha, beta] = parsed.doc.tasks;
+    assert.deepEqual(alpha.scope, ['src/alpha/**', 'test/alpha/a.test.js']);
+    assert.deepEqual(beta.scope, ['src/beta/**', 'test/beta/b.test.js']);
+    assert.deepEqual(alpha.dependsOn, []);
+    assert.deepEqual(beta.dependsOn, []);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
@@ -355,6 +480,49 @@ test('runLint: validates ## Impact envelope at spec stage even when tasks.yaml d
     const noFenceRow = noFence.payload.results.find((r) => r.name === 'Impact envelope');
     assert.ok(noFenceRow && noFenceRow.status === 'warn', 'Impact envelope check must warn when yaml fence is missing');
     assert.match(noFenceRow.detail, /yaml/i);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('runLint warns when tasks.yaml exceeds the task count soft limit without failing', () => {
+  const repo = tmpRepo();
+  try {
+    const captureLintJson = (s) => {
+      let out = '';
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (chunk) => { out += String(chunk); return true; };
+      try {
+        const code = runLint(s, { repoRoot: repo, json: true });
+        return { code, payload: JSON.parse(out) };
+      } finally {
+        process.stdout.write = origWrite;
+      }
+    };
+
+    const slug = newChange('many tasks warning', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'task-warn',
+      standaloneDrive: true,
+    });
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, 'clarifications.md'), '# Clarifications\n\n## Settled decisions\n- ok\n\n## Open questions\n<!-- none -->\n');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n\n## Impact\n\n```yaml\npaths:\n  - src/planner-demo/**\n  - test/planner-demo/**\n```\n');
+    const requirements = Array.from({ length: 16 }, (_, i) => `### Requirement: R${i + 1}\nThe system SHALL handle capability ${i + 1}.\n#### Scenario: S${i + 1}\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC${i + 1}: works (test: test/planner-demo/app.test.js)`).join('\n');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), `## Purpose\nValidates task-count warning for many tasks in a single change.\n## ADDED Requirements\n${requirements}\n## Test Strategy\nUnit\n`);
+
+    const sddDir = path.join(repo, '.sdd', 'changes', slug);
+    fs.mkdirSync(sddDir, { recursive: true });
+    const taskLines = Array.from({ length: 16 }, (_, i) => `  - id: T${i + 1}\n    title: Task ${i + 1}\n    ac: [AC${i + 1}]\n    scope: [src/planner-demo/**]`).join('\n');
+    fs.writeFileSync(path.join(sddDir, 'tasks.yaml'), `version: 1\ntasks:\n${taskLines}\n`);
+
+    const res = captureLintJson(slug);
+    assert.equal(res.code, 0, `task count warning must not fail lint: ${JSON.stringify(res.payload.results.filter((r) => r.status === 'fail'))}`);
+    const warnRow = res.payload.results.find((r) => r.name === 'task count');
+    assert.ok(warnRow && warnRow.status === 'warn', 'expected task count warning');
+    assert.match(warnRow.detail, /16 task\(s\)/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

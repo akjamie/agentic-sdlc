@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { sddRunDir, changeDir, resolveTasksYamlPath } from '../lib/paths.js';
-import { git, lastCommitTouching } from '../lib/git.js';
+import { git, lastCommitTouching, safeCommit } from '../lib/git.js';
 import { fail, AsdlcError } from '../lib/errors.js';
 import { loadPolicy, changeLockedPaths } from '../lib/policy.js';
 import { spawnSupervised, formatShellCommand, DEFAULT_TASK_TIMEOUT_MS, DEFAULT_STALL_TIMEOUT_MS } from './process.js';
@@ -84,8 +84,11 @@ export function parseJsonOutput(stdout) {
   // Try single JSON object first
   try {
     const parsed = JSON.parse(trimmed);
+    const nestedText = (parsed?.type === 'text' && typeof parsed?.part?.text === 'string')
+      ? parsed.part.text
+      : null;
     return {
-      text: parsed.result || parsed.response || parsed.text || trimmed,
+      text: parsed.result || parsed.response || parsed.text || nestedText || trimmed,
       sessionId: parsed.session_id || parsed.sessionId || parsed.sessionID || parsed.conversation_id || parsed.conversationId || null,
       json: parsed,
     };
@@ -103,20 +106,42 @@ export function parseJsonOutput(stdout) {
       const obj = JSON.parse(l);
       parsedAny = true;
       lastJson = obj;
-      if (obj.session_id || obj.sessionId || obj.sessionID || obj.conversation_id || obj.conversationId) {
-        sessionId = obj.session_id || obj.sessionId || obj.sessionID || obj.conversation_id || obj.conversationId;
-      }
-      if (obj.result || obj.response || obj.text) {
+      const sid = obj.session_id || obj.sessionId || obj.sessionID
+        || obj.conversation_id || obj.conversationId
+        || obj.part?.sessionID || obj.part?.sessionId;
+      if (sid) sessionId = sid;
+      if (obj.type === 'text' && obj.part && typeof obj.part.text === 'string') {
+        textParts.push(obj.part.text);
+      } else if (obj.part?.type === 'text' && typeof obj.part?.text === 'string') {
+        textParts.push(obj.part.text);
+      } else if (obj.result || obj.response || obj.text) {
         textParts.push(obj.result || obj.response || obj.text);
       }
     } catch { /* ignore non-JSON line */ }
   }
 
   if (parsedAny) {
+    const nonEmptyParts = textParts
+      .map((part) => String(part ?? ''))
+      .filter((part) => part.trim().length > 0);
+    const combinedText = nonEmptyParts.join('\n');
+    // When the assistant's text itself is a JSON object (e.g. probe responses),
+    // expose it as `json` so callers such as parseReviewVerdict/probe see it.
+    let json = lastJson;
+    for (const candidate of [combinedText, nonEmptyParts[nonEmptyParts.length - 1] || '']) {
+      if (!candidate) continue;
+      try {
+        const parsedText = JSON.parse(candidate);
+        if (parsedText && typeof parsedText === 'object') {
+          json = parsedText;
+          break;
+        }
+      } catch { /* not a pure JSON text response */ }
+    }
     return {
-      text: textParts.length > 0 ? textParts.join('\n') : trimmed,
+      text: nonEmptyParts.length > 0 ? combinedText : trimmed,
       sessionId,
-      json: lastJson,
+      json,
     };
   }
 
@@ -504,7 +529,7 @@ export async function invokeHarness({
   };
 }
 
-export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], dependencySummary = [] }) {
+export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], dependencySummary = [], retryContext = null }) {
   const lines = [
     `You are executing task ${task.id} for OpenSpec change '${slug}' inside isolated worktree: ${worktreePath}.`,
     `Title: ${task.title}`,
@@ -520,6 +545,19 @@ export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], depe
     lines.push('', 'Completed Dependencies:');
     for (const d of dependencySummary) lines.push(`- ${d}`);
   }
+  if (retryContext && retryContext.reason) {
+    lines.push('', 'Previous attempt failed integration verification:');
+    lines.push(`- reason: ${retryContext.reason}`);
+    if (retryContext.exitCode !== null && retryContext.exitCode !== undefined) {
+      lines.push(`- exit code: ${retryContext.exitCode}`);
+    }
+    if (retryContext.command) lines.push(`- command: ${retryContext.command}`);
+    if (retryContext.report) lines.push(`- report: ${JSON.stringify(retryContext.report)}`);
+    if (retryContext.outputTail) {
+      lines.push('', 'Failure output (tail):', '```', String(retryContext.outputTail), '```');
+    }
+    lines.push('', 'Diagnose and fix the root cause from this failure output. Do NOT weaken/delete tests or edit locked spec files.');
+  }
 
   lines.push(
     '',
@@ -528,7 +566,8 @@ export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], depe
     '2. Only modify or create files matching the Allowed Scope above that are directly required for this task.',
     '3. Follow TDD: commit failing test first (red), then commit minimal implementation (green) without modifying test files in the green commit.',
     '4. Do NOT edit openspec/changes/*/proposal.md, specs/**, or tasks.yaml.',
-    '5. Do NOT inspect .asdlc/ or .sdd/ directories (worktrees, run logs, tasks.yaml, or ledger).'
+    '5. Do NOT inspect .asdlc/ or .sdd/ directories (worktrees, run logs, tasks.yaml, or ledger).',
+    '6. Work efficiently: all AC text you need is in the Locked Spec Slice above; do NOT read design.md or spec.md unless the slice is genuinely ambiguous. Read only files directly needed for this task\'s ACs/scope; avoid reading unrelated test suites. Do NOT run coverage or full workspace suites during iteration — use targeted test files, then run the trusted unit suite once after implementation. Stop exploring once tests pass; keep your final response concise.'
   );
   return lines.join('\n');
 }
@@ -566,12 +605,15 @@ export function createHarnessExecutor({
     env,
     signal,
     timeoutMs: taskTimeoutMsArg = null,
+    attempt = 1,
+    retryContext = null,
   }) => {
     const effectiveRunId = activeRunId || runId || 'run';
     const pol = loadPolicy(repoRoot, { baseRef });
     const autoApprove = allowAutoApprove ?? (pol?.runner?.allow_auto_approve !== false);
-    const logPath = path.join(sddRunDir(repoRoot, slug, effectiveRunId), `${task.id}.log`);
-    const prompt = buildTaskPrompt({ slug, task, worktreePath, specSlice, dependencySummary });
+    const attemptSuffix = Number(attempt) > 1 ? `-a${Number(attempt)}` : '';
+    const logPath = path.join(sddRunDir(repoRoot, slug, effectiveRunId), `${task.id}${attemptSuffix}.log`);
+    const prompt = buildTaskPrompt({ slug, task, worktreePath, specSlice, dependencySummary, retryContext });
 
     const emitProg = (ev) => {
       if (typeof onProgress === 'function') {
@@ -801,7 +843,7 @@ export function createHarnessExecutor({
           reportDigest: baselineTestRun.report.reportDigest,
           redReportDigest: null,
           greenReportDigest: baselineTestRun.report.reportDigest,
-          testCmdHash: baselineTestRun.testCmdHash,
+          testCmdHash: baselineTestRun.commandHash,
           testFileTreeHash: baselineTestRun.testFileTreeHash,
           sessionId: out.sessionId,
         };
@@ -1105,15 +1147,25 @@ export function parseReviewVerdict(out) {
   }
 
   const found = new Set();
-  for (const line of String(out?.text ?? '').split(/\r?\n/)) {
-    const m = line.match(/^\s*(?:verdict\s*:\s*)?(APPROVE|REQUEST_CHANGES)\s*$/i);
+  const add = (v) => {
+    const norm = String(v ?? '').toUpperCase().trim();
+    if (norm === 'APPROVE' || norm === 'REQUEST_CHANGES') found.add(norm);
+  };
+  for (const rawLine of String(out?.text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^```/i.test(line)) continue;
+    const m = line.match(/^(?:verdict\s*:\s*)?(APPROVE|REQUEST_CHANGES)$/i);
     if (m) {
-      found.add(m[1].toUpperCase());
+      add(m[1]);
       continue;
     }
-    const jm = line.match(/^\s*\{\s*"verdict"\s*:\s*"(APPROVE|REQUEST_CHANGES)"\s*\}\s*$/i);
-    if (jm) {
-      found.add(jm[1].toUpperCase());
+    if (line.startsWith('{') && line.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === 'object' && parsed.verdict !== undefined) {
+          add(parsed.verdict);
+        }
+      } catch { /* ignore non-JSON prose lines */ }
     }
   }
   return found.size === 1 ? [...found][0] : null;
@@ -1154,8 +1206,11 @@ export async function invokeReviewSession({
   signal = null,
   adapterOverride = null,
 }) {
+  const REVIEW_INLINE_DIFF_MAX_CHARS = 120000;
   const headSha = (git(['rev-parse', integrationBranch], repoRoot, { allowFail: true }) || '').trim();
-  const diffText = git(['diff', `${baseRef}..${integrationBranch}`], repoRoot, { allowFail: true }) || '';
+  // Review the change introduced by the integration branch relative to its merge-base,
+  // not files added/changed on the base branch after the branch was cut.
+  const diffText = git(['diff', `${baseRef}...${integrationBranch}`], repoRoot, { allowFail: true }) || '';
   const diffDigest = `sha256:${crypto.createHash('sha256').update(diffText, 'utf8').digest('hex')}`;
 
   const existing = deriveState(loadLedger(repoRoot, slug));
@@ -1165,17 +1220,20 @@ export async function invokeReviewSession({
 
   const specSha = readChangeSpecSha(repoRoot, slug, baseRef);
   const planHash = readPlanHash(repoRoot, slug, existing);
-
-  const prompt = [
-    `You are an independent code reviewer (Player != Referee) for change '${slug}'.`,
-    `Review the full diff below for spec conformance, correctness, security, and test fidelity.`,
-    `You are in a read-only environment with NO shell/command execution permissions. Do NOT invoke Bash or any shell/command tool — base your review strictly on the diff below (and read-only file reads if needed).`,
-    `End your response with a single JSON object {"verdict": "APPROVE"} or {"verdict": "REQUEST_CHANGES"}, or a standalone final line 'verdict: APPROVE' / 'verdict: REQUEST_CHANGES'.`,
-    '',
-    '```diff',
-    diffText,
-    '```',
-  ].join('\n');
+  const diffStat = git(['diff', '--stat', `${baseRef}...${integrationBranch}`], repoRoot, { allowFail: true }) || '';
+  const previewDiff = git([
+    'diff',
+    `${baseRef}...${integrationBranch}`,
+    '--',
+    '.',
+    ':(exclude)package-lock.json',
+    ':(exclude)pnpm-lock.yaml',
+    ':(exclude)yarn.lock',
+  ], repoRoot, { allowFail: true }) || diffText;
+  const inlineDiff = previewDiff.length > REVIEW_INLINE_DIFF_MAX_CHARS
+    ? previewDiff.slice(0, REVIEW_INLINE_DIFF_MAX_CHARS)
+    : previewDiff;
+  const truncated = previewDiff.length > REVIEW_INLINE_DIFF_MAX_CHARS;
 
   const logPath = path.join(sddRunDir(repoRoot, slug, runId || 'review'), 'independent-review.log');
   const reviewWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${runId || 'review'}-review-${Date.now().toString(36)}`);
@@ -1188,6 +1246,29 @@ export async function invokeReviewSession({
         code: 'REVIEW_WORKTREE_FAILED',
       });
     }
+    const fullDiffFilePath = '.asdlc-review.diff';
+    fs.writeFileSync(path.join(reviewWtPath, fullDiffFilePath), diffText, 'utf8');
+
+    const prompt = [
+      `You are an independent code reviewer (Player != Referee) for change '${slug}'.`,
+      `Review the change for spec conformance, correctness, security, and test fidelity.`,
+      `You are in a read-only environment with NO shell/command execution permissions. Do NOT invoke Bash or any shell/command tool — base your review strictly on the diff below and read-only file reads in this worktree.`,
+      `The complete diff is also available at ${fullDiffFilePath} (read it in chunks if needed).`,
+      `End your response with a single JSON object {"verdict": "APPROVE"} or {"verdict": "REQUEST_CHANGES"}, or a standalone final line 'verdict: APPROVE' / 'verdict: REQUEST_CHANGES'.`,
+      '',
+      'Changed files (diff --stat):',
+      '```',
+      diffStat,
+      '```',
+      '',
+      truncated
+        ? `Inline diff preview (truncated to ${REVIEW_INLINE_DIFF_MAX_CHARS} of ${previewDiff.length} chars; lockfiles excluded — read ${fullDiffFilePath} for the full diff):`
+        : 'Diff:',
+      '```diff',
+      inlineDiff,
+      '```',
+    ].join('\n');
+
     out = await invokeHarness({
       harness,
       role: 'review',
@@ -1281,7 +1362,12 @@ export async function runReviewFixLoop({
   inPlace = false,
   implAdapterOverride = null,
   reviewAdapterOverride = null,
+  onProgress = null,
 }) {
+  const notify = (ev) => {
+    if (typeof onProgress !== 'function') return;
+    try { onProgress(ev); } catch { /* ignore UI progress errors */ }
+  };
   let review = await invokeReviewSession({
     harness: reviewHarness,
     model: reviewModel,
@@ -1292,6 +1378,14 @@ export async function runReviewFixLoop({
     baseRef,
     signal,
     adapterOverride: reviewAdapterOverride,
+  });
+  notify({
+    type: 'review_done',
+    afterFixRound: 0,
+    verdict: review.verdict,
+    harness: reviewHarness,
+    model: reviewModel,
+    skipped: Boolean(review.skipped),
   });
 
   if (review.verdict === 'APPROVE') {
@@ -1307,6 +1401,10 @@ export async function runReviewFixLoop({
     const fixBranch = `asdlc/task/${slug}/${runId || 'review'}/${fixTaskId}`;
     let wt;
     let intWtPath = null;
+    let roundSucceeded = false;
+    let fixFailureReason = 'failed';
+    let preservedBranch = null;
+    let caughtError = null;
     if (inPlace) {
       const baseSha = (git(['rev-parse', integrationBranch], repoRoot, { allowFail: true }) || '').trim()
         || (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
@@ -1315,6 +1413,7 @@ export async function runReviewFixLoop({
     } else {
       wt = createTaskWorktree(repoRoot, slug, runId || 'review', fixTaskId, { fromRef: integrationBranch, attempt: round });
     }
+    const inPlaceIgnore = wt.inPlace ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/'] : [];
     try {
       appendEvent(repoRoot, slug, {
         runId: runId || 'review',
@@ -1330,10 +1429,18 @@ export async function runReviewFixLoop({
         'Commit your fix to the current branch in this worktree.',
         '',
         'Review feedback:',
-        String(review.text || 'REQUEST_CHANGES').slice(0, 4000),
+        String(review.text || 'REQUEST_CHANGES'),
       ].join('\n');
 
       const logPath = path.join(sddRunDir(repoRoot, slug, runId || 'review'), `${fixTaskId}.log`);
+      notify({
+        type: 'review_fix_start',
+        round,
+        maxRounds: maxFixRounds,
+        harness: implHarness,
+        model: implModel,
+        logPath: path.relative(repoRoot, logPath),
+      });
       await invokeHarness({
         harness: implHarness,
         role: 'impl',
@@ -1345,16 +1452,17 @@ export async function runReviewFixLoop({
         adapterOverride: implAdapterOverride,
       });
 
-      const inPlaceIgnore = wt.inPlace ? [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/'] : [];
       if (fixScope.length > 0) {
         const scopeCheck = checkWorktreeScope(wt.worktreePath, wt.baseSha, fixScope, { ignorePrefixes: inPlaceIgnore });
         if (!scopeCheck.ok) {
+          fixFailureReason = `scope violation: ${scopeCheck.violations.slice(0, 5).join(', ')}`;
           return { ok: false, rounds: round, reason: `fix_scope_violation:${scopeCheck.violations.slice(0, 5).join(',')}`, review };
         }
       }
 
       const fixDirtyPaths = getDirtyWorktreePaths(wt.worktreePath, { ignorePrefixes: inPlaceIgnore });
       if (fixDirtyPaths.length > 0) {
+        fixFailureReason = 'dirty worktree before trusted test';
         return { ok: false, rounds: round, reason: 'fix_dirty_worktree_before_test', dirtyPaths: fixDirtyPaths.slice(0, 10), review };
       }
 
@@ -1370,6 +1478,7 @@ export async function runReviewFixLoop({
         ignorePrefixes: inPlaceIgnore,
       });
       if (!testRun.report.passed) {
+        fixFailureReason = `trusted test failed: exit_${testRun.exitCode}`;
         return { ok: false, rounds: round, reason: `fix_test_failed:exit_${testRun.exitCode}`, review };
       }
 
@@ -1381,12 +1490,14 @@ export async function runReviewFixLoop({
         intWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${runId || 'review'}-fix-int-${round}`);
         const added = git(['worktree', 'add', intWtPath, integrationBranch], repoRoot, { allowFail: true });
         if (added === null || !fs.existsSync(intWtPath)) {
+          fixFailureReason = 'could not create fix integration worktree';
           return { ok: false, rounds: round, reason: 'fix_integration_checkout_failed', review };
         }
         mergeTargetPath = intWtPath;
       }
       const merged = mergeTaskNoFf(mergeTargetPath, wt.branch, fixTaskId);
       if (!merged.ok) {
+        fixFailureReason = merged.conflict ? 'merge conflict' : 'no changes to merge';
         return { ok: false, rounds: round, reason: merged.conflict ? 'fix_merge_conflict' : 'fix_produced_no_changes', review };
       }
 
@@ -1396,19 +1507,71 @@ export async function runReviewFixLoop({
         taskId: fixTaskId,
         payload: { mergeCommit: merged.mergeCommit, taskBranch: wt.branch, reportDigest: testRun.report.reportDigest },
       });
+      roundSucceeded = true;
+    } catch (err) {
+      caughtError = err;
+      fixFailureReason = err?.code === 'HARNESS_STALLED'
+        ? `stalled after ${err.stallTimeoutMs || 0}ms`
+        : (err?.code === 'HARNESS_TIMEOUT' ? 'hard timeout' : (err?.message || 'failed'));
+      throw err;
     } finally {
+      // On timeout/stall/failure, preserve an in-place fix round's branch and WIP changes
+      // instead of discarding them during cleanup.
+      if (!roundSucceeded && wt) {
+        try {
+          const dirty = getDirtyWorktreePaths(wt.worktreePath, { ignorePrefixes: inPlaceIgnore });
+          for (const rel of dirty) {
+            git(['add', '--', rel], wt.worktreePath, { allowFail: true });
+          }
+          const stagedDirty = (git(['diff', '--cached', '--name-only'], wt.worktreePath, { allowFail: true }) || '').trim();
+          if (stagedDirty) {
+            safeCommit(wt.worktreePath, `wip(${fixTaskId}): preserve review-fix work before cleanup`);
+          }
+          const ahead = Number(git(['rev-list', '--count', `${wt.baseSha}..HEAD`], wt.worktreePath, { allowFail: true }) || 0);
+          if (ahead > 0) preservedBranch = wt.branch;
+        } catch { /* best-effort preservation */ }
+      }
+      if (!roundSucceeded) {
+        notify({
+          type: 'review_fix_done',
+          round,
+          maxRounds: maxFixRounds,
+          ok: false,
+          reason: fixFailureReason,
+          preservedBranch,
+        });
+      }
       if (intWtPath && fs.existsSync(intWtPath)) {
         git(['worktree', 'remove', '--force', intWtPath], repoRoot, { allowFail: true });
         fs.rmSync(intWtPath, { recursive: true, force: true });
       }
       if (wt?.inPlace) {
         git(['checkout', '-f', '-q', integrationBranch], repoRoot, { allowFail: true });
-        git(['branch', '-D', wt.branch], repoRoot, { allowFail: true });
-      } else {
-        removeTaskWorktree(repoRoot, wt.worktreePath, wt.branch);
+        if (!preservedBranch) {
+          git(['branch', '-D', wt.branch], repoRoot, { allowFail: true });
+        }
+      } else if (wt) {
+        removeTaskWorktree(repoRoot, wt.worktreePath, preservedBranch ? null : wt.branch);
+      }
+      if (caughtError && preservedBranch) {
+        caughtError.preservedBranch = preservedBranch;
       }
     }
+    if (roundSucceeded) {
+      notify({
+        type: 'review_fix_done',
+        round,
+        maxRounds: maxFixRounds,
+        ok: true,
+      });
+    }
 
+    notify({
+      type: 'review_start',
+      afterFixRound: round,
+      harness: reviewHarness,
+      model: reviewModel,
+    });
     review = await invokeReviewSession({
       harness: reviewHarness,
       model: reviewModel,
@@ -1420,9 +1583,17 @@ export async function runReviewFixLoop({
       signal,
       adapterOverride: reviewAdapterOverride,
     });
+    notify({
+      type: 'review_done',
+      afterFixRound: round,
+      verdict: review.verdict,
+      harness: reviewHarness,
+      model: reviewModel,
+      skipped: Boolean(review.skipped),
+    });
 
     if (review.verdict === 'APPROVE') {
-      return { ok: true, rounds: round, review };
+      return { ok: true, rounds: round, review, ...(preservedBranch ? { preservedBranch } : {}) };
     }
   }
 

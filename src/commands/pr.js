@@ -36,6 +36,11 @@ const SENSITIVE_OR_DUMP_PATTERNS = [
  * while skipping untracked secrets, crash dumps, logs, and oversized blobs (> 50MB default)
  * with a warning so unattended automation never halts or leaks credentials.
  */
+const ARTIFACT_DIR_RE = /(^|\/)(?:node_modules|\.vite|\.vitest|\.gradle|\.turbo|\.next|\.nuxt|dist|build|out|target|coverage|test-results|playwright-report|\.nyc_output|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)\//i;
+const ARTIFACT_FILE_RE = /(?:\.tsbuildinfo|\.log|\.DS_Store|Thumbs\.db)$/i;
+// Governance sync outputs belong to archive/spec stages, not Implementation PRs.
+const GOVERNANCE_SYNC_RE = /^(?:openspec\/changes\/archive|openspec\/specs)(?:\/|$)/i;
+
 export function stageImplementationChanges(repoRoot, opts = {}) {
   const policy = opts.policy ?? loadPolicy(repoRoot);
   const maxMb = Number(opts.maxFileSizeMb ?? policy?.staging?.max_file_size_mb ?? 50);
@@ -49,7 +54,7 @@ export function stageImplementationChanges(repoRoot, opts = {}) {
     .map((s) => s.trim().replace(/\\/g, '/'))
     .filter(Boolean);
   for (const f of stagedTracked) {
-    if (/(^|\/)(?:node_modules|\.vite|\.vitest|\.gradle|\.turbo|\.next|\.nuxt|dist|build|out|target|coverage)\//i.test(f) || /\.tsbuildinfo$/i.test(f)) {
+    if (ARTIFACT_DIR_RE.test(f) || ARTIFACT_FILE_RE.test(f) || GOVERNANCE_SYNC_RE.test(f)) {
       git(['reset', '-q', 'HEAD', '--', f], repoRoot, { allowFail: true });
     }
   }
@@ -67,6 +72,15 @@ export function stageImplementationChanges(repoRoot, opts = {}) {
     if (extraIgnoreGlobs.length > 0 && matchesAny(norm, extraIgnoreGlobs)) {
       const reason = 'matched policy.staging.ignore_patterns';
       skipped.push({ file: norm, reason });
+      continue;
+    }
+
+    if (ARTIFACT_DIR_RE.test(norm) || ARTIFACT_FILE_RE.test(norm)) {
+      skipped.push({ file: norm, reason: 'build/test artifact' });
+      continue;
+    }
+    if (GOVERNANCE_SYNC_RE.test(norm)) {
+      skipped.push({ file: norm, reason: 'governance archive/spec sync output' });
       continue;
     }
 

@@ -191,6 +191,37 @@ export function classifyReviewComment(body, { path = null, line = null } = {}) {
   };
 }
 
+const ASdlc_REVIEW_VERDICT_RE = /\bVerdict\b[*_`]*\s*[:：]\s*[^\n\r]*?\b(APPROVE|REQUEST_CHANGES|NEEDS_REVISION)\b/i;
+
+function hasBlockingFindingsContent(body) {
+  const m = String(body ?? '').match(/(?:^|\n)#{1,6}[^\n]*Blocking Findings[^\n]*\n([\s\S]*?)(?=\n#{1,6}\s|\n---\s*$|$)/i);
+  if (!m) return false;
+  const content = m[1]
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^[-*]?\s*(none|n\/a|no blocking findings?)[.!]?$/i.test(line))
+    .join(' ')
+    .trim();
+  return content.length > 0;
+}
+
+/**
+ * Determines whether a structured `asdlc:review-round` summary comment is
+ * actionable feedback. APPROVE summaries contain advisory headings and often
+ * words like "Blocking Findings (Introduced) / None"; those must NOT trigger an
+ * automatic code-fix loop.
+ */
+export function isActionableAsdlcReviewComment(body) {
+  const text = String(body ?? '');
+  if (!REVIEW_ROUND_ANCHOR_RE.test(text)) return false;
+  const verdictMatch = text.match(ASdlc_REVIEW_VERDICT_RE);
+  const verdict = verdictMatch ? verdictMatch[1].toUpperCase() : null;
+  const blocking = hasBlockingFindingsContent(text);
+  if (verdict === 'APPROVE') return blocking;
+  if (verdict === 'REQUEST_CHANGES' || verdict === 'NEEDS_REVISION') return true;
+  return blocking;
+}
+
 /**
  * Evaluates a full Pull Request payload through Tier 1 filtering + Tier 2 classification.
  * Captures actionable feedback regardless of whether reviewDecision is COMMENTED or CHANGES_REQUESTED.
@@ -227,11 +258,32 @@ export function triagePullRequest(prPayload = {}, { commitMessages = [], agentLo
   for (const c of (prPayload.issueComments || [])) {
     if (c.id && addressedIds.has(String(c.id))) continue;
     const body = String(c.body || '');
-    const isAsdlcReview = /<!--\s*asdlc:review-round:\d+\s*-->/i.test(body) && /REQUEST_CHANGES|Blocking Findings/i.test(body);
     const login = c?.author?.login ?? c?.author ?? '';
-    if (!isAsdlcReview && isBotOrSelfAuthor(login, { agentLogins })) continue;
+    if (REVIEW_ROUND_ANCHOR_RE.test(body)) {
+      // Structured asdlc review summaries are classified strictly by their
+      // verdict/blocking findings, never by generic prose keyword heuristics.
+      if (!isActionableAsdlcReviewComment(body)) continue;
+      topComments.push({
+        id: c.id,
+        author: login,
+        body,
+        isIssueComment: true,
+        classification: {
+          category: 'A',
+          intent: 'ACTION_REQUIRED',
+          actionable: true,
+          requiresCodeOrSpecEdit: true,
+          suggestedText: null,
+          path: null,
+          line: null,
+          body,
+        },
+      });
+      continue;
+    }
+    if (isBotOrSelfAuthor(login, { agentLogins })) continue;
     const cls = classifyReviewComment(body);
-    if (cls.actionable || isAsdlcReview) {
+    if (cls.actionable) {
       topComments.push({ id: c.id, author: login, body, isIssueComment: true, classification: cls });
     }
   }
