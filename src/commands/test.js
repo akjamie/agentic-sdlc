@@ -4,7 +4,7 @@ import { changeDir, openspecDir } from '../lib/paths.js';
 import { requireRepo, toChangeSlug } from '../lib/cliutil.js';
 import { runShell } from '../lib/exec.js';
 import { fail } from '../lib/errors.js';
-import { log } from '../lib/log.js';
+import { log, dim, bold, cyan, green, red } from '../lib/log.js';
 import { readYaml } from '../lib/yaml.js';
 import { parseSpecAcceptanceCriteria } from '../lib/tasks-gen.js';
 
@@ -150,13 +150,12 @@ export function runTests(changeId, opts = {}) {
     });
   }
 
-  if (!opts.json && !opts.silent) {
-    log.step(`running acceptance tests for ${slug} (${allAcs.length} ACs across ${uniqueTestPaths.length} file(s))...`);
+  if (!opts.json && !opts.silent && !opts.quiet) {
+    log.info(`${cyan('▸')} ${bold('[Test]')} ${slug} ${dim(`· ${allAcs.length} ACs across ${uniqueTestPaths.length} file(s)`)}`);
     if (opts.verbose) {
       for (const ac of allAcs) {
-        log.info(`  • [${ac.id}] ${ac.text} -> ${ac.testPath}`);
+        log.info(dim(`  • [${ac.id}] ${ac.text} -> ${ac.testPath}`));
       }
-      log.info('');
     }
   }
 
@@ -175,17 +174,25 @@ export function runTests(changeId, opts = {}) {
     ? resolveWorkspaceTestCommands(repoRoot, uniqueTestPaths)
     : null;
   const steps = workspaceCommands
-    ? workspaceCommands.map((c) => ({ command: c.command, cwd: c.cwd }))
-    : [{ command: opts.runner ?? configuredRunner ?? detectTestRunner(repoRoot, uniqueTestPaths), cwd: repoRoot }];
+    ? workspaceCommands.map((c) => ({
+        command: c.command,
+        cwd: c.cwd,
+        workspace: c.workspace,
+        kind: c.kind,
+        testCount: c.tests?.length ?? 0,
+      }))
+    : [{ command: opts.runner ?? configuredRunner ?? detectTestRunner(repoRoot, uniqueTestPaths), cwd: repoRoot, workspace: null, kind: 'runner', testCount: uniqueTestPaths.length }];
   const runnerCmd = steps.map((s) => s.command).join(' && ');
 
   const startMs = Date.now();
   let combinedStdout = '';
   let combinedStderr = '';
   let combinedStatus = 0;
+  let failedStep = null;
   for (const step of steps) {
-    if (!opts.json && !opts.silent && workspaceCommands) {
-      log.info(`  running in ${path.relative(repoRoot, step.cwd) || '.'}: ${step.command}`);
+    const stepStarted = Date.now();
+    if (!opts.json && !opts.silent && opts.verbose) {
+      log.info(dim(`  ▸ ${step.workspace ? `${step.workspace} · ` : ''}${step.command}`));
     }
     const stepRes = runShell(step.command, step.cwd, {
       env: { NODE_TEST_CONTEXT: undefined, CI: 'true' },
@@ -193,8 +200,19 @@ export function runTests(changeId, opts = {}) {
     });
     combinedStdout += stepRes.stdout || '';
     combinedStderr += stepRes.stderr || '';
-    if (stepRes.status !== 0) {
+    const stepPassed = stepRes.status === 0;
+    if (!opts.json && !opts.silent && !opts.quiet && step.workspace) {
+      const label = step.kind === 'playwright' ? `${step.workspace} (e2e)` : step.workspace;
+      const meta = `${step.testCount} file(s) · ${((Date.now() - stepStarted) / 1000).toFixed(1)}s`;
+      if (stepPassed) {
+        log.info(`  ${green('✓')} ${label} ${dim(`· ${meta}`)}`);
+      } else {
+        log.info(`  ${red('×')} ${label} ${dim(`· ${meta}`)} ${red('failed')}`);
+      }
+    }
+    if (!stepPassed) {
       combinedStatus = stepRes.status || 1;
+      failedStep = step;
       break;
     }
   }
@@ -233,7 +251,10 @@ export function runTests(changeId, opts = {}) {
     if (passed) {
       log.ok(`all acceptance tests passed (${allAcs.length} ACs, ${uniqueTestPaths.length} files, ${elapsedSec}s)`);
     } else {
-      log.error(`acceptance test run failed (exit code ${res.status})`);
+      const where = failedStep?.workspace
+        ? ` at ${failedStep.kind === 'playwright' ? `${failedStep.workspace} (e2e)` : failedStep.workspace}`
+        : '';
+      log.error(`acceptance test run failed${where} (exit code ${res.status})${opts.quiet ? '' : ` · ${elapsedSec}s`}`);
     }
   }
 
@@ -344,7 +365,8 @@ export function register(program) {
     .command('test <changeId>')
     .description('run acceptance tests mapped from change specs (TDD & CI gate)')
     .option('--json', 'output structured JSON report for CI consumption')
-    .option('--verbose', 'print full AC mappings and raw runner output even on pass')
+    .option('--verbose', 'print AC mappings, raw runner commands, and runner output even on pass')
+    .option('--quiet', 'only show failures and the final test summary')
     .option('--runner <command>', 'custom test runner command')
     .option('--repo-root <path>')
     .action((changeId, opts) => {

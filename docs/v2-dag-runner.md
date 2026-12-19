@@ -114,7 +114,7 @@ tasks:
    - Acyclic DAG, unique IDs, valid `dependsOn` references, AC coverage (no missing or fabricated ACs), and task `scope` containment within the Impact envelope
    - Emits a non-blocking `task count` warning when a change exceeds 15 tasks (reviewability signal; does not fail lint)
 
-   **Acceptance tests in workspaces**: `asdlc test` groups mapped test files by their workspace package and runs them from that package directory (for example `npm test -- test/foo.test.tsx`), so workspace config (Vitest `jsdom`, setup files, build pretests) is honored. Playwright specs under `e2e/` run via `playwright test`. This also prevents root-level hoisted runners from discovering stale `.asdlc/worktrees` copies. Custom `test.runner` configuration still overrides workspace grouping.
+   **Acceptance tests in workspaces**: `asdlc test` is compact by default: one `▸ [Test]` header, one concise line per completed workspace phase (`✓ <workspace> · files · time`), then the final result; raw commands and AC mappings are shown only with `--verbose`, and `--quiet` keeps only failures plus the final summary. It groups mapped test files by their workspace package and runs them from that package directory (for example `npm test -- test/foo.test.tsx`), so workspace config (Vitest `jsdom`, setup files, build pretests) is honored. Playwright specs under `e2e/` run via `playwright test`. This also prevents root-level hoisted runners from discovering stale `.asdlc/worktrees` copies. Custom `test.runner` configuration still overrides workspace grouping.
 
 2. **Pre-implementation Guard & Runner Options**:
    ```bash

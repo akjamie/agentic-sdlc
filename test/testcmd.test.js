@@ -153,8 +153,30 @@ The system SHALL pass.
 **Acceptance criteria**
 - [ ] AC1: passes sample test (test: apps/web/test/cwd.test.js)
 `);
-    const exit = runTests('feat-ws', { repoRoot: repo });
+    let out = '';
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (chunk) => { out += String(chunk); return true; };
+    let exit;
+    try {
+      exit = runTests('feat-ws', { repoRoot: repo });
+    } finally {
+      process.stdout.write = origWrite;
+    }
     assert.equal(exit, 0);
+    assert.match(out, /▸ \[Test\] feat-ws/);
+    assert.match(out, /✓ apps\/web/);
+    assert.match(out, /all acceptance tests passed/);
+    assert.doesNotMatch(out, /npm test --/, 'compact output must not print raw workspace commands');
+
+    let verboseOut = '';
+    process.stdout.write = (chunk) => { verboseOut += String(chunk); return true; };
+    try {
+      exit = runTests('feat-ws', { repoRoot: repo, verbose: true });
+    } finally {
+      process.stdout.write = origWrite;
+    }
+    assert.equal(exit, 0);
+    assert.match(verboseOut, /npm test --/, '--verbose should show raw workspace command');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
