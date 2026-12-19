@@ -801,7 +801,7 @@ export function createHarnessExecutor({
           reportDigest: baselineTestRun.report.reportDigest,
           redReportDigest: null,
           greenReportDigest: baselineTestRun.report.reportDigest,
-          testCmdHash: baselineTestRun.testCmdHash,
+          testCmdHash: baselineTestRun.commandHash,
           testFileTreeHash: baselineTestRun.testFileTreeHash,
           sessionId: out.sessionId,
         };

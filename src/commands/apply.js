@@ -906,63 +906,102 @@ export async function runV2ApplyPipeline({
       const cleanTarget = String(baseBranch || 'main').replace(/^origin\//, '');
       const prOpts = { mode: opts.mode, org: opts.org, repoRoot };
       const isVerifyFailure = (err) => String(err?.message || '').includes('implementation verification failed');
+      const maxVerifyHealRounds = 2;
+      const attemptPr = () => createPR(slug, cleanTarget, prOpts);
       try {
-        prResult = await createPR(slug, cleanTarget, prOpts);
+        prResult = await attemptPr();
       } catch (err) {
         if (runnerMode !== 'goal' || !isVerifyFailure(err)) {
           throw err;
         }
         log.warn(`[${slug}] auto-PR verify gate failed in goal mode; retrying once...`);
         try {
-          prResult = await createPR(slug, cleanTarget, prOpts);
+          prResult = await attemptPr();
         } catch (retryErr) {
           if (!isVerifyFailure(retryErr) || ac.signal.aborted) {
             throw retryErr;
           }
-          log.warn(`[${slug}] verify gate still failing; invoking ${hCfg.harness} to self-heal in goal mode...`);
-          const preFixHead = headSha(repoRoot);
-          await invokeHarness({
-            harness: hCfg.harness,
-            role: 'impl',
-            model: hCfg.implModel,
-            cwd: repoRoot,
-            signal: ac.signal,
-            adapterOverride,
-            prompt: [
-              `Goal-mode auto-PR pre-flight verification failed for change '${slug}'.`,
-              `Run \`asdlc verify ${slug}\` (and \`asdlc test ${slug}\` if acceptance-tests failed) to inspect the exact failure.`,
-              'Fix the root cause in the implementation without weakening tests, deleting assertions, or modifying locked files under openspec/.',
-              'Commit your fixes before finishing.',
-            ].join('\n'),
-          });
-          const statusOut = (git(['status', '--porcelain'], repoRoot, { allowFail: true }) || '').trim();
-          if (statusOut) {
-            stageImplementationChanges(repoRoot);
-            git(['commit', '-m', `fix(${slug}): resolve goal-mode verify gate failure`], repoRoot, { allowFail: true });
+          let lastVerifyErr = retryErr;
+          for (let healRound = 1; healRound <= maxVerifyHealRounds; healRound += 1) {
+            log.warn(`[${slug}] verify gate still failing; invoking ${hCfg.harness} to self-heal in goal mode (round ${healRound}/${maxVerifyHealRounds})...`);
+            const preFixHead = headSha(repoRoot);
+            try {
+              await invokeHarness({
+                harness: hCfg.harness,
+                role: 'impl',
+                model: hCfg.implModel,
+                cwd: repoRoot,
+                signal: ac.signal,
+                adapterOverride,
+                prompt: [
+                  `Goal-mode auto-PR pre-flight verification failed for change '${slug}' (self-heal round ${healRound}/${maxVerifyHealRounds}).`,
+                  `Run \`asdlc verify ${slug}\` (and \`asdlc test ${slug}\` if acceptance-tests failed) to inspect the exact failure.`,
+                  'Fix the root cause in the implementation without weakening tests, deleting assertions, or modifying locked files under openspec/.',
+                  'Commit your fixes before finishing.',
+                ].join('\n'),
+              });
+            } catch (healErr) {
+              if (pauseOnHarnessQuota({ err: healErr, repoRoot, slug, runId: res.runId, opts, res })) {
+                res.reviewError = healErr?.message || res.pausedReason;
+                prResult = null;
+                break;
+              }
+              throw healErr;
+            }
+            const statusOut = (git(['status', '--porcelain'], repoRoot, { allowFail: true }) || '').trim();
+            if (statusOut) {
+              stageImplementationChanges(repoRoot);
+              git(['commit', '-m', `fix(${slug}): resolve goal-mode verify gate failure (round ${healRound})`], repoRoot, { allowFail: true });
+            }
+            if (headSha(repoRoot) !== preFixHead) {
+              const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
+              try {
+                reviewLoopResult = await runReviewFixLoop({
+                  implHarness: hCfg.harness,
+                  implModel: hCfg.implModel,
+                  reviewHarness: hCfg.reviewHarness,
+                  reviewModel: hCfg.reviewModel,
+                  repoRoot,
+                  slug,
+                  runId: res.runId,
+                  integrationBranch: res.integrationBranch,
+                  baseRef: baseBranch,
+                  tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
+                  signal: ac.signal,
+                  inPlace: Boolean(opts.inPlace),
+                  implAdapterOverride: adapterOverride,
+                  reviewAdapterOverride: adapterOverride,
+                  onProgress: opts.json ? null : (ev) => tui.handleReviewProgress(ev),
+                });
+                res.review = reviewLoopResult.review;
+                res.reviewFixRounds = (res.reviewFixRounds || 0) + reviewLoopResult.rounds;
+              } catch (reviewErr) {
+                if (pauseOnHarnessQuota({ err: reviewErr, repoRoot, slug, runId: res.runId, opts, res })) {
+                  res.reviewError = reviewErr?.message || res.pausedReason;
+                  prResult = null;
+                  break;
+                }
+                throw reviewErr;
+              }
+              if (!reviewLoopResult?.ok) {
+                lastVerifyErr = new Error(`Goal-mode verify self-heal round ${healRound} review failed: ${reviewLoopResult?.reason || 'not converged'}`);
+                break;
+              }
+            }
+            try {
+              prResult = await attemptPr();
+              lastVerifyErr = null;
+              break;
+            } catch (verifyErr) {
+              if (!isVerifyFailure(verifyErr) || ac.signal.aborted) {
+                throw verifyErr;
+              }
+              lastVerifyErr = verifyErr;
+            }
           }
-          if (headSha(repoRoot) !== preFixHead) {
-            const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
-            reviewLoopResult = await runReviewFixLoop({
-              implHarness: hCfg.harness,
-              implModel: hCfg.implModel,
-              reviewHarness: hCfg.reviewHarness,
-              reviewModel: hCfg.reviewModel,
-              repoRoot,
-              slug,
-              runId: res.runId,
-              integrationBranch: res.integrationBranch,
-              baseRef: baseBranch,
-              tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
-              signal: ac.signal,
-              inPlace: Boolean(opts.inPlace),
-              implAdapterOverride: adapterOverride,
-              reviewAdapterOverride: adapterOverride,
-              onProgress: opts.json ? null : (ev) => tui.handleReviewProgress(ev),
-            });
-            res.review = reviewLoopResult.review;
-            res.reviewFixRounds = (res.reviewFixRounds || 0) + reviewLoopResult.rounds;
+          if (!prResult && res.status !== 'paused') {
+            throw lastVerifyErr;
           }
-          prResult = await createPR(slug, cleanTarget, prOpts);
         }
       }
       res.pr = prResult;

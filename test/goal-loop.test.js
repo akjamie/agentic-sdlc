@@ -67,6 +67,41 @@ function setupTempRepo(slug = 'demo-goal') {
   return dir;
 }
 
+test('Harness Executor: alreadySatisfied baseline task binds testCmdHash from baseline run', async () => {
+  const dir = setupTempRepo('goal-noop-hash');
+  try {
+    const noopAdapter = {
+      id: 'mock-noop',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => ['-e', "let d=''; process.stdin.on('data',c=>d+=c); process.stdin.on('end',()=>console.log(JSON.stringify({ sessionId: 'noop-sess' })));"],
+    };
+    const executor = createHarnessExecutor({
+      harness: 'opencode',
+      repoRoot: dir,
+      slug: 'goal-noop-hash',
+      mode: 'goal',
+      testCommandOverride: `${JSON.stringify(process.execPath)} -e "console.log('TAP version 13\\nok 1 - pass')"`,
+      adapterOverride: noopAdapter,
+    });
+    const baseSha = gitExec(['rev-parse', 'HEAD'], dir);
+    const res = await executor({
+      task: { id: 'T1', title: 'Already satisfied', ac: ['AC1'], scope: ['src/a.js', 'test/a.test.js'] },
+      worktreePath: dir,
+      baseSha,
+      baseRef: 'main',
+      runId: 'noop-run',
+      env: {},
+    });
+    assert.equal(res.alreadySatisfied, true);
+    assert.ok(res.reportDigest, 'baseline test must bind reportDigest');
+    assert.ok(res.testCmdHash, 'alreadySatisfied must bind testCmdHash from baseline trusted test');
+    assert.ok(res.testFileTreeHash, 'alreadySatisfied must bind testFileTreeHash');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('goal mode outer convergence loop requeues blocked task and completes downstream DAG', async () => {
   const dir = setupTempRepo('goal-conv');
   try {

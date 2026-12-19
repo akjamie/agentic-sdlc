@@ -14,7 +14,7 @@ This guide covers the local DAG Runner (`asdlc apply` / `asdlc go`) and standalo
 | **Eligibility** | All levels (`L0`–`L3`), low confidence, `mandatory_human_review` | `L0`/`L1` with non-low confidence and no `mandatory_human_review` |
 | **Checkpoints** | Pauses after each wave and before independent AI review | Runs continuously (`DAG -> Review -> Verify -> Auto-PR`) |
 | **Integration Test Failure** | Reverts merge & pauses (`integration_test_failed`) | **Recursive Self-Improve**: reverts merge, auto-requeues with failure context, and self-heals within `maxIterations` (plus 1 final-integration self-heal round) |
-| **Pre-PR Verify Failure** | Fails closed immediately | Retries once (transient jitter), then invokes impl harness to self-heal + re-review before retrying PR |
+| **Pre-PR Verify Failure** | Fails closed immediately | Retries once, then up to 2 bounded self-heal + re-review rounds before retrying PR; quota pauses immediately and exhausted self-heal rounds fail closed |
 | **PR Creation & Missing Remote** | Manual `asdlc pr` (or `--auto-pr`) | Automatic PR creation (`--no-auto-pr` to disable); auto-creates private GitHub repo via `gh` (`--org` supported) if `origin` is missing |
 | **PR Comment Loop (`--from-pr`)** | Prints triage list for IDE Agent / human | Auto-fixes `actionable` / `suggestion` / AI review comments, re-verifies, pushes & resolves threads |
 
