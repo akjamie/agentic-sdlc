@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { syncChangeMetadataBeforeReview, ensureTasksYamlForApply, runV2ApplyPipeline } from '../src/commands/apply.js';
+import { syncChangeMetadataBeforeReview, ensureTasksYamlForApply, runV2ApplyPipeline, restoreProtectedPrFixPaths } from '../src/commands/apply.js';
 import { parseJsonOutput } from '../src/run/harness.js';
 
 function gitExec(args, cwd) {
@@ -79,6 +79,42 @@ test('syncChangeMetadataBeforeReview commits in-place when integration branch is
     assert.equal(gitExec(['status', '--porcelain'], repo), '');
     assert.match(gitExec(['show', `${sha}:openspec/changes/${slug}/tasks.md`], repo), /- \[x\] T1/);
     assert.equal(syncChangeMetadataBeforeReview({ repoRoot: repo, slug, integrationBranch: 'int-branch' }), null);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('restoreProtectedPrFixPaths reverts agent edits under openspec/ but keeps implementation fixes', () => {
+  const slug = 'pr-fix-guard';
+  const { repo } = setupRepo(slug);
+  try {
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+    fs.writeFileSync(path.join(repo, 'src.js'), 'export const v = 1;\n', 'utf8');
+    gitExec(['add', 'src.js'], repo);
+    gitExec(['commit', '-q', '-m', 'feat: src baseline'], repo);
+    const preFixHead = gitExec(['rev-parse', 'HEAD'], repo);
+    const originalSpec = gitExec(['show', `${preFixHead}:openspec/changes/${slug}/.openspec.yaml`], repo);
+
+    // Simulate a fix agent that commits both an implementation fix and an unauthorized spec/tasks rewrite.
+    fs.writeFileSync(path.join(repo, 'src.js'), 'export const v = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: L2\nescalatedInImpl: "true"\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '# Tasks\n- [ ] T1\n', 'utf8');
+    gitExec(['add', '-A'], repo);
+    gitExec(['commit', '-q', '-m', 'fix: agent commit with docs'], repo);
+
+    // Plus uncommitted protected edits and a new file created by the agent.
+    fs.writeFileSync(path.join(cdir, 'risk-assessment.yaml'), 'tampered: true\n', 'utf8');
+    fs.mkdirSync(path.join(cdir, 'specs'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, 'specs', 'injected.md'), 'agent created\n', 'utf8');
+
+    const res = restoreProtectedPrFixPaths({ repoRoot: repo, preFixHead });
+    assert.ok(res.restored.length >= 3);
+    assert.equal(gitExec(['diff', preFixHead, '--', 'openspec'], repo), '');
+    assert.equal(fs.readFileSync(path.join(cdir, '.openspec.yaml'), 'utf8').replace(/\r\n/g, '\n').trim(), originalSpec);
+    assert.equal(fs.readFileSync(path.join(repo, 'src.js'), 'utf8'), 'export const v = 2;\n');
+    assert.equal(fs.existsSync(path.join(cdir, 'specs', 'injected.md')), false);
+    // The restored docs are staged against HEAD so the next commit removes them from the PR diff.
+    assert.match(gitExec(['diff', '--cached', '--name-only', '--', 'openspec'], repo), /tasks\.md/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
