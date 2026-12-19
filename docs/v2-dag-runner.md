@@ -18,6 +18,21 @@ This guide covers the local DAG Runner (`asdlc apply` / `asdlc go`) and standalo
 | **PR Creation & Missing Remote** | Manual `asdlc pr` (or `--auto-pr`) | Automatic PR creation (`--no-auto-pr` to disable); auto-creates private GitHub repo via `gh` (`--org` supported) if `origin` is missing |
 | **PR Comment Loop (`--from-pr`)** | Prints triage list for IDE Agent / human | Auto-fixes `actionable` / `suggestion` / AI review comments, re-verifies, pushes & resolves threads |
 
+### Goal-Mode Auto-Fix Contract (Bounded)
+
+In `goal` mode, every recoverable stage self-heals within bounded budgets before stopping:
+
+- Task Red/Green evidence and trusted tests self-heal inside the task executor; blocked tasks are requeued / handled by the goal supervisor.
+- Final integration tests, independent review findings, pre-PR verify failures, and PR review comments invoke the implementation harness and re-verify/re-review before retrying.
+- Auto-fix stops immediately with an explicit reason on fatal conditions: harness quota/rate limit (`harness_quota_exceeded:*`), stall/hard timeout, aborted signal, or exhausted retry/self-heal rounds. Those conditions are surfaced in the ledger/TUI and must not be bypassed.
+- `guided` mode remains checkpoint-based and fails closed for human intervention; IDE skills execute one-shot gates and report failures for the agent/human to handle. Auto-fix loops are orchestration behavior of `asdlc apply` / `asdlc go`, not hidden mutations inside `asdlc test` or `asdlc verify`.
+
+### Tech Lead / Principal Engineer Guidance
+
+- Treat repeated `run.paused` reasons (`harness_quota_exceeded:*`, `stalled_*`, retry exhausted) as operational blockers to route around (quota/capacity/harness), not as permission to lower gates.
+- A huge change should be split upstream into smaller changes/stacked PRs. `asdlc lint` emits a `task count` warning above 15 tasks; use it as an early reviewability signal.
+- Do not feed a monolithic multi-10k-line diff into one review invocation; review failures on such changes are a scope/topology problem, not something to solve by raising timeouts.
+
 Set globally in `~/.asdlc/config.yaml`:
 
 ```bash
@@ -97,6 +112,9 @@ tasks:
    When `tasks.yaml` exists, `asdlc lint` checks:
    - `## Impact` YAML syntax, broad-glob rules, parent directory existence, and spec `(test: <path>)` containment
    - Acyclic DAG, unique IDs, valid `dependsOn` references, AC coverage (no missing or fabricated ACs), and task `scope` containment within the Impact envelope
+   - Emits a non-blocking `task count` warning when a change exceeds 15 tasks (reviewability signal; does not fail lint)
+
+   **Acceptance tests in workspaces**: `asdlc test` groups mapped test files by their workspace package and runs them from that package directory (for example `npm test -- test/foo.test.tsx`), so workspace config (Vitest `jsdom`, setup files, build pretests) is honored. Playwright specs under `e2e/` run via `playwright test`. This also prevents root-level hoisted runners from discovering stale `.asdlc/worktrees` copies. Custom `test.runner` configuration still overrides workspace grouping.
 
 2. **Pre-implementation Guard & Runner Options**:
    ```bash

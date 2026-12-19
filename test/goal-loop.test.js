@@ -703,7 +703,7 @@ test('review fix loop preserves in-place WIP branch when aborted mid-fix and rep
     };
     const progress = [];
     const ac = new AbortController();
-    const abortTimer = setTimeout(() => ac.abort(), 500);
+    const abortTimer = setTimeout(() => ac.abort(), 2000);
     try {
       await assert.rejects(
         () => runReviewFixLoop({

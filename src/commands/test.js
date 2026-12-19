@@ -10,6 +10,97 @@ import { parseSpecAcceptanceCriteria } from '../lib/tasks-gen.js';
 
 export { parseSpecAcceptanceCriteria };
 
+function quoteShellArg(p) {
+  return process.platform === 'win32' || /\s/.test(p) ? `"${p}"` : p;
+}
+
+function nearestWorkspacePackage(repoRoot, absFile) {
+  let dir = path.dirname(absFile);
+  while (true) {
+    const rel = path.relative(repoRoot, dir);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    if (dir !== repoRoot) {
+      const pkgPath = path.join(dir, 'package.json');
+      if (exists(pkgPath)) {
+        try {
+          const pkg = JSON.parse(readText(pkgPath).replace(/^\uFEFF/, ''));
+          if (pkg?.scripts?.test || pkg?.devDependencies?.['@playwright/test']) {
+            return { dir, pkg };
+          }
+        } catch { /* ignore invalid package.json */ }
+      }
+    }
+    if (dir === repoRoot) return null;
+    dir = path.dirname(dir);
+  }
+}
+
+function hasPlaywrightConfig(dir) {
+  return ['playwright.config.ts', 'playwright.config.js', 'playwright.config.mjs', 'playwright.config.cjs']
+    .some((f) => exists(path.join(dir, f)));
+}
+
+/**
+ * Resolve workspace-scoped test commands for monorepos. Running hoisted Vitest from
+ * the repo root skips workspace config (jsdom/setupFiles) and can discover stale
+ * `.asdlc/worktrees` copies; executing from each package directory with its own
+ * runner keeps config and path filters isolated.
+ */
+export function resolveWorkspaceTestCommands(repoRoot, uniqueTestPaths = []) {
+  if (!Array.isArray(uniqueTestPaths) || uniqueTestPaths.length === 0) return null;
+  const rootPkgPath = path.join(repoRoot, 'package.json');
+  if (!exists(rootPkgPath)) return null;
+  let rootPkg;
+  try {
+    rootPkg = JSON.parse(readText(rootPkgPath).replace(/^\uFEFF/, ''));
+  } catch {
+    return null;
+  }
+  if (!rootPkg?.workspaces) return null;
+
+  const groups = new Map();
+  for (const relPath of uniqueTestPaths) {
+    const abs = path.resolve(repoRoot, relPath);
+    const ws = nearestWorkspacePackage(repoRoot, abs);
+    if (!ws) return null;
+    const workspace = path.relative(repoRoot, ws.dir).replace(/\\/g, '/');
+    const relTest = path.relative(ws.dir, abs).replace(/\\/g, '/');
+    const isPlaywright = /^(?:e2e|tests?\/e2e)\//i.test(relTest)
+      && /\.(?:spec|test)\.[cm]?[jt]sx?$/i.test(relTest)
+      && (hasPlaywrightConfig(ws.dir) || Boolean(ws.pkg?.devDependencies?.['@playwright/test']));
+    const kind = isPlaywright ? 'playwright' : 'package-test';
+    const key = `${workspace}\0${kind}`;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        workspace,
+        cwd: ws.dir,
+        kind,
+        pkg: ws.pkg,
+        tests: [],
+      });
+    }
+    groups.get(key).tests.push(relTest);
+  }
+
+  return [...groups.values()].map((g) => {
+    const quoted = g.tests.map(quoteShellArg).join(' ');
+    if (g.kind === 'playwright') {
+      return {
+        workspace: g.workspace,
+        cwd: g.cwd,
+        kind: g.kind,
+        command: `npx --no-install playwright test ${quoted}`,
+      };
+    }
+    return {
+      workspace: g.workspace,
+      cwd: g.cwd,
+      kind: g.kind,
+      command: `npm test -- ${quoted}`,
+    };
+  });
+}
+
 export function runTests(changeId, opts = {}) {
   const repoRoot = requireRepo(opts);
   const slug = toChangeSlug(changeId);
@@ -69,22 +160,45 @@ export function runTests(changeId, opts = {}) {
     }
   }
 
-  const testCfg = path.join(openspecDir(repoRoot), 'config.yaml');
-  let configuredRunner = null;
-  if (exists(testCfg)) {
+  const configuredRunner = (() => {
+    const testCfg = path.join(openspecDir(repoRoot), 'config.yaml');
+    if (!exists(testCfg)) return null;
     try {
       const parsed = readYaml(testCfg);
-      configuredRunner = parsed?.test?.runner || parsed?.testing?.runner || null;
-    } catch { /* ignore config parse error */ }
-  }
+      return parsed?.test?.runner || parsed?.testing?.runner || null;
+    } catch {
+      return null;
+    }
+  })();
 
-  const runnerCmd = opts.runner ?? configuredRunner ?? detectTestRunner(repoRoot, uniqueTestPaths);
+  const workspaceCommands = (!opts.runner && !configuredRunner)
+    ? resolveWorkspaceTestCommands(repoRoot, uniqueTestPaths)
+    : null;
+  const steps = workspaceCommands
+    ? workspaceCommands.map((c) => ({ command: c.command, cwd: c.cwd }))
+    : [{ command: opts.runner ?? configuredRunner ?? detectTestRunner(repoRoot, uniqueTestPaths), cwd: repoRoot }];
+  const runnerCmd = steps.map((s) => s.command).join(' && ');
 
   const startMs = Date.now();
-  const res = runShell(runnerCmd, repoRoot, {
-    env: { NODE_TEST_CONTEXT: undefined, CI: 'true' },
-    stdio: 'pipe',
-  });
+  let combinedStdout = '';
+  let combinedStderr = '';
+  let combinedStatus = 0;
+  for (const step of steps) {
+    if (!opts.json && !opts.silent && workspaceCommands) {
+      log.info(`  running in ${path.relative(repoRoot, step.cwd) || '.'}: ${step.command}`);
+    }
+    const stepRes = runShell(step.command, step.cwd, {
+      env: { NODE_TEST_CONTEXT: undefined, CI: 'true' },
+      stdio: 'pipe',
+    });
+    combinedStdout += stepRes.stdout || '';
+    combinedStderr += stepRes.stderr || '';
+    if (stepRes.status !== 0) {
+      combinedStatus = stepRes.status || 1;
+      break;
+    }
+  }
+  const res = { status: combinedStatus, stdout: combinedStdout, stderr: combinedStderr };
   const elapsedSec = ((Date.now() - startMs) / 1000).toFixed(1);
   const passed = res.status === 0;
 
