@@ -12,7 +12,7 @@ import { Option } from 'commander';
 import { inferInitialLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode } from '../lib/config.js';
 import { resolveLanguage } from '../lib/i18n.js';
-import { ingestIntakeSources, extractIntakeContext } from '../lib/intake.js';
+import { ingestIntakeSources, extractIntakeContext, parseTicketSpec, prefetchIssueSource } from '../lib/intake.js';
 import { recordEvent } from '../lib/telemetry.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
 import { triagePullRequest, isBotOrSelfAuthor } from '../lib/triage.js';
@@ -57,7 +57,30 @@ export function newChange(requirement, opts = {}) {
 
   const fromFiles = normalizeMultiOpt(opts.fromFile, opts.file);
   const fromIssues = normalizeMultiOpt(opts.fromIssue, opts.ticket, opts.issue);
+  let prefetchedIssues = null;
+  let issueTitle = null;
+  if (!String(requirement || '').trim() && fromIssues.length > 0) {
+    try {
+      const prefetched = prefetchIssueSource(fromIssues[0], {
+        homeDir: opts.homeDir,
+        issueFetcher: opts.issueFetcher,
+        globalConfig: opts.globalConfig,
+        env: opts.env,
+        ghRunner: opts.ghRunner,
+        httpFetcher: opts.httpFetcher,
+      });
+      prefetchedIssues = { [fromIssues[0]]: prefetched.fetched };
+      if (prefetched.title) issueTitle = prefetched.title;
+    } catch {
+      // Intake ingestion will retry and record a deferred_to_skill marker if still unavailable.
+    }
+  }
+  const issueSpec = fromIssues.length > 0 ? parseTicketSpec(fromIssues[0]) : null;
+  const issueFallbackId = issueSpec
+    ? (issueSpec.issueNumber ? `issue-${issueSpec.issueNumber}` : (issueSpec.provider === 'jira' ? issueSpec.id : null))
+    : null;
   const effectiveReq = requirement
+    || issueTitle
     || (fromIssues.length > 0 ? fromIssues[0] : null)
     || (fromFiles.length > 0 ? path.basename(fromFiles[0], path.extname(fromFiles[0])) : null);
 
@@ -67,6 +90,8 @@ export function newChange(requirement, opts = {}) {
       hint: 'Run `asdlc new "<requirement>"` or provide `--from-file` / `--from-issue` / `--ticket`.',
     });
   }
+  // Surface the resolved requirement (e.g. issue title) to the standalone driver/planner.
+  opts.resolvedRequirement = effectiveReq;
 
   // Pre-validate intake files before scaffolding directories
   for (const f of fromFiles) {
@@ -79,7 +104,10 @@ export function newChange(requirement, opts = {}) {
     }
   }
 
-  const slug = deriveChangeSlug(effectiveReq, opts);
+  const slug = deriveChangeSlug(effectiveReq, {
+    ...opts,
+    ...(!opts.id && !String(requirement || '').trim() && issueFallbackId ? { fallbackId: issueFallbackId } : {}),
+  });
   const cdir = changeDir(repoRoot, slug);
   if (exists(cdir)) {
     const metaPath = path.join(cdir, '.openspec.yaml');
@@ -142,6 +170,7 @@ export function newChange(requirement, opts = {}) {
     env: opts.env,
     ghRunner: opts.ghRunner,
     httpFetcher: opts.httpFetcher,
+    prefetchedIssues,
   });
   const intakeCtx = extractIntakeContext(intakeIndex);
   const groundedReq = intakeCtx.summaryTerms
@@ -563,8 +592,9 @@ export function register(program) {
       }
 
       const repoRoot = resolveRepoRoot(opts);
-      const slug = newChange(requirement, { ...opts, standaloneDrive: true });
-      const effectiveRequirement = requirement || slug;
+      const runtimeOpts = { ...opts, standaloneDrive: true };
+      const slug = newChange(requirement, runtimeOpts);
+      const effectiveRequirement = requirement || runtimeOpts.resolvedRequirement || slug;
       const lintCode = await driveSpecAuthoring({ repoRoot, slug, requirement: effectiveRequirement, opts });
       process.exitCode = lintCode;
       if (lintCode === 0 && !opts.json) {

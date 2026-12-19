@@ -34,6 +34,12 @@ test('deriveChangeSlug: derives clean slug from natural language requirement', a
   assert.equal(deriveChangeSlug('i want to build redis caching', { id: 'custom-cache' }), 'custom-cache');
   assert.match(deriveChangeSlug('用户输入一个中国城市名系统返回天气'), /^change-[a-z0-9]+$/);
   assert.match(deriveChangeSlug('掼蛋同事版-项目总览与启动包'), /^change-[a-z0-9]+$/);
+  // Issue URLs/refs must never leak URL words into change IDs.
+  assert.equal(deriveChangeSlug('https://github.com/akjamie/guandan/issues/5'), 'issue-5');
+  assert.equal(deriveChangeSlug('akjamie/guandan#42'), 'issue-42');
+  assert.equal(deriveChangeSlug('#7'), 'issue-7');
+  assert.equal(deriveChangeSlug('[M2] 手牌运行时核心状态机', { fallbackId: 'issue-5' }), 'issue-5');
+  assert.equal(deriveChangeSlug('[M2] hand runtime core state machine', { fallbackId: 'issue-5' }), 'm2-hand-runtime-core-state');
 
   assert.equal(extractRequirementTerms('i want to build jwt authentication for payment api'), 'jwt authentication payment api');
 });

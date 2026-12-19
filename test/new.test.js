@@ -140,5 +140,62 @@ test('newChange: respects explicit --level override option', () => {
   assert.match(meta, /explicitly specified via --level L2/);
 });
 
+test('newChange: --from-issue URL derives change ID from fetched issue title and reuses intake snapshot', () => {
+  const repo = tmpRepo();
+  let fetchCalls = 0;
+  const issueUrl = 'https://github.com/akjamie/guandan/issues/5';
+  const opts = {
+    repoRoot: repo,
+    openspec: false,
+    fromIssue: [issueUrl],
+    ghRunner: () => {
+      fetchCalls += 1;
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          number: 5,
+          title: 'Add hand runtime state machine',
+          body: 'Implement deterministic hand state transitions.',
+          labels: [{ name: 'rules' }],
+          url: issueUrl,
+          comments: [],
+        }),
+      };
+    },
+  };
+  const slug = newChange(null, opts);
+  assert.equal(slug, 'hand-runtime-state-machine');
+  assert.equal(fetchCalls, 1, 'issue prefetch should be reused by intake ingestion');
+  assert.equal(opts.resolvedRequirement, 'Add hand runtime state machine');
+
+  const cdir = path.join(repo, 'openspec', 'changes', slug);
+  const meta = fs.readFileSync(path.join(cdir, '.openspec.yaml'), 'utf8');
+  assert.match(meta, /requirement: "Add hand runtime state machine/);
+  assert.doesNotMatch(meta, /requirement: "https:\/\/github/);
+  const index = fs.readFileSync(path.join(cdir, 'intake', 'index.yaml'), 'utf8');
+  assert.match(index, /title: Add hand runtime state machine/);
+  assert.ok(fs.existsSync(path.join(cdir, 'intake', 'issues', '5.md')));
+});
+
+test('newChange: CJK-only issue title falls back to stable issue reference instead of URL words', () => {
+  const repo = tmpRepo();
+  const issueUrl = 'https://github.com/akjamie/guandan/issues/5';
+  const slug = newChange(null, {
+    repoRoot: repo,
+    openspec: false,
+    fromIssue: [issueUrl],
+    issueFetcher: () => ({
+      provider: 'github',
+      status: 'fetched',
+      title: '[M2] 手牌运行时核心状态机（发牌、回合、出牌/过牌、接风、名次）',
+      content: '# [GH-5] [M2] 手牌运行时核心状态机\n\n## Description\n\nRequirement body',
+    }),
+  });
+  assert.equal(slug, 'issue-5');
+  const meta = fs.readFileSync(path.join(repo, 'openspec', 'changes', slug, '.openspec.yaml'), 'utf8');
+  assert.match(meta, /requirement: "\[M2\] 手牌运行时核心状态机/);
+  assert.doesNotMatch(meta, /https-github-com/);
+});
+
 
 

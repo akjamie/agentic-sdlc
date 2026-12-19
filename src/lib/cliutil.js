@@ -29,6 +29,16 @@ export function deriveChangeSlug(input, opts = {}) {
   const text = String(input ?? '').trim();
   if (!text) return 'change';
 
+  const fallbackId = opts.fallbackId ? toChangeSlug(opts.fallbackId) : '';
+  // Never derive a slug from raw issue URLs or refs; use the issue title (when
+  // prefetched) or a stable issue-number fallback instead.
+  const ghIssueUrl = text.match(/^https?:\/\/(?:[^/]+)\/([^/]+\/[^/]+)\/issues\/(\d+)(?:[/?#].*)?$/i);
+  if (ghIssueUrl) return fallbackId || `issue-${ghIssueUrl[2]}`;
+  const ghRepoIssue = text.match(/^([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+)#(\d+)$/);
+  if (ghRepoIssue) return fallbackId || `issue-${ghRepoIssue[2]}`;
+  const ghShortIssue = text.match(/^(?:#|GH-)(\d+)$/i);
+  if (ghShortIssue) return fallbackId || `issue-${ghShortIssue[1]}`;
+
   // If already a short alphanumeric ID or slug (e.g. TECH-1234 or rate-limiting) without spaces
   if (!text.includes(' ') && text.length <= 40 && /^[a-zA-Z0-9_-]+$/.test(text)) {
     return toChangeSlug(text);
@@ -57,9 +67,13 @@ export function deriveChangeSlug(input, opts = {}) {
   const words = [...new Set(asciiWords)].slice(0, 5);
 
   const keywords = words.join('-').replace(/^-+|-+$/g, '');
+  // A CJK-only issue title with a short tag like "[M2]" is not a useful slug;
+  // prefer the stable issue reference fallback when one is supplied.
+  const hasDescriptiveKeywords = keywords.replace(/[^a-z0-9]/g, '').length >= 3;
   if (ticket && keywords) return `${ticket}-${keywords}`.slice(0, 40).replace(/-+$/, '');
   if (ticket) return ticket;
-  if (keywords) return keywords.slice(0, 40).replace(/-+$/, '');
+  if (keywords && (!fallbackId || hasDescriptiveKeywords)) return keywords.slice(0, 40).replace(/-+$/, '');
+  if (fallbackId) return fallbackId.slice(0, 40).replace(/-+$/, '');
   const fallback = toChangeSlug(text).slice(0, 40).replace(/^-+|-+$/g, '');
   if (fallback) return fallback;
 
