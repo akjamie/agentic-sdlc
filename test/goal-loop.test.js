@@ -413,6 +413,7 @@ test('goal mode pauses immediately when integration retries are exhausted and sk
     gitExec(['commit', '-m', 'test: independent tasks fixture'], dir);
     let t1Calls = 0;
     let t2Calls = 0;
+    const retryContexts = [];
     const res = await runChangeDag('goal-int-exhausted', {
       repoRoot: dir,
       baseRef: 'main',
@@ -421,12 +422,13 @@ test('goal mode pauses immediately when integration retries are exhausted and sk
       inPlace: true,
       integrationTestEvery: 1,
       testCommandOverride: `${JSON.stringify(process.execPath)} -e "console.error('int fail'); process.exit(1)"`,
-      executor: async ({ task, worktreePath }) => {
+      executor: async ({ task, worktreePath, retryContext }) => {
         if (task.id === 'T2') {
           t2Calls += 1;
           return { blocked: true, reason: 'should_not_run' };
         }
         t1Calls += 1;
+        retryContexts.push(retryContext || null);
         fs.writeFileSync(path.join(worktreePath, 'src', 'helper.js'), `export const helper = ${t1Calls};\n`, 'utf8');
         gitExec(['add', 'src/helper.js'], worktreePath);
         gitExec(['commit', '-m', `feat(T1): helper attempt ${t1Calls}`], worktreePath);
@@ -435,10 +437,31 @@ test('goal mode pauses immediately when integration retries are exhausted and sk
     });
     assert.equal(t1Calls, 2, 'T1 should get its bounded integration retry');
     assert.equal(t2Calls, 0, 'ready T2 must not start after T1 integration retries are exhausted');
+    assert.equal(retryContexts.length, 2);
+    assert.equal(retryContexts[0], null, 'first attempt has no prior failure context');
+    const retryCtx = retryContexts[1];
+    assert.ok(retryCtx, 'second attempt must receive integration failure context');
+    assert.equal(retryCtx.reason, 'integration_test_failed:exit_1');
+    assert.equal(retryCtx.exitCode, 1);
+    assert.match(retryCtx.outputTail, /int fail/);
+    assert.match(String(retryCtx.logPath), /integration-T1-a1\.log$/);
+    assert.ok(fs.existsSync(path.join(dir, retryCtx.logPath)), 'integration failure log must be persisted');
+    assert.match(fs.readFileSync(path.join(dir, retryCtx.logPath), 'utf8'), /int fail/);
     assert.equal(res.status, 'paused');
     assert.match(res.pausedReason, /^goal_retry_failed:T1:max_iterations_exhausted:2 \(integration_test_failed:exit_1\)$/);
     assert.equal(res.state.tasks.T1.status, 'blocked');
     assert.equal(res.state.tasks.T2.status, 'pending');
+    const events = fs.readFileSync(path.join(dir, '.sdd', 'changes', 'goal-int-exhausted', 'runner-events.jsonl'), 'utf8')
+      .split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+    assert.equal(
+      events.some((e) => e.type === 'merged' && e.taskId === 'T1'),
+      false,
+      'a task must not be recorded as merged until its integration test passes',
+    );
+    assert.ok(
+      events.some((e) => e.type === 'task.interrupted' && e.taskId === 'T1' && /integration-T1-a1\.log$/.test(String(e.payload?.integrationLog || ''))),
+      'integration failure details must be recorded in the ledger for resume context',
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

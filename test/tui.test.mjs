@@ -250,6 +250,43 @@ test('createApplyTui drops running count when a task is interrupted', () => {
   assert.match(out, /Overall \(demo\).*2\/4 \(50%\).*1 running · 1 retryable · 0 pending/);
 });
 
+test('createApplyTui handles integration failure retry and final blocked output', () => {
+  const stream = makeBufferStream(false);
+  const tui = createApplyTui({
+    slug: 'demo',
+    level: 'L1',
+    runnerMode: 'goal',
+    harness: 'opencode',
+    model: 'm1',
+    stream,
+  });
+  tui.handleProgress({ type: 'log_path', taskId: 'T1', title: 'Task One', ac: ['AC1'], logPath: '.sdd/T1-a2.log' });
+  tui.handleEvent({
+    type: 'task.interrupted',
+    taskId: 'T1',
+    payload: {
+      reason: 'integration_test_failed:exit_1',
+      exitCode: 1,
+      retryAttempt: 2,
+      maxAttempts: 2,
+      integrationLog: '.sdd/integration-T1-a1.log',
+    },
+  });
+  tui.handleEvent({
+    type: 'blocked',
+    taskId: 'T1',
+    payload: {
+      reason: 'max_iterations_exhausted:2 (integration_test_failed:exit_1)',
+      integrationLog: '.sdd/integration-T1-a2.log',
+    },
+  });
+  const out = stream.text();
+  assert.match(out, /↻ .*\[T1\].*integration test failed \(exit 1\) · retry 2\/2/);
+  assert.match(out, /failed after 2 attempt\(s\) · integration test failed \(exit 1\)/);
+  assert.match(out, /integration log: \.sdd\/integration-T1-a2\.log/);
+  assert.doesNotMatch(out, /✓.*\[T1\]/);
+});
+
 test('createApplyTui renders live Overall parent panel in TTY mode with updating counts', () => {
   const stream = makeBufferStream(true);
   const tasksDoc = {

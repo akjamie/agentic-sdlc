@@ -10,6 +10,7 @@ import { resolveHarnessConfig, validateHarness } from '../src/lib/config.js';
 import {
   getHarnessAdapter,
   invokeHarness,
+  buildTaskPrompt,
   createHarnessExecutor,
   invokeReviewSession,
   parseReviewVerdict,
@@ -178,8 +179,26 @@ test('Harness Invocation: idle watchdog fails silently hung harness with HARNESS
   }
 });
 
-test('Harness Executor: silent harness maps idle watchdog to stalled block reason', async () => {
-  const tmp = makeTmpDir('asdlc-exec-stall-');
+test('buildTaskPrompt: injects previous integration failure context for retry', () => {
+  const prompt = buildTaskPrompt({
+    slug: 'demo',
+    task: { id: 'T1', title: 'Task 1', ac: ['AC1'], scope: ['src/a.js'] },
+    worktreePath: '/tmp/wt',
+    retryContext: {
+      reason: 'integration_test_failed:exit_1',
+      exitCode: 1,
+      command: 'npm test',
+      report: { format: 'tap', total: 2, failures: 1, errors: 0 },
+      outputTail: 'not ok 1 - hint budget\nAssertionError: expected 51 to be <= 50',
+    },
+  });
+  assert.match(prompt, /Previous attempt failed integration verification:/);
+  assert.match(prompt, /integration_test_failed:exit_1/);
+  assert.match(prompt, /not ok 1 - hint budget/);
+  assert.match(prompt, /Do NOT weaken\/delete tests/);
+});
+
+test('Harness Executor: silent harness maps idle watchdog to stalled block reason', async () => {  const tmp = makeTmpDir('asdlc-exec-stall-');
   try {
     const silentAdapter = {
       id: 'mock-silent-exec',

@@ -90,8 +90,16 @@ export function humanizeReason(reason = '') {
     const why = sep >= 0 ? rest.slice(sep + 1) : 'blocked';
     return `${taskId} failed after retry (${why}) — paused`;
   }
-  if (r.startsWith('goal_rounds_exhausted:')) {
+  if (r === 'goal_rounds_exhausted' || r.startsWith('goal_rounds_exhausted:')) {
     return `goal retry rounds exhausted (${r.slice('goal_rounds_exhausted:'.length)}) — paused`;
+  }
+  if (r.startsWith('integration_test_failed:')) {
+    return `integration test failed (exit ${r.slice('integration_test_failed:exit_'.length) || 'unknown'})`;
+  }
+  const maxIter = r.match(/^max_iterations_exhausted:(\d+)(?:\s*\((.*)\))?$/);
+  if (maxIter) {
+    const inner = maxIter[2] ? ` · ${humanizeReason(maxIter[2])}` : '';
+    return `failed after ${maxIter[1]} attempt(s)${inner}`;
   }
   if (r === 'aborted') {
     return 'interrupted by user (will auto-retry on resume)';
@@ -466,6 +474,14 @@ export function createApplyTui({
       stopTicker();
       const rawReason = ev.payload?.reason || 'aborted';
       if (taskId) statusByTask.set(taskId, isRetryableBlockReason(rawReason) ? 'retryable' : 'pending');
+      if (!isQuiet && String(rawReason).startsWith('integration_test_failed')) {
+        const exitCode = ev.payload?.exitCode ?? String(rawReason).split('exit_')[1] ?? '?';
+        const retry = ev.payload?.retryAttempt && ev.payload?.maxAttempts
+          ? ` · retry ${ev.payload.retryAttempt}/${ev.payload.maxAttempts}`
+          : '';
+        const log = ev.payload?.integrationLog ? ` ${c.dim(`· ${ev.payload.integrationLog}`)}` : '';
+        writeLine(`  ${c.yellow('↻')} ${c.bold(`[${taskId}]`)} integration test failed (exit ${exitCode})${retry}${log}`);
+      }
       if (c.isTTY && panelEnabled) renderPanel();
       return;
     }
@@ -512,6 +528,10 @@ export function createApplyTui({
       writeLine(`${prefix}${icon} ${reason}${dirtyHint}`);
       if (rt?.logPath && !isVerbose) {
         writeLine(`    ${c.dim(`log: ${rt.logPath}`)}`);
+      }
+      const integrationLog = ev.payload?.integrationLog;
+      if (integrationLog && !isVerbose) {
+        writeLine(`    ${c.dim(`integration log: ${integrationLog}`)}`);
       }
       if (c.isTTY && panelEnabled) renderPanel();
       return;

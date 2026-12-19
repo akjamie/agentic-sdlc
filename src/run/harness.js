@@ -504,7 +504,7 @@ export async function invokeHarness({
   };
 }
 
-export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], dependencySummary = [] }) {
+export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], dependencySummary = [], retryContext = null }) {
   const lines = [
     `You are executing task ${task.id} for OpenSpec change '${slug}' inside isolated worktree: ${worktreePath}.`,
     `Title: ${task.title}`,
@@ -519,6 +519,19 @@ export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], depe
   if (dependencySummary.length > 0) {
     lines.push('', 'Completed Dependencies:');
     for (const d of dependencySummary) lines.push(`- ${d}`);
+  }
+  if (retryContext && retryContext.reason) {
+    lines.push('', 'Previous attempt failed integration verification:');
+    lines.push(`- reason: ${retryContext.reason}`);
+    if (retryContext.exitCode !== null && retryContext.exitCode !== undefined) {
+      lines.push(`- exit code: ${retryContext.exitCode}`);
+    }
+    if (retryContext.command) lines.push(`- command: ${retryContext.command}`);
+    if (retryContext.report) lines.push(`- report: ${JSON.stringify(retryContext.report)}`);
+    if (retryContext.outputTail) {
+      lines.push('', 'Failure output (tail):', '```', String(retryContext.outputTail), '```');
+    }
+    lines.push('', 'Diagnose and fix the root cause from this failure output. Do NOT weaken/delete tests or edit locked spec files.');
   }
 
   lines.push(
@@ -566,12 +579,15 @@ export function createHarnessExecutor({
     env,
     signal,
     timeoutMs: taskTimeoutMsArg = null,
+    attempt = 1,
+    retryContext = null,
   }) => {
     const effectiveRunId = activeRunId || runId || 'run';
     const pol = loadPolicy(repoRoot, { baseRef });
     const autoApprove = allowAutoApprove ?? (pol?.runner?.allow_auto_approve !== false);
-    const logPath = path.join(sddRunDir(repoRoot, slug, effectiveRunId), `${task.id}.log`);
-    const prompt = buildTaskPrompt({ slug, task, worktreePath, specSlice, dependencySummary });
+    const attemptSuffix = Number(attempt) > 1 ? `-a${Number(attempt)}` : '';
+    const logPath = path.join(sddRunDir(repoRoot, slug, effectiveRunId), `${task.id}${attemptSuffix}.log`);
+    const prompt = buildTaskPrompt({ slug, task, worktreePath, specSlice, dependencySummary, retryContext });
 
     const emitProg = (ev) => {
       if (typeof onProgress === 'function') {
