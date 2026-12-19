@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Option } from 'commander';
@@ -32,6 +33,72 @@ import { parseTaskItems } from '../lib/tdd.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
 import { createPR, stageImplementationChanges } from './pr.js';
 import { runVerify } from './verify.js';
+
+function changeMetadataPaths(slug) {
+  return [
+    `openspec/changes/${slug}/.openspec.yaml`,
+    `openspec/changes/${slug}/tasks.md`,
+    `openspec/changes/${slug}/risk-assessment.yaml`,
+    `openspec/changes/${slug}/risk-history.jsonl`,
+  ];
+}
+
+/**
+ * Commit generated change metadata on the integration branch BEFORE the
+ * independent review runs. Review credentials bind the exact integration HEAD;
+ * leaving metadata (tasks checklist, .openspec.yaml, risk ledger) dirty until
+ * auto-PR causes a post-review metadata commit and a permanently stale
+ * review credential.
+ *
+ * Works in-place when the integration branch is already checked out; otherwise
+ * uses a short-lived worktree so the user's current branch is untouched.
+ */
+export function syncChangeMetadataBeforeReview({ repoRoot, slug, integrationBranch }) {
+  if (!integrationBranch) return null;
+  const rels = changeMetadataPaths(slug).filter((rel) => exists(path.join(repoRoot, rel)));
+  if (rels.length === 0) return null;
+
+  const commitMetadata = (treePath) => {
+    let changed = false;
+    if (path.resolve(treePath) !== path.resolve(repoRoot)) {
+      for (const rel of rels) {
+        const src = path.join(repoRoot, rel);
+        const dest = path.join(treePath, rel);
+        const buf = fs.readFileSync(src);
+        if (exists(dest) && Buffer.compare(fs.readFileSync(dest), buf) === 0) continue;
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, buf);
+        changed = true;
+      }
+      if (!changed) return null;
+    }
+    git(['add', '--', ...rels], treePath, { allowFail: true });
+    const staged = (git(['diff', '--cached', '--name-only'], treePath, { allowFail: true }) || '').trim();
+    if (!staged) return null;
+    git(['commit', '-m', `chore(${slug}): sync change metadata before review`], treePath, { allowFail: true });
+    return (git(['rev-parse', 'HEAD'], treePath, { allowFail: true }) || '').trim() || null;
+  };
+
+  const currentBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+  if (currentBranch === integrationBranch) {
+    return commitMetadata(repoRoot);
+  }
+
+  const tmpWt = path.join(repoRoot, '.asdlc', 'worktrees', slug, `meta-sync-${process.pid}-${Date.now()}`);
+  const added = git(['worktree', 'add', tmpWt, integrationBranch], repoRoot, { allowFail: true });
+  if (added === null || !exists(tmpWt)) {
+    fail(`Failed to prepare integration branch '${integrationBranch}' for change metadata sync`, {
+      code: 'META_SYNC_WORKTREE_FAILED',
+      hint: 'Ensure no other worktree is holding the integration branch, then retry `asdlc go`.',
+    });
+  }
+  try {
+    return commitMetadata(tmpWt);
+  } finally {
+    git(['worktree', 'remove', '--force', tmpWt], repoRoot, { allowFail: true });
+    try { fs.rmSync(tmpWt, { recursive: true, force: true }); } catch { /* ignore cleanup */ }
+  }
+}
 
 function loadPrCommitMessages(repoRoot, branch, emitWarn) {
   let raw = git(['log', `${branch}..HEAD`, '--format=%B'], repoRoot, { allowFail: true });
@@ -823,12 +890,12 @@ export async function runV2ApplyPipeline({
     }
 
     if (res.status === 'completed' && !ac.signal.aborted) {
-      if (opts.inPlace && res.integrationBranch) {
-        const metaChanges = git(['status', '--porcelain', `openspec/changes/${slug}`], repoRoot, { allowFail: true }) || '';
-        if (metaChanges.trim()) {
-          git(['add', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
-          git(['commit', '-m', `chore(${slug}): sync tasks checklist and change metadata`], repoRoot, { allowFail: true });
-        }
+      if (res.integrationBranch) {
+        syncChangeMetadataBeforeReview({
+          repoRoot,
+          slug,
+          integrationBranch: res.integrationBranch,
+        });
       }
       if (!opts.json) {
         tui.printReviewStart(hCfg.reviewHarness, hCfg.reviewModel);
