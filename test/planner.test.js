@@ -48,9 +48,64 @@ test('driveSpecAuthoring: applies bounded idle stall timeout to planning harness
         repoRoot: repo,
         slug,
         requirement: 'build planner demo module',
-        opts: { adapterOverride: slowAdapter, planStallTimeoutMs: 400 },
+        opts: { adapterOverride: slowAdapter, planStallTimeoutMs: 400, planStallRetries: 0 },
       }),
       (err) => err?.code === 'HARNESS_STALLED',
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('driveSpecAuthoring: retries a stalled planning harness once with a fresh session', async () => {
+  const repo = tmpRepo();
+  try {
+    const slug = newChange('build planner demo module', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'plan-stall-retry',
+      standaloneDrive: true,
+    });
+    const SCRIPT = `
+const fs = require('fs'); const path = require('path');
+const cwd = process.cwd();
+const marker = path.join(cwd, '.stall-once-marker');
+const cdir = path.join(cwd, 'openspec', 'changes', 'plan-stall-retry');
+if (!fs.existsSync(marker)) {
+  fs.writeFileSync(marker, '1');
+  setTimeout(() => console.log(JSON.stringify({ ok: true })), 5000);
+} else {
+  fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+  fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\\n\\n## Impact\\n\\n\`\`\`yaml\\npaths:\\n  - src/planner-demo/**\\n  - test/planner-demo/**\\n\`\`\`\\n');
+  fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\\nImplements the planner demo capability end-to-end with full test coverage.\\n## ADDED Requirements\\n### Requirement: Demo capability\\nThe system SHALL demo.\\n#### Scenario: S\\n- **GIVEN** x\\n- **WHEN** y\\n- **THEN** z\\n- [ ] AC1: works (test: test/planner-demo/app.test.js)\\n## Test Strategy\\nUnit\\n');
+  fs.writeFileSync(path.join(cdir, 'clarifications.md'), '# Clarifications\\n\\n## Open questions\\n<!-- none -->\\n');
+  console.log(JSON.stringify({ ok: true, sessionId: 'retry-ok', result: 'recovered' }));
+}
+`;
+    const retryAdapter = {
+      id: 'mock-stall-retry',
+      command: process.execPath,
+      useStdin: true,
+      probeArgs: ['-e', 'console.log("fake-stall-retry 1.0.0")'],
+      buildArgs: () => ['-e', SCRIPT],
+      parseOutput: parseJsonOutput,
+    };
+    const lintCode = await driveSpecAuthoring({
+      repoRoot: repo,
+      slug,
+      requirement: 'build planner demo module',
+      opts: {
+        adapterOverride: retryAdapter,
+        planStallTimeoutMs: 400,
+        planStallRetries: 1,
+        planStallRetryDelayMs: 10,
+      },
+    });
+    assert.equal(lintCode, 0, 'retry after transient stall should converge and lint clean');
+    assert.ok(fs.existsSync(path.join(repo, 'openspec', 'changes', slug, 'proposal.md')));
+    assert.ok(
+      fs.existsSync(path.join(repo, '.sdd', 'changes', slug, 'runs', 'plan', 'round-1.attempt-1.log')),
+      'stalled attempt log should be preserved',
     );
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });

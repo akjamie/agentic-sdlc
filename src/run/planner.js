@@ -227,6 +227,14 @@ function resolvePlanStallTimeoutMs(opts = {}, pol = null) {
   return Number.isFinite(ms) && ms > 0 ? ms : 180000;
 }
 
+function resolvePlanStallRetries(opts = {}, pol = null) {
+  const configured = opts.planStallRetries ?? pol?.runner?.plan_stall_retries;
+  if (configured === undefined || configured === null) return 1;
+  const n = Number(configured);
+  if (!Number.isFinite(n) || n < 0) return 1;
+  return Math.min(3, Math.floor(n));
+}
+
 async function invokePlanningHarness({ opts = {}, args, onInterrupt = null }) {
   if (opts.signal) return invokeHarness({ ...args, signal: opts.signal });
   const ac = new AbortController();
@@ -253,6 +261,34 @@ async function invokePlanningHarness({ opts = {}, args, onInterrupt = null }) {
   } finally {
     process.removeListener('SIGINT', onSignal);
     process.removeListener('SIGTERM', onSignal);
+  }
+}
+
+/**
+ * Retry a stalled planning harness with a fresh process/session. OpenCode's
+ * model stream can occasionally hang without an error; a fresh request usually
+ * recovers instead of failing the whole change. Interrupts are never retried.
+ */
+async function invokePlanningHarnessWithRetry({ opts = {}, pol = null, args, onInterrupt = null, onRetry = null }) {
+  const maxRetries = resolvePlanStallRetries(opts, pol);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await invokePlanningHarness({ opts, args, onInterrupt });
+    } catch (err) {
+      if (err?.code !== 'HARNESS_STALLED' || attempt > maxRetries) throw err;
+      log.warn(`[standalone] planning harness '${args.harness}' made no progress for ${args.idleTimeoutMs}ms (attempt ${attempt}/${maxRetries + 1}); retrying with a fresh session...`);
+      if (args.logPath) {
+        const archived = args.logPath.replace(/\.log$/i, `.attempt-${attempt}.log`);
+        try {
+          if (fs.existsSync(args.logPath)) fs.renameSync(args.logPath, archived);
+        } catch { /* ignore log archive errors */ }
+      }
+      if (typeof onRetry === 'function') {
+        try { onRetry(attempt, err); } catch { /* ignore UI progress errors */ }
+      }
+      const delayMs = Number(opts.planStallRetryDelayMs);
+      await new Promise((resolve) => setTimeout(resolve, Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 500));
+    }
   }
 }
 
@@ -367,8 +403,9 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
     }, 2000);
     monitor.unref?.();
     try {
-      const invocation = await invokePlanningHarness({
+      const invocation = await invokePlanningHarnessWithRetry({
         opts,
+        pol,
         args: {
           harness: hCfg.harness,
           role: 'impl',
@@ -386,6 +423,13 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
         onInterrupt: () => {
           roundAborted = true;
           if (!opts.json) tui.stop();
+        },
+        onRetry: () => {
+          lastActivityAt = Date.now();
+          if (!opts.json) {
+            const totalSec = Math.round((Date.now() - startedAt) / 1000);
+            tui.handleIdle(0, totalSec, Math.round(planStallTimeoutMs / 1000));
+          }
         },
       });
       if (invocation?.aborted) roundAborted = true;
@@ -496,8 +540,9 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
       `- Do NOT modify or auto-settle \`[OPEN]\` questions in \`clarifications.md\`.`,
     ].join('\n');
 
-    const repairInvocation = await invokePlanningHarness({
+    const repairInvocation = await invokePlanningHarnessWithRetry({
       opts,
+      pol,
       args: {
         harness: hCfg.harness,
         role: 'impl',
