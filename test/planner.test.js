@@ -360,6 +360,49 @@ test('runLint: validates ## Impact envelope at spec stage even when tasks.yaml d
   }
 });
 
+test('runLint warns when tasks.yaml exceeds the task count soft limit without failing', () => {
+  const repo = tmpRepo();
+  try {
+    const captureLintJson = (s) => {
+      let out = '';
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (chunk) => { out += String(chunk); return true; };
+      try {
+        const code = runLint(s, { repoRoot: repo, json: true });
+        return { code, payload: JSON.parse(out) };
+      } finally {
+        process.stdout.write = origWrite;
+      }
+    };
+
+    const slug = newChange('many tasks warning', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'task-warn',
+      standaloneDrive: true,
+    });
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, 'clarifications.md'), '# Clarifications\n\n## Settled decisions\n- ok\n\n## Open questions\n<!-- none -->\n');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n\n## Impact\n\n```yaml\npaths:\n  - src/planner-demo/**\n  - test/planner-demo/**\n```\n');
+    const requirements = Array.from({ length: 16 }, (_, i) => `### Requirement: R${i + 1}\nThe system SHALL handle capability ${i + 1}.\n#### Scenario: S${i + 1}\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC${i + 1}: works (test: test/planner-demo/app.test.js)`).join('\n');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), `## Purpose\nValidates task-count warning for many tasks in a single change.\n## ADDED Requirements\n${requirements}\n## Test Strategy\nUnit\n`);
+
+    const sddDir = path.join(repo, '.sdd', 'changes', slug);
+    fs.mkdirSync(sddDir, { recursive: true });
+    const taskLines = Array.from({ length: 16 }, (_, i) => `  - id: T${i + 1}\n    title: Task ${i + 1}\n    ac: [AC${i + 1}]\n    scope: [src/planner-demo/**]`).join('\n');
+    fs.writeFileSync(path.join(sddDir, 'tasks.yaml'), `version: 1\ntasks:\n${taskLines}\n`);
+
+    const res = captureLintJson(slug);
+    assert.equal(res.code, 0, `task count warning must not fail lint: ${JSON.stringify(res.payload.results.filter((r) => r.status === 'fail'))}`);
+    const warnRow = res.payload.results.find((r) => r.name === 'task count');
+    assert.ok(warnRow && warnRow.status === 'warn', 'expected task count warning');
+    assert.match(warnRow.detail, /16 task\(s\)/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('classifyApplyRoute: routes V1 vs V2 cleanly across Impact and explicitV2 combinations', () => {
   assert.equal(classifyApplyRoute({ proposalText: '## Why\nLegacy', hasTasksYaml: false, explicitV2: false }).route, 'guard');
   assert.equal(classifyApplyRoute({ proposalText: '## Impact\n- src/a.js', hasTasksYaml: false, explicitV2: false }).route, 'guard');

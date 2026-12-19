@@ -21,6 +21,8 @@ import {
 //   - required artifacts (explore.md + proposal.md + >=1 spec delta)
 //   - the review record (review.md) exists, verdict APPROVE, no blocking findings
 //   - BDD + Acceptance-Criteria quality
+export const TASK_COUNT_WARN_THRESHOLD = 15;
+
 export function verdictOf(text) {
   const s = String(text ?? '');
   const fm = s.match(/^---\r?\n([\s\S]*?)\r?\n---/);
@@ -278,7 +280,11 @@ export function runLint(changeId, opts = {}) {
           specAcs,
           impactPaths: impact.found && !impact.error ? impact.paths : [],
         });
-        add('tasks.yaml DAG', dagCheck.ok ? 'pass' : 'fail', dagCheck.ok ? `${parsedTasks.doc.tasks.length} task(s)` : dagCheck.errors.join('; '));
+        const taskCount = parsedTasks.doc.tasks.length;
+        add('tasks.yaml DAG', dagCheck.ok ? 'pass' : 'fail', dagCheck.ok ? `${taskCount} task(s)` : dagCheck.errors.join('; '));
+        if (taskCount > TASK_COUNT_WARN_THRESHOLD) {
+          add('task count', 'warn', `${taskCount} task(s) exceeds soft limit ${TASK_COUNT_WARN_THRESHOLD}; consider splitting the change into smaller scopes`);
+        }
       }
     }
   } else if (impact.sectionFound) {
