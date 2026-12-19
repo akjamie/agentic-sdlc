@@ -26,6 +26,37 @@ function tmpRepo() {
   return repo;
 }
 
+test('driveSpecAuthoring: applies bounded idle stall timeout to planning harness', async () => {
+  const repo = tmpRepo();
+  try {
+    const slug = newChange('build planner demo module', {
+      repoRoot: repo,
+      openspec: false,
+      id: 'plan-stall',
+      standaloneDrive: true,
+    });
+    const slowAdapter = {
+      id: 'mock-stall',
+      command: process.execPath,
+      useStdin: true,
+      probeArgs: ['-e', 'console.log("fake-stall 1.0.0")'],
+      buildArgs: () => ['-e', 'setTimeout(() => console.log(JSON.stringify({ ok: true })), 5000)'],
+      parseOutput: parseJsonOutput,
+    };
+    await assert.rejects(
+      () => driveSpecAuthoring({
+        repoRoot: repo,
+        slug,
+        requirement: 'build planner demo module',
+        opts: { adapterOverride: slowAdapter, planStallTimeoutMs: 400 },
+      }),
+      (err) => err?.code === 'HARNESS_STALLED',
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 // Node -e script that behaves like a planning harness across two invocations:
 // round 1 raises an [OPEN] clarification; round 2 finalizes all spec artifacts.
 const FAKE_SCRIPT = `

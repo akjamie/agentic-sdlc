@@ -221,6 +221,41 @@ function askViaStdin(questions) {
   return ask(0).then(() => { rl.close(); return answers; });
 }
 
+function resolvePlanStallTimeoutMs(opts = {}, pol = null) {
+  const configured = opts.planStallTimeoutMs ?? pol?.runner?.plan_stall_timeout_ms;
+  const ms = Number(configured);
+  return Number.isFinite(ms) && ms > 0 ? ms : 180000;
+}
+
+async function invokePlanningHarness({ opts = {}, args, onInterrupt = null }) {
+  if (opts.signal) return invokeHarness({ ...args, signal: opts.signal });
+  const ac = new AbortController();
+  let interrupted = false;
+  const onSignal = () => {
+    interrupted = true;
+    if (typeof onInterrupt === 'function') {
+      try { onInterrupt(); } catch { /* ignore UI cleanup errors */ }
+    }
+    log.warn(`[standalone] interrupt received — stopping '${args.harness}' child process...`);
+    ac.abort();
+  };
+  // `once` listeners restore Node's default hard-exit behavior for a second Ctrl+C.
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  try {
+    const result = await invokeHarness({ ...args, signal: ac.signal });
+    return interrupted ? { aborted: true } : result;
+  } catch (err) {
+    if (interrupted || ac.signal.aborted || err?.code === 'ABORTED') {
+      return { aborted: true };
+    }
+    throw err;
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+  }
+}
+
 /**
  * Standalone (no IDE agent) `asdlc new` driver:
  * scaffold is done by `newChange`; this drives the configured planning harness to author
@@ -258,6 +293,7 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
     : '';
   const designSeeded = exists(path.join(cdir, 'design.md'));
   const planTimeoutMs = Number(opts.planTimeoutMs) || 600000;
+  const planStallTimeoutMs = resolvePlanStallTimeoutMs(opts, pol);
   const idleHeartbeatMs = Number(opts.heartbeatMs) || 30000;
 
   const snapshotChangeFiles = () => {
@@ -304,8 +340,10 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
     const startedAt = Date.now();
     let lastActivityAt = startedAt;
     let prevSnap = snapshotChangeFiles();
+    let roundAborted = false;
 
     const monitor = setInterval(() => {
+      if (roundAborted) return;
       const now = Date.now();
       const curSnap = snapshotChangeFiles();
       for (const [rel, info] of curSnap.entries()) {
@@ -324,27 +362,40 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
       if (idleMs >= idleHeartbeatMs && !opts.json) {
         const idleSec = Math.round(idleMs / 1000);
         const totalSec = Math.round((now - startedAt) / 1000);
-        tui.handleIdle(idleSec, totalSec);
+        tui.handleIdle(idleSec, totalSec, Math.round(planStallTimeoutMs / 1000));
       }
     }, 2000);
     monitor.unref?.();
     try {
-      await invokeHarness({
-        harness: hCfg.harness,
-        role: 'impl',
-        model: hCfg.implModel,
-        prompt,
-        cwd: repoRoot,
-        timeoutMs: planTimeoutMs,
-        allowAutoApprove,
-        logPath: roundLogPath,
-        adapterOverride: opts.adapterOverride,
-        onStdout: () => { lastActivityAt = Date.now(); },
-        onStderr: () => { lastActivityAt = Date.now(); },
+      const invocation = await invokePlanningHarness({
+        opts,
+        args: {
+          harness: hCfg.harness,
+          role: 'impl',
+          model: hCfg.implModel,
+          prompt,
+          cwd: repoRoot,
+          timeoutMs: planTimeoutMs,
+          idleTimeoutMs: planStallTimeoutMs,
+          allowAutoApprove,
+          logPath: roundLogPath,
+          adapterOverride: opts.adapterOverride,
+          onStdout: () => { lastActivityAt = Date.now(); },
+          onStderr: () => { lastActivityAt = Date.now(); },
+        },
+        onInterrupt: () => {
+          roundAborted = true;
+          if (!opts.json) tui.stop();
+        },
       });
+      if (invocation?.aborted) roundAborted = true;
     } finally {
       clearInterval(monitor);
       if (!opts.json) tui.stop();
+    }
+    if (roundAborted) {
+      if (!opts.json) log.warn('[standalone] spec authoring aborted by interrupt.');
+      return 130;
     }
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
     if (!opts.json) {
@@ -419,6 +470,7 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
   const allowAutoApprove = pol?.runner?.allow_auto_approve !== false;
   const maxRepairRounds = Math.max(1, Number(opts.lintRepairRounds ?? 2));
   const planTimeoutMs = Number(opts.planTimeoutMs) || 600000;
+  const planStallTimeoutMs = resolvePlanStallTimeoutMs(opts, pol);
   let currentResults = [...initialResults];
   let lintCode = currentResults.some((r) => r.status === 'fail') ? 1 : 0;
   let repairedAny = false;
@@ -444,17 +496,25 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
       `- Do NOT modify or auto-settle \`[OPEN]\` questions in \`clarifications.md\`.`,
     ].join('\n');
 
-    await invokeHarness({
-      harness: hCfg.harness,
-      role: 'impl',
-      model: hCfg.implModel,
-      prompt,
-      cwd: repoRoot,
-      timeoutMs: planTimeoutMs,
-      logPath: repairLogPath,
-      allowAutoApprove,
-      adapterOverride: opts.adapterOverride,
+    const repairInvocation = await invokePlanningHarness({
+      opts,
+      args: {
+        harness: hCfg.harness,
+        role: 'impl',
+        model: hCfg.implModel,
+        prompt,
+        cwd: repoRoot,
+        timeoutMs: planTimeoutMs,
+        idleTimeoutMs: planStallTimeoutMs,
+        logPath: repairLogPath,
+        allowAutoApprove,
+        adapterOverride: opts.adapterOverride,
+      },
     });
+    if (repairInvocation?.aborted) {
+      if (!opts.json) log.warn('[standalone] lint auto-repair aborted by interrupt.');
+      return 130;
+    }
 
     const native = generateTasksFromSpecs(repoRoot, slug, { force: true });
     if (native.generated && !opts.json) log.ok(`refreshed native tasks.md (${native.taskCount} TDD task(s))`);

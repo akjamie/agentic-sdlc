@@ -637,6 +637,7 @@ export function createPlanTui({
   let ticker = null;
   let activeLabel = '';
   let activeStartedAt = 0;
+  let activeLogPath = '';
   let lastIdleLogged = 0;
 
   const clearSpinner = () => {
@@ -695,6 +696,7 @@ export function createPlanTui({
   const startRound = (round, maxRounds, logPath) => {
     if (isQuiet) return;
     lastIdleLogged = 0;
+    activeLogPath = logPath || '';
     writeLine('');
     writeLine(`${c.cyan('▸')} ${c.bold(`[Spec Round ${round}/${maxRounds}]`)} authoring spec...`);
     if (isVerbose) writeLine(`  ${c.dim(`log: ${logPath}`)}`);
@@ -714,14 +716,21 @@ export function createPlanTui({
     writeLine(`  ${sym} ${file} ${c.dim(`(${sizeKb} KB)`)}`);
   };
 
-  const handleIdle = (idleSec, totalSec) => {
+  const handleIdle = (idleSec, totalSec, stallTimeoutSec = 0) => {
     if (isQuiet) return;
+    const stallLabel = stallTimeoutSec > 0 ? ` / stall ${stallTimeoutSec}s` : '';
     if (c.isTTY) {
-      activeLabel = `waiting on '${harness}' (idle ${idleSec}s)`;
-      renderSpinner();
+      activeLabel = `waiting on '${harness}' (idle ${idleSec}s${stallLabel})`;
+      if (idleSec >= 60 && idleSec - lastIdleLogged >= 60) {
+        lastIdleLogged = idleSec;
+        const logHint = activeLogPath ? ` · log: ${activeLogPath}` : '';
+        writeLine(`  ${c.dim(`… no output from '${harness}' for ${idleSec}s (total ${totalSec}s)${logHint} — press Ctrl+C to abort`)}`);
+      } else {
+        renderSpinner();
+      }
     } else if (isVerbose && idleSec >= 60 && idleSec - lastIdleLogged >= 60) {
       lastIdleLogged = idleSec;
-      writeLine(`  ${c.dim(`… waiting on '${harness}' (idle ${idleSec}s · total ${totalSec}s)`)}`);
+      writeLine(`  ${c.dim(`… waiting on '${harness}' (idle ${idleSec}s${stallLabel} · total ${totalSec}s)`)}`);
     } else if (isNormal && idleSec >= 120 && idleSec - lastIdleLogged >= 120) {
       lastIdleLogged = idleSec;
       writeLine(`  ${c.dim(`… still running '${harness}' (idle ${idleSec}s · total ${totalSec}s)`)}`);
