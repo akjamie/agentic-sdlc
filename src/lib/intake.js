@@ -306,6 +306,7 @@ export function prefetchIssueSource(issueId, {
     issueId: String(issueId),
     fetched,
     title: title.trim(),
+    content: String(raw || ''),
   };
 }
 

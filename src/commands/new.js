@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { exists, readText, writeText, ensureDir, walkFiles } from '../lib/fs.js';
 import { changeDir, schemaAssetDir, resolveRepoRoot } from '../lib/paths.js';
-import { requireRepo, deriveChangeSlug, extractRequirementTerms, isAgentRuntime, toChangeSlug, jsonOut } from '../lib/cliutil.js';
+import { requireRepo, deriveChangeSlug, deriveIssueChangeSlug, extractRequirementTerms, isAgentRuntime, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { ensureGraphify, ensureFreshGraph, graphifyQuery } from '../lib/graphify.js';
 import { runOpenspec } from '../lib/openspec.js';
 import { runShell } from '../lib/exec.js';
@@ -59,6 +59,7 @@ export function newChange(requirement, opts = {}) {
   const fromIssues = normalizeMultiOpt(opts.fromIssue, opts.ticket, opts.issue);
   let prefetchedIssues = null;
   let issueTitle = null;
+  let issueContent = null;
   if (!String(requirement || '').trim() && fromIssues.length > 0) {
     try {
       const prefetched = prefetchIssueSource(fromIssues[0], {
@@ -71,6 +72,7 @@ export function newChange(requirement, opts = {}) {
       });
       prefetchedIssues = { [fromIssues[0]]: prefetched.fetched };
       if (prefetched.title) issueTitle = prefetched.title;
+      if (prefetched.content) issueContent = prefetched.content;
     } catch {
       // Intake ingestion will retry and record a deferred_to_skill marker if still unavailable.
     }
@@ -104,10 +106,18 @@ export function newChange(requirement, opts = {}) {
     }
   }
 
-  const slug = deriveChangeSlug(effectiveReq, {
-    ...opts,
-    ...(!opts.id && !String(requirement || '').trim() && issueFallbackId ? { fallbackId: issueFallbackId } : {}),
-  });
+  const slug = opts.id
+    ? toChangeSlug(opts.id)
+    : (!String(requirement || '').trim() && fromIssues.length > 0
+      ? deriveIssueChangeSlug({
+        title: issueTitle || '',
+        content: issueContent || '',
+        fallbackId: issueFallbackId || '',
+      })
+      : deriveChangeSlug(effectiveReq, {
+        ...opts,
+        ...(!opts.id && !String(requirement || '').trim() && issueFallbackId ? { fallbackId: issueFallbackId } : {}),
+      }));
   const cdir = changeDir(repoRoot, slug);
   if (exists(cdir)) {
     const metaPath = path.join(cdir, '.openspec.yaml');

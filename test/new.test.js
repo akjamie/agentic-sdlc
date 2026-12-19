@@ -177,7 +177,7 @@ test('newChange: --from-issue URL derives change ID from fetched issue title and
   assert.ok(fs.existsSync(path.join(cdir, 'intake', 'issues', '5.md')));
 });
 
-test('newChange: CJK-only issue title falls back to stable issue reference instead of URL words', () => {
+test('newChange: CJK-only issue title derives English change ID from issue content', () => {
   const repo = tmpRepo();
   const issueUrl = 'https://github.com/akjamie/guandan/issues/5';
   const slug = newChange(null, {
@@ -188,13 +188,38 @@ test('newChange: CJK-only issue title falls back to stable issue reference inste
       provider: 'github',
       status: 'fetched',
       title: '[M2] 手牌运行时核心状态机（发牌、回合、出牌/过牌、接风、名次）',
-      content: '# [GH-5] [M2] 手牌运行时核心状态机\n\n## Description\n\nRequirement body',
+      content: [
+        '# [GH-5] [M2] 手牌运行时核心状态机（发牌、回合、出牌/过牌、接风、名次）',
+        '- URL: https://github.com/akjamie/guandan/issues/5',
+        '- Labels: rules, testing',
+        '## Description',
+        '在 packages/rules 增加 HandState / HandAction / HandEvent / HandActionResult 与 createHandState / applyHandAction。',
+        '出牌通过 validatePlay 校验，状态不可变且可序列化（WeakMap 禁止）。',
+      ].join('\n'),
     }),
   });
-  assert.equal(slug, 'issue-5');
+  assert.equal(slug, 'm2-hand-state-action-event');
   const meta = fs.readFileSync(path.join(repo, 'openspec', 'changes', slug, '.openspec.yaml'), 'utf8');
   assert.match(meta, /requirement: "\[M2\] 手牌运行时核心状态机/);
   assert.doesNotMatch(meta, /https-github-com/);
+});
+
+test('newChange: CJK issue with no English content falls back to stable issue reference', () => {
+  const repo = tmpRepo();
+  const issueUrl = 'https://github.com/akjamie/guandan/issues/5';
+  const slug = newChange(null, {
+    repoRoot: repo,
+    openspec: false,
+    fromIssue: [issueUrl],
+    issueFetcher: () => ({
+      provider: 'github',
+      status: 'fetched',
+      title: '[M2] 手牌运行时核心状态机（发牌、回合、出牌/过牌、接风、名次）',
+      content: '# [GH-5] [M2] 手牌运行时核心状态机\n\n## Description\n\n只有中文描述，没有任何英文技术词。',
+    }),
+  });
+  assert.equal(slug, 'issue-5');
+  assert.doesNotMatch(slug, /github|https/);
 });
 
 
