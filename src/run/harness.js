@@ -84,8 +84,11 @@ export function parseJsonOutput(stdout) {
   // Try single JSON object first
   try {
     const parsed = JSON.parse(trimmed);
+    const nestedText = (parsed?.type === 'text' && typeof parsed?.part?.text === 'string')
+      ? parsed.part.text
+      : null;
     return {
-      text: parsed.result || parsed.response || parsed.text || trimmed,
+      text: parsed.result || parsed.response || parsed.text || nestedText || trimmed,
       sessionId: parsed.session_id || parsed.sessionId || parsed.sessionID || parsed.conversation_id || parsed.conversationId || null,
       json: parsed,
     };
@@ -103,20 +106,42 @@ export function parseJsonOutput(stdout) {
       const obj = JSON.parse(l);
       parsedAny = true;
       lastJson = obj;
-      if (obj.session_id || obj.sessionId || obj.sessionID || obj.conversation_id || obj.conversationId) {
-        sessionId = obj.session_id || obj.sessionId || obj.sessionID || obj.conversation_id || obj.conversationId;
-      }
-      if (obj.result || obj.response || obj.text) {
+      const sid = obj.session_id || obj.sessionId || obj.sessionID
+        || obj.conversation_id || obj.conversationId
+        || obj.part?.sessionID || obj.part?.sessionId;
+      if (sid) sessionId = sid;
+      if (obj.type === 'text' && obj.part && typeof obj.part.text === 'string') {
+        textParts.push(obj.part.text);
+      } else if (obj.part?.type === 'text' && typeof obj.part?.text === 'string') {
+        textParts.push(obj.part.text);
+      } else if (obj.result || obj.response || obj.text) {
         textParts.push(obj.result || obj.response || obj.text);
       }
     } catch { /* ignore non-JSON line */ }
   }
 
   if (parsedAny) {
+    const nonEmptyParts = textParts
+      .map((part) => String(part ?? ''))
+      .filter((part) => part.trim().length > 0);
+    const combinedText = nonEmptyParts.join('\n');
+    // When the assistant's text itself is a JSON object (e.g. probe responses),
+    // expose it as `json` so callers such as parseReviewVerdict/probe see it.
+    let json = lastJson;
+    for (const candidate of [combinedText, nonEmptyParts[nonEmptyParts.length - 1] || '']) {
+      if (!candidate) continue;
+      try {
+        const parsedText = JSON.parse(candidate);
+        if (parsedText && typeof parsedText === 'object') {
+          json = parsedText;
+          break;
+        }
+      } catch { /* not a pure JSON text response */ }
+    }
     return {
-      text: textParts.length > 0 ? textParts.join('\n') : trimmed,
+      text: nonEmptyParts.length > 0 ? combinedText : trimmed,
       sessionId,
-      json: lastJson,
+      json,
     };
   }
 
@@ -1183,7 +1208,9 @@ export async function invokeReviewSession({
 }) {
   const REVIEW_INLINE_DIFF_MAX_CHARS = 120000;
   const headSha = (git(['rev-parse', integrationBranch], repoRoot, { allowFail: true }) || '').trim();
-  const diffText = git(['diff', `${baseRef}..${integrationBranch}`], repoRoot, { allowFail: true }) || '';
+  // Review the change introduced by the integration branch relative to its merge-base,
+  // not files added/changed on the base branch after the branch was cut.
+  const diffText = git(['diff', `${baseRef}...${integrationBranch}`], repoRoot, { allowFail: true }) || '';
   const diffDigest = `sha256:${crypto.createHash('sha256').update(diffText, 'utf8').digest('hex')}`;
 
   const existing = deriveState(loadLedger(repoRoot, slug));
@@ -1193,10 +1220,10 @@ export async function invokeReviewSession({
 
   const specSha = readChangeSpecSha(repoRoot, slug, baseRef);
   const planHash = readPlanHash(repoRoot, slug, existing);
-  const diffStat = git(['diff', '--stat', `${baseRef}..${integrationBranch}`], repoRoot, { allowFail: true }) || '';
+  const diffStat = git(['diff', '--stat', `${baseRef}...${integrationBranch}`], repoRoot, { allowFail: true }) || '';
   const previewDiff = git([
     'diff',
-    `${baseRef}..${integrationBranch}`,
+    `${baseRef}...${integrationBranch}`,
     '--',
     '.',
     ':(exclude)package-lock.json',

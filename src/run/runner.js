@@ -39,11 +39,17 @@ import {
   integrationBranchName,
 } from './worktree.js';
 import { selectReadyTasks } from './scheduler.js';
-import { checkGreenNoTestEdits, runTrustedTestInWorktree, getDirtyWorktreePaths } from './testing.js';
+import { checkGreenNoTestEdits, runTrustedTestInWorktree, getDirtyWorktreePaths, resolveTrustedTestCommand } from './testing.js';
 import { DEFAULT_TASK_TIMEOUT_MS } from './process.js';
 
 function sha256Text(text) {
   return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
+}
+
+function commitTreeSha(worktreePath, ref) {
+  if (!ref) return null;
+  const out = git(['rev-parse', `${ref}^{tree}`], worktreePath, { allowFail: true });
+  return out ? out.trim() : null;
 }
 
 function tailForContext(text, maxChars = 3000) {
@@ -371,6 +377,9 @@ export async function runChangeDag(changeId, opts = {}) {
     const tasksById = new Map(tasksDoc.tasks.map((t) => [t.id, t]));
     let pauseReason = initialGoalPauseReason;
     let mergedCount = 0;
+    // Tree SHA already verified by a post-merge integration test in this run.
+    // Used to avoid re-running the final integration gate on the same tree.
+    let integrationVerifiedTree = null;
     let wavesSinceCheckpoint = 0;
     let currentWave = new Set();
     let goalRound = 0;
@@ -622,6 +631,33 @@ export async function runChangeDag(changeId, opts = {}) {
               };
               let integrationPassed = true;
               if (effectiveIntegrationEvery > 0 && mergedCount % effectiveIntegrationEvery === 0) {
+                const mergedTree = commitTreeSha(intWt.worktreePath, merged.mergeCommit || 'HEAD');
+                const greenTree = commitTreeSha(intWt.worktreePath, result?.greenCommit);
+                let trustedCommand = testCommandOverride;
+                if (!trustedCommand) {
+                  try {
+                    trustedCommand = resolveTrustedTestCommand(repoRoot, {
+                      baseRef: effectiveBaseRef,
+                      worktreePath: intWt.worktreePath,
+                    }).command;
+                  } catch { trustedCommand = null; }
+                }
+                const reuseVerifiedTree = Boolean(
+                  result?.reportDigest
+                  && result?.testCmdHash
+                  && trustedCommand
+                  && result.testCmdHash === sha256Text(trustedCommand)
+                  && mergedTree
+                  && greenTree
+                  && mergedTree === greenTree
+                );
+                if (reuseVerifiedTree) {
+                  // Serial/clean merges keep the exact tree the task's green trusted test
+                  // already verified. Re-running the identical suite here would be pure
+                  // duplicate work; concurrent merges produce a new tree, so they still
+                  // go through the post-merge integration gate below.
+                  mergedEvent.payload.integration = 'reused_verified_task_tree';
+                } else {
                 const intTest = await runTrustedTestInWorktree({
                   repoRoot,
                   worktreePath: intWt.worktreePath,
@@ -755,6 +791,10 @@ export async function runChangeDag(changeId, opts = {}) {
                       }
                     }
                   }
+                }
+                if (intTest.report.passed && mergedTree) {
+                  integrationVerifiedTree = mergedTree;
+                }
                 }
               }
               if (integrationPassed) {
@@ -1120,7 +1160,17 @@ export async function runChangeDag(changeId, opts = {}) {
     const lastRunTerminal = [...preFinalEvents].reverse().find((e) => e.type === 'run.paused' || e.type === 'run.finished');
     const prevRunFailedFinalInt = lastRunTerminal?.type === 'run.paused' && lastRunTerminal?.payload?.reason === 'final_integration_test_failed';
 
-    if (!isPaused && preAllDone && effectiveIntegrationEvery > 0 && ((mergedCount > 0 && mergedCount % effectiveIntegrationEvery !== 0) || prevRunFailedFinalInt)) {
+    const finalTreeSha = commitTreeSha(intWt.worktreePath, 'HEAD');
+    const finalAlreadyIntegrationVerified = Boolean(
+      finalTreeSha && integrationVerifiedTree && integrationVerifiedTree === finalTreeSha
+    );
+    if (
+      !isPaused
+      && preAllDone
+      && effectiveIntegrationEvery > 0
+      && (mergedCount > 0 || prevRunFailedFinalInt)
+      && (prevRunFailedFinalInt || !finalAlreadyIntegrationVerified)
+    ) {
       let finalIntTest = await runTrustedTestInWorktree({
         repoRoot,
         worktreePath: intWt.worktreePath,
@@ -1176,11 +1226,14 @@ export async function runChangeDag(changeId, opts = {}) {
       if (!finalIntTest.report.passed) {
         integrationFailed = true;
         isPaused = true;
+        pauseReason = 'final_integration_test_failed';
         emit(appendEvent(repoRoot, slug, {
           runId,
           type: 'run.paused',
           payload: { reason: 'final_integration_test_failed', exitCode: finalIntTest.exitCode },
         }));
+      } else {
+        integrationVerifiedTree = commitTreeSha(intWt.worktreePath, 'HEAD') || finalTreeSha;
       }
     }
 

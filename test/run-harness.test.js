@@ -388,6 +388,23 @@ test('Review Verdict & Security (B2 & Major 2): rejects false APPROVE, prompt ec
     null
   );
 
+  // OpenCode NDJSON stream: assistant text lives in part.text, not top-level text.
+  const opencodeStream = [
+    JSON.stringify({ type: 'step_start', sessionID: 'ses_review_1', part: { type: 'step-start' } }),
+    JSON.stringify({ type: 'tool_use', sessionID: 'ses_review_1', part: { type: 'tool', tool: 'read' } }),
+    JSON.stringify({ type: 'text', sessionID: 'ses_review_1', part: { type: 'text', text: 'Intermediate narration.' } }),
+    JSON.stringify({
+      type: 'text',
+      sessionID: 'ses_review_1',
+      part: { type: 'text', text: '## Findings\n1. blocking issue\n\n```json\n{"verdict": "REQUEST_CHANGES"}\n```' },
+    }),
+    JSON.stringify({ type: 'step_finish', sessionID: 'ses_review_1', part: { type: 'step-finish' } }),
+  ].join('\n');
+  const parsedOpencode = parseJsonOutput(opencodeStream);
+  assert.equal(parsedOpencode.sessionId, 'ses_review_1');
+  assert.match(parsedOpencode.text, /blocking issue/);
+  assert.equal(parseReviewVerdict(parsedOpencode), 'REQUEST_CHANGES');
+
   // Major 2: model injection guard
   assert.throws(() => validateModelName('glm-5.4 && calc.exe'), (err) => err.code === 'INVALID_MODEL');
   assert.equal(validateModelName('agent-plan/glm-5.4'), 'agent-plan/glm-5.4');
@@ -455,6 +472,63 @@ test('invokeReviewSession caps inline diff for large changes and exposes full di
     assert.ok(capture.promptLen < 200_000, `expected capped prompt, got ${capture.promptLen}`);
     assert.equal(capture.hasTruncatedNote, true);
     assert.equal(capture.hasFullDiffPointer, true);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('invokeReviewSession diffs integration branch from merge-base, ignoring base-only commits', async () => {
+  const { execFileSync: run } = await import('node:child_process');
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-review-mergebase-'));
+  try {
+    run('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+    run('git', ['config', 'user.name', 't'], { cwd: repo });
+    run('git', ['config', 'user.email', 't@x'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n', 'utf8');
+    run('git', ['add', 'base.txt'], { cwd: repo });
+    run('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    run('git', ['checkout', '-q', '-b', 'int'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'feature.txt'), 'feature\n', 'utf8');
+    run('git', ['add', 'feature.txt'], { cwd: repo });
+    run('git', ['commit', '-m', 'feat: int change'], { cwd: repo, stdio: 'ignore' });
+
+    // Base branch advances independently after the integration branch was cut.
+    run('git', ['checkout', '-q', 'main'], { cwd: repo });
+    fs.mkdirSync(path.join(repo, '.sdd'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.sdd', 'policy.yaml'), 'version: 1\n', 'utf8');
+    run('git', ['add', '.sdd/policy.yaml'], { cwd: repo });
+    run('git', ['commit', '-m', 'chore: base-only policy'], { cwd: repo, stdio: 'ignore' });
+
+    const capturePath = path.join(repo, 'captured-diff.txt');
+    const adapter = {
+      id: 'mock-mergebase-review',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => [
+        '-e',
+        `const fs = require('fs'); let d = '';
+         process.stdin.on('data', (c) => d += c);
+         process.stdin.on('end', () => {
+           fs.writeFileSync(${JSON.stringify(capturePath)}, fs.readFileSync('.asdlc-review.diff', 'utf8'));
+           console.log(JSON.stringify({ sessionId: 'rev-mb', verdict: 'APPROVE' }));
+         });`,
+      ],
+    };
+    const res = await invokeReviewSession({
+      harness: 'opencode',
+      model: 'm1',
+      repoRoot: repo,
+      slug: 'mb-demo',
+      runId: 'r-mb',
+      integrationBranch: 'int',
+      baseRef: 'main',
+      adapterOverride: adapter,
+    });
+    assert.equal(res.verdict, 'APPROVE');
+    const diff = fs.readFileSync(capturePath, 'utf8');
+    assert.match(diff, /feature\.txt/);
+    assert.doesNotMatch(diff, /\.sdd\/policy\.yaml/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
