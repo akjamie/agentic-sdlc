@@ -112,12 +112,51 @@ test('generateTasksYamlFromSpecs: deterministic DAG from spec ACs + Impact envel
     });
     assert.equal(dag.ok, true);
     assert.deepEqual(parsed.doc.tasks[0].ac, ['AC1', 'AC2']);
-    assert.deepEqual(parsed.doc.tasks[0].scope, ['src/planner-demo/**', 'test/planner-demo/**']);
+    assert.deepEqual(parsed.doc.tasks[0].scope, ['src/planner-demo/**', 'test/planner-demo/app.test.js']);
 
     // Idempotent: a second call does not overwrite
     const again = generateTasksYamlFromSpecs(repo, 'plan-demo');
     assert.equal(again.generated, false);
     assert.equal(again.reason, 'already_exists');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('generateTasksYamlFromSpecs narrows per-task scope and avoids synthetic dependency fan-in', () => {
+  const repo = tmpRepo();
+  try {
+    newChange('build two-module demo', { repoRoot: repo, openspec: false, id: 'scope-demo' });
+    const cdir = path.join(repo, 'openspec', 'changes', 'scope-demo');
+    for (const dir of ['src/alpha', 'src/beta', 'test/alpha', 'test/beta']) {
+      fs.mkdirSync(path.join(repo, dir), { recursive: true });
+    }
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n## Impact\n```yaml\npaths:\n  - src/alpha/**\n  - test/alpha/**\n  - src/beta/**\n  - test/beta/**\n```\n');
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), [
+      '## Purpose', 'Two-module scope inference fixture.', '## ADDED Requirements',
+      '### Requirement: Alpha',
+      'The system SHALL implement alpha.',
+      '#### Scenario: A',
+      '- **GIVEN** a', '- **WHEN** b', '- **THEN** c',
+      '- [ ] AC1: alpha works (test: test/alpha/a.test.js)',
+      '### Requirement: Beta',
+      'The system SHALL implement beta.',
+      '#### Scenario: B',
+      '- **GIVEN** a', '- **WHEN** b', '- **THEN** c',
+      '- [ ] AC2: beta works (test: test/beta/b.test.js)',
+      '## Test Strategy', 'Unit',
+    ].join('\n'));
+    const gen = generateTasksYamlFromSpecs(repo, 'scope-demo');
+    assert.equal(gen.generated, true);
+    const parsed = parseTasksYaml(fs.readFileSync(path.join(repo, '.sdd', 'changes', 'scope-demo', 'tasks.yaml'), 'utf8'));
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.doc.tasks.length, 2);
+    const [alpha, beta] = parsed.doc.tasks;
+    assert.deepEqual(alpha.scope, ['src/alpha/**', 'test/alpha/a.test.js']);
+    assert.deepEqual(beta.scope, ['src/beta/**', 'test/beta/b.test.js']);
+    assert.deepEqual(alpha.dependsOn, []);
+    assert.deepEqual(beta.dependsOn, []);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

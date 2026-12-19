@@ -21,7 +21,7 @@ function initTmpRepo(slug) {
   return repo;
 }
 
-test('WP1 generateTasksFromSpecs: compiles [TEST]/[IMPL] pairs + UI tiers and preserves existing tasks.md', () => {
+test('WP1 generateTasksFromSpecs: emits one vertical-slice task per Requirement + UI tiers and preserves existing tasks.md', () => {
   const slug = 'auto-tasks';
   const repo = initTmpRepo(slug);
   const cdir = path.join(repo, 'openspec', 'changes', slug);
@@ -44,13 +44,16 @@ test('WP1 generateTasksFromSpecs: compiles [TEST]/[IMPL] pairs + UI tiers and pr
   assert.equal(res.generated, true);
   assert.equal(res.acCount, 1);
   assert.equal(res.uiTasksIncluded, true);
-  assert.equal(res.taskCount, 4);
+  assert.equal(res.taskCount, 3);
 
   const tasksText = fs.readFileSync(path.join(cdir, 'tasks.md'), 'utf8');
   assert.match(tasksText, /\[UI\/DESIGN\]/);
   assert.match(tasksText, /\[UI\/COMPONENTS\]/);
-  assert.match(tasksText, /\[TEST\] Write failing test for AC1: Returns signed JWT with 200 status \(`test\/auth\.test\.js`\)/);
-  assert.match(tasksText, /\[IMPL\] Implement minimal code to satisfy AC1 \(`test\/auth\.test\.js`\)/);
+  assert.match(tasksText, /\[SLICE\] Issue JWT Token: satisfy AC1/);
+  assert.match(tasksText, /test\/auth\.test\.js/);
+  assert.match(tasksText, /verify: .* -> PASS/);
+  assert.doesNotMatch(tasksText, /\[TEST\] Write failing test/);
+  assert.doesNotMatch(tasksText, /\[IMPL\] Implement minimal code/);
 
   // Idempotent preservation: manual edits are never overwritten
   fs.writeFileSync(path.join(cdir, 'tasks.md'), '# Custom Tasks\n- [ ] 1.1 Keep me\n');

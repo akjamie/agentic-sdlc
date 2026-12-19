@@ -4,7 +4,7 @@ import readline from 'node:readline';
 import { exists, readText, writeText, ensureDir, walkFiles } from '../lib/fs.js';
 import { changeDir, sddChangeDir, sddRunDir, resolveTasksYamlPath } from '../lib/paths.js';
 import { resolveHarnessConfig } from '../lib/config.js';
-import { loadPolicy } from '../lib/policy.js';
+import { loadPolicy, matchesAny } from '../lib/policy.js';
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { runLint } from '../commands/lint.js';
@@ -45,7 +45,7 @@ export function buildSpecAuthoringPrompt({ slug, requirement, round = 1, intakeN
     '- `openspec/changes/' + slug + '/specs/**/*.md` — OpenSpec capability delta with `### Requirement:` groups and BDD `#### Scenario:` blocks.',
     '- Acceptance criteria as `- [ ] AC<n>: <description> (test: <path>)` lines under each Requirement.',
     '- `openspec/changes/' + slug + '/design.md` — technical design' + (designSeeded ? ' (template already seeded — fill it in)' : ' (only if the requirement involves UI/API/security/NFR complexity)') + '.',
-    '- `openspec/changes/' + slug + '/tasks.md` — native OpenSpec task checklist (one `- [ ]` item per TDD step).',
+    '- `openspec/changes/' + slug + '/tasks.md` — concise execution checklist: use vertical, independently verifiable slices (one task per Requirement/capability, normally a small list, not one task per micro-step). Do NOT split TDD into separate [TEST]/[IMPL] tasks — one task runs its own red→green loop. Mention target file paths only as hints; do not prescribe internal class/function names unless architecturally required.',
     '',
     'Clarifications contract:',
     '- If a material design fork genuinely requires the human author, record it in',
@@ -67,10 +67,52 @@ export function buildSpecAuthoringPrompt({ slug, requirement, round = 1, intakeN
   return lines.join('\n');
 }
 
+function inferTaskScope(acs, envelope) {
+  const testPaths = [...new Set(acs.map((a) => String(a.testPath || '').replace(/\\/g, '/').trim()).filter(Boolean))];
+  if (envelope.length === 0) return testPaths;
+
+  const sourceCandidates = [];
+  const testCandidates = [];
+  for (const env of envelope) {
+    const envNorm = env.replace(/\\/g, '/').trim();
+    const matchesAnyTest = testPaths.some((tp) => matchesAny(tp, [envNorm]));
+    if (matchesAnyTest) {
+      testCandidates.push(envNorm);
+      continue;
+    }
+    const staticPrefix = envNorm.split(/[*?[{]/)[0].replace(/\/+$/, '');
+    const prefixSegs = staticPrefix.split('/').filter(Boolean);
+    const genericSegs = new Set(['src', 'test', 'tests', 'lib', 'app', 'apps', 'packages', 'dist', 'build', 'docs', 'spec', 'specs']);
+    const sharesSpecificSegment = testPaths.some((tp) => {
+      const tpSegs = tp.split('/').filter(Boolean);
+      return prefixSegs.some((seg) => seg && !genericSegs.has(seg.toLowerCase()) && tpSegs.includes(seg));
+    });
+    const acText = acs.map((a) => `${a.requirement || ''} ${a.text || ''}`).join(' ');
+    const referenced = Boolean(staticPrefix) && acText.includes(staticPrefix);
+    if (sharesSpecificSegment || referenced) sourceCandidates.push(envNorm);
+  }
+
+  const chosen = [];
+  const add = (p) => {
+    const norm = p.replace(/\\/g, '/').trim();
+    if (norm && !chosen.includes(norm)) chosen.push(norm);
+  };
+  for (const env of sourceCandidates) add(env);
+  // Keep a matching test-directory glob only when no narrower source path exists (e.g. a single package glob).
+  if (sourceCandidates.length === 0) {
+    for (const env of testCandidates) add(env);
+  }
+  for (const tp of testPaths) {
+    if (matchesAny(tp, envelope)) add(tp);
+  }
+  return chosen.length > 0 ? chosen : [...envelope];
+}
+
 /**
  * Deterministically compile `.sdd/changes/<slug>/tasks.yaml` from spec ACs + the
  * Impact envelope when the harness did not (or a user wants a safe default DAG).
- * One task per Requirement group, scoped to the Impact envelope (safe serial default).
+ * One vertical-slice task per Requirement group with a narrowed task scope; no
+ * synthetic Red/Green tasks or heuristic dependency fan-in.
  * Idempotent: never overwrites an existing tasks.yaml.
  */
 export function generateTasksYamlFromSpecs(repoRoot, slug) {
@@ -106,39 +148,13 @@ export function generateTasksYamlFromSpecs(repoRoot, slug) {
   const tasks = [];
   let idx = 1;
   for (const [req, acs] of groups) {
-    const scope = [...(envelope.length ? envelope : [])];
     tasks.push({
       id: `T${idx}`,
       title: req,
       ac: acs.map((a) => a.id),
-      scope,
+      scope: inferTaskScope(acs, envelope),
     });
     idx += 1;
-  }
-
-  // Enforce a real DAG topology when multiple tasks share the workspace:
-  // - A foundation/scaffold task runs first (no dependsOn).
-  // - Domain implementation tasks depend on the foundation task.
-  // - Verification/property/integration/e2e tasks depend on all implementation tasks.
-  if (tasks.length > 1) {
-    const FOUNDATION_RE = /\b(?:scaffold|setup|boundary|package|workspace|bootstrap|foundation|init|core|model|schema|deck|config)\b/i;
-    const VERIFICATION_RE = /\b(?:property|oracle|self-play|e2e|integration|contract|end-to-end|benchmark|smoke|regression)\b/i;
-    const foundationTask = tasks.find((t) => FOUNDATION_RE.test(t.title)) || tasks[0];
-    const implIds = [];
-    for (const t of tasks) {
-      if (t.id === foundationTask.id) {
-        implIds.push(t.id);
-        continue;
-      }
-      if (VERIFICATION_RE.test(t.title)) continue;
-      t.dependsOn = [foundationTask.id];
-      implIds.push(t.id);
-    }
-    for (const t of tasks) {
-      if (t.id !== foundationTask.id && VERIFICATION_RE.test(t.title)) {
-        t.dependsOn = implIds.length > 0 ? [...implIds] : [foundationTask.id];
-      }
-    }
   }
 
   const doc = { version: 1, tasks };

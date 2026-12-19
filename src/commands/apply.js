@@ -14,7 +14,7 @@ import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
 import { createHarnessExecutor, runReviewFixLoop, probeHarness, invokeHarness, harnessQuotaPauseReason } from '../run/harness.js';
 import { DEFAULT_TASK_TIMEOUT_MS, DEFAULT_EXECUTOR_VERIFICATION_GRACE_MS } from '../run/process.js';
-import { parseTasksYaml, parseImpactPaths } from '../run/tasks-schema.js';
+import { parseTasksYaml, parseImpactPaths, renderTasksMdProjection } from '../run/tasks-schema.js';
 import { runTrustedTestInWorktree } from '../run/testing.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from '../run/worktree.js';
 import { loadLedger, deriveState, appendEvent } from '../run/ledger.js';
@@ -497,6 +497,15 @@ export function ensureTasksYamlForApply(repoRoot, slug, { requireV2 = false } = 
   }
   const dag = generateTasksYamlFromSpecs(repoRoot, slug);
   if (dag.generated) {
+    // V2 single source of truth: tasks.yaml owns execution state; tasks.md becomes
+    // its read-only projection (avoids a second independently authored micro checklist).
+    const parsedDag = parseTasksYaml(readText(dag.path));
+    if (parsedDag.ok) {
+      writeText(
+        path.join(changeDir(repoRoot, slug), 'tasks.md'),
+        renderTasksMdProjection(slug, parsedDag.doc, null)
+      );
+    }
     return {
       ready: true,
       generated: true,

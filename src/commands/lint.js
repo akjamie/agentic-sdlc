@@ -285,6 +285,13 @@ export function runLint(changeId, opts = {}) {
         if (taskCount > TASK_COUNT_WARN_THRESHOLD) {
           add('task count', 'warn', `${taskCount} task(s) exceeds soft limit ${TASK_COUNT_WARN_THRESHOLD}; consider splitting the change into smaller scopes`);
         }
+        if (taskCount > 1 && Array.isArray(impact.paths) && impact.paths.length > 0) {
+          const envKey = [...new Set(impact.paths)].sort().join('\0');
+          const broad = parsedTasks.doc.tasks.filter((t) => [...new Set(t.scope)].sort().join('\0') === envKey);
+          if (broad.length > 0) {
+            add('task scope', 'warn', `${broad.length} task(s) mirror the full Impact envelope; narrow per-task scope for effective scope guards and parallel scheduling`);
+          }
+        }
       }
     }
   } else if (impact.sectionFound) {

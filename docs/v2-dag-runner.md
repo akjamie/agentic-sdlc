@@ -101,6 +101,12 @@ tasks:
 
 > **Note:** Do not specify `tokenBudget` in `tasks.yaml` (rejected by schema validation; token budgets belong to the harness). Native `openspec/changes/<ID>/tasks.md` keeps its OpenSpec format and has matching `- [ ]` items checked off in-place; execution state lives under `.sdd/changes/<ID>/`.
 
+**Task design & scheduling rules:**
+- One task is a vertical, independently verifiable slice (usually one Requirement/capability group, 1–5 ACs). Do **not** split Red tests and Green implementation into separate tasks — TDD red→green runs inside each task (enforced by red/green commit evidence).
+- Each task should carry its own narrowed `scope` (task-specific paths/packages), not a copy of the entire Impact envelope. Narrow scopes let the scheduler run non-overlapping tasks concurrently; overlapping scopes are serialized automatically.
+- Dependencies belong to real interface/data dependencies (`dependsOn`), not synthetic fan-in/fan-out heuristics. Deterministic `tasks.yaml` compilation only infers per-task scope from spec test mappings and leaves dependency edges empty unless authored.
+- When `tasks.yaml` is auto-compiled at `apply` start, `tasks.md` is rendered as its read-only projection; hand-authored micro checklists with file/class names should not become a second source of truth. `asdlc lint` warns on task-count spikes (>15) and tasks that mirror the full Impact envelope.
+
 ---
 
 ## 3. Lint, Apply & Inspect DAG Status
