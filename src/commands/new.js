@@ -5,7 +5,7 @@ import { requireRepo, deriveChangeSlug, deriveIssueChangeSlug, extractRequiremen
 import { ensureGraphify, ensureFreshGraph, graphifyQuery } from '../lib/graphify.js';
 import { runOpenspec } from '../lib/openspec.js';
 import { runShell } from '../lib/exec.js';
-import { git, lastCommitTouching, resolveDefaultBranch, safeCommit } from '../lib/git.js';
+import { git, lastCommitTouching, resolveDefaultBranch, safeCommit, headSha } from '../lib/git.js';
 import { fail, AsdlcError } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { Option } from 'commander';
@@ -13,7 +13,7 @@ import { inferInitialLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode } from '../lib/config.js';
 import { resolveLanguage } from '../lib/i18n.js';
 import { ingestIntakeSources, extractIntakeContext, parseTicketSpec, prefetchIssueSource, normalizeIssueReference } from '../lib/intake.js';
-import { preflightStandaloneNew, resolveSourceRefInfo, resolveSourceBranch } from '../lib/preflight.js';
+import { preflightStandaloneNew, resolveSourceRefInfo, resolveSourceBranch, currentBranchName } from '../lib/preflight.js';
 import {
   findMergedUnarchivedChanges,
   findReviewReadyChanges,
@@ -27,7 +27,8 @@ import { triagePullRequest, isBotOrSelfAuthor } from '../lib/triage.js';
 import { runLint } from './lint.js';
 import { createPR } from './pr.js';
 import { executeApply } from './apply.js';
-import { driveSpecAuthoring } from '../run/planner.js';
+import { driveSpecAuthoring, fixSpecFromReviewWithHarness, repairLintWithHarness } from '../run/planner.js';
+import { printGateReport } from '../lib/tui.js';
 
 function collectOption(val, prev = []) {
   return [...prev, val];
@@ -617,8 +618,154 @@ export async function syncSpecFromPr(changeId, opts = {}) {
     reviewDecision: fetched?.reviewDecision || null,
   });
 
+  const toFixTarget = (t, fallbackId) => ({
+    id: t.id || t.latestComment?.id || fallbackId,
+    path: t.path || null,
+    line: t.line ?? t.originalLine ?? null,
+    author: t.latestAuthor || t.latestComment?.author?.login || t.author || null,
+    body: t.latestBody || t.latestComment?.body || t.body || '',
+    isIssueComment: Boolean(t.isIssueComment),
+  });
+  const fixTargets = [
+    ...(triage.actionableThreads || []).map((t, i) => toFixTarget(t, `actionable-${i + 1}`)),
+    ...(triage.suggestionThreads || []).map((t, i) => toFixTarget(t, `suggestion-${i + 1}`)),
+    ...(triage.topComments || [])
+      .filter((c) => c?.classification?.requiresCodeOrSpecEdit || c?.classification?.actionable)
+      .map((c, i) => toFixTarget(c, `comment-${i + 1}`)),
+  ].filter((t) => String(t.body || '').trim().length > 0);
+
+  const explicitAgent = Boolean(
+    opts.agent
+    || process.env.ASDLC_AGENT === '1'
+    || process.env.ASDLC_AGENT === 'true'
+    || process.env.CLAUDECODE === '1'
+    || process.env.OPENCODE === '1'
+    || process.env.OPENCODE_AGENT
+    || process.env.CURSOR_AGENT === '1'
+  );
+  const autoFixEnabled = fixTargets.length > 0 && (
+    opts.fix === true
+    || (opts.fix !== false && !opts.json && !opts.dryRun && !explicitAgent && !process.env.NODE_TEST_CONTEXT)
+  );
+
+  let fixResult = null;
+  let lintExit = null;
+  let lintResults = [];
+  let lintChecked = false;
+
+  if (autoFixEnabled) {
+    const dirtyBefore = (git(['status', '--porcelain', '-uall'], repoRoot, { allowFail: true }) || '').trim();
+    if (dirtyBefore) {
+      fail(`Cannot auto-fix spec review comments: working tree has uncommitted changes:\n${dirtyBefore}`, {
+        code: 'SPEC_FIX_DIRTY_WORKTREE',
+        hint: 'Commit or stash local changes before running `asdlc new <ID> --from-pr <PR>`.',
+      });
+    }
+    const curBranch = currentBranchName(repoRoot);
+    if (fetched?.headRefName && curBranch !== fetched.headRefName) {
+      fail(`Cannot auto-fix spec PR #${prRef} from branch '${curBranch || 'detached'}': PR head branch is '${fetched.headRefName}'`, {
+        code: 'SPEC_FIX_WRONG_BRANCH',
+        hint: `Run \`git checkout ${fetched.headRefName}\` and retry.`,
+      });
+    }
+    if (fetched?.headRefOid) {
+      const containsRemoteHead = git(['merge-base', '--is-ancestor', fetched.headRefOid, 'HEAD'], repoRoot, { allowFail: true });
+      if (containsRemoteHead === null) {
+        fail(`Local HEAD does not include remote spec PR head ${String(fetched.headRefOid).slice(0, 8)}`, {
+          code: 'SPEC_FIX_HEAD_MISMATCH',
+          hint: `Sync the PR branch first: \`git checkout ${fetched.headRefName || '<pr-head>'}; git pull --ff-only origin ${fetched.headRefName || '<pr-head>'}\`.`,
+        });
+      }
+    }
+
+    const beforeHead = headSha(repoRoot);
+    const fixRun = await fixSpecFromReviewWithHarness({
+      repoRoot,
+      slug,
+      prRef,
+      round: triage.round,
+      findings: fixTargets,
+      opts,
+    });
+    if (fixRun?.aborted) return 130;
+
+    const changedFiles = (git(['status', '--porcelain', '-uall'], repoRoot, { allowFail: true }) || '')
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => line.replace(/^\s*\S+\s+/, '').trim().replace(/^"(.*)"$/, '$1'))
+      .filter(Boolean)
+      .filter((f) => !f.replace(/\\/g, '/').startsWith('.sdd/') && !f.replace(/\\/g, '/').startsWith('.asdlc/'));
+    const outside = changedFiles.filter((f) => !f.replace(/\\/g, '/').startsWith(`openspec/changes/${slug}/`));
+    if (outside.length > 0) {
+      fail(`Spec review fix modified files outside openspec/changes/${slug}/:\n${outside.map((f) => `  - ${f}`).join('\n')}`, {
+        code: 'SPEC_FIX_SCOPE_VIOLATION',
+        hint: 'Spec fixes may only amend the change spec artifacts; revert out-of-scope edits and retry.',
+      });
+    }
+
+    if (changedFiles.length === 0) {
+      if (!opts.json) log.warn(`[PR #${prRef}] Harness made no spec changes for ${fixTargets.length} review finding(s).`);
+      fixResult = { attempted: true, fixed: false, changedFiles: [] };
+    } else {
+      lintResults = [];
+      lintExit = runLint(slug, { repoRoot, quiet: true, outResults: lintResults });
+      if (lintExit !== 0) {
+        lintExit = await repairLintWithHarness({
+          repoRoot,
+          slug,
+          initialResults: lintResults,
+          opts: { ...opts, json: false, quiet: true, lintRepairRounds: opts.lintRepairRounds ?? 1 },
+        });
+        lintResults = [];
+        lintExit = runLint(slug, { repoRoot, quiet: true, outResults: lintResults });
+      }
+      lintChecked = true;
+      if (lintExit !== 0) {
+        if (!opts.json) {
+          printGateReport({ title: 'lint', results: lintResults, verbose: Boolean(opts.verbose) });
+        }
+        fail(`spec review fixes left lint blockers for '${slug}'`, {
+          code: 'SPEC_FIX_LINT_FAILED',
+          hint: `Inspect the amended files and run \`asdlc lint ${slug}\`.`,
+        });
+      }
+
+      git(['add', '-A', '--', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
+      const staged = (git(['diff', '--cached', '--name-only'], repoRoot, { allowFail: true }) || '').trim();
+      let commitSha = beforeHead;
+      let pushed = false;
+      if (staged) {
+        safeCommit(repoRoot, `spec(${slug}): address PR #${prRef} review findings`);
+        commitSha = headSha(repoRoot);
+        const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+        if (remoteUrl) {
+          const pushRes = git(['push', 'origin', 'HEAD'], repoRoot, { allowFail: true });
+          pushed = pushRes !== null;
+          if (!pushed && !opts.json) {
+            log.warn(`[PR #${prRef}] Spec review fix commit created locally but push failed; push the branch manually.`);
+          }
+        }
+      }
+      fixResult = {
+        attempted: true,
+        fixed: commitSha !== beforeHead,
+        changedFiles,
+        commit: commitSha,
+        pushed,
+      };
+      if (!opts.json && fixResult.fixed) {
+        log.ok(`[PR #${prRef}] Addressed ${fixTargets.length} spec review finding(s) at ${commitSha.slice(0, 7)}${pushed ? ' (pushed)' : ''}.`);
+        log.ok('spec lint pre-flight passed');
+      }
+    }
+  }
+
   if (!opts.dryRun && openQuestions.length === 0) {
-    const lintExit = runLint(slug, { repoRoot, json: true });
+    if (!lintChecked) {
+      lintResults = [];
+      lintExit = runLint(slug, { repoRoot, quiet: true, outResults: lintResults });
+      lintChecked = true;
+    }
     if (lintExit === 0) {
       await forge.markReady({ pr: prRef });
       await forge.addLabel({ pr: prRef, label: 'asdlc:spec-review' });
@@ -631,12 +778,28 @@ export async function syncSpecFromPr(changeId, opts = {}) {
       pr: prRef,
       openQuestions,
       humanReplyCount: humanThreadReplies.length + humanIssueComments.length + humanReviews.length,
+      actionableCount: fixTargets.length,
       triage,
+      fix: fixResult,
+      lint: lintChecked ? { pass: lintExit === 0 } : null,
     });
   } else {
-    log.ok(`[PR #${prRef}] Found ${humanThreadReplies.length + humanIssueComments.length + humanReviews.length} human reply/review item(s) for '${slug}'.`);
-    for (const c of humanIssueComments) {
-      log.info(`  [PR Comment] @${c.author?.login}: ${String(c.body || '').replace(/\s+/g, ' ').slice(0, 140)}`);
+    log.ok(`[PR #${prRef}] Found ${humanThreadReplies.length + humanIssueComments.length + humanReviews.length} human reply/review item(s) for '${slug}' (round ${triage.round}/${triage.maxRounds}).`);
+    if (fixTargets.length > 0 && !fixResult?.fixed) {
+      log.warn(`[PR #${prRef}] ${fixTargets.length} actionable finding(s) require spec amendments:`);
+      for (const f of fixTargets) {
+        const loc = f.path ? ` @ ${f.path}${f.line ? `:${f.line}` : ''}` : '';
+        const author = f.author ? `@${f.author}: ` : '';
+        log.plain(`  - ${author}${String(f.body || '').replace(/\s+/g, ' ').slice(0, 280)}${loc}`);
+      }
+      log.info(`  Amend openspec/changes/${slug}/, run \`asdlc lint ${slug}\`, then commit & push.`);
+    } else if (fixTargets.length === 0) {
+      for (const c of humanIssueComments) {
+        log.info(`  [PR Comment] @${c.author?.login}: ${String(c.body || '').replace(/\s+/g, ' ').slice(0, 140)}`);
+      }
+    }
+    if (lintChecked && lintExit !== 0 && !autoFixEnabled) {
+      printGateReport({ title: 'lint', results: lintResults, verbose: Boolean(opts.verbose) });
     }
   }
   return 0;
@@ -655,6 +818,8 @@ export function register(program) {
     .option('--ticket <id>', 'alias for --from-issue (repeatable)', collectOption, [])
     .option('--issue <id>', 'alias for --from-issue (repeatable)', collectOption, [])
     .option('--from-pr <pr>', 'sync human grill answers / spec review comments from a PR (#N)')
+    .option('--fix', 'invoke the planning harness to amend spec artifacts from actionable PR review findings (default in standalone terminal)')
+    .option('--no-fix', 'only triage/print PR review findings; do not invoke the planning harness')
     .option('--design', 'explicitly generate technical design (design.md)')
     .option('--no-design', 'skip generating technical design (design.md)')
     .option('--batch-grill', 'use batch-grill-me (present entire decision frontier in structured batches)')

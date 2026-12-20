@@ -2,6 +2,21 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.5.0] - 2026-12-20 — Spec PR Review Auto-Fix & Preflight TUI Cleanup
+
+### Added
+- **`asdlc new <ID> --from-pr <PR>` now actually fixes actionable spec review findings**:
+  - Standalone terminal runs default to invoking the configured planning harness to amend only `openspec/changes/<ID>/` (`proposal.md`, `specs/**`, `design.md`, `tasks.md`, `clarifications.md`), refresh native `tasks.md`, run quiet lint preflight with bounded self-heal, commit, and push the spec branch.
+  - New flags `--fix` (force harness fix) and `--no-fix` (triage/print only).
+  - Agent-session (`--agent` / AI runtime) and `--json` modes remain read-only: they print actionable findings/structured JSON for the agent/user to amend.
+  - Fails closed on dirty worktree, wrong PR head branch, stale local HEAD, or out-of-scope edits outside the change directory.
+- **Actionable TUI triage**: prints round, actionable finding count, full-enough finding summaries, and next step instead of a single truncated comment line.
+
+### Fixed
+- **No raw lint JSON dump in preflight**: `new --from-pr` (normal and `--json`) captures lint results silently; `--json` emits exactly one machine-readable JSON object; normal output uses compact TUI lines and only expands failed gates.
+- **`apply --from-pr` verification preflight**: captures verify results silently and renders compact TUI/failure gate report instead of duplicating raw gate output.
+- **Planner lint preflight**: respects `--json`/`--quiet` when running lint after spec authoring/repair.
+
 ## [2.4.0] - 2026-12-20 — Merged Auto-Archive, Review Reminders & TUI-Consistent Preflight
 
 ### Changed

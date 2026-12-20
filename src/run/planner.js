@@ -299,6 +299,93 @@ async function invokePlanningHarnessWithRetry({ opts = {}, pol = null, args, onI
   }
 }
 
+export function buildSpecReviewFixPrompt({ slug, prRef, round = 1, findings = [] } = {}) {
+  const lines = [
+    `You are repairing Spec PR #${prRef} review findings for OpenSpec change '${slug}' in this repository (cwd is the repo root).`,
+    `Review round: ${round}.`,
+    '',
+    'Address EVERY actionable review finding below. Blocker and Major findings must be resolved in the spec/design text; advisory findings should be addressed when reasonable.',
+    '',
+    'Review findings:',
+  ];
+  findings.forEach((f, idx) => {
+    const loc = f.path ? ` @ ${f.path}${f.line ? `:${f.line}` : ''}` : '';
+    const author = f.author ? ` (${f.author})` : '';
+    lines.push('', `### Finding ${idx + 1}${loc}${author}`, String(f.body || f.latestBody || '').trim());
+  });
+  lines.push(
+    '',
+    'Rules:',
+    `- Amend ONLY files under \`openspec/changes/${slug}/\` (proposal.md, specs/**/*.md, design.md, tasks.md, clarifications.md if needed).`,
+    '- Preserve settled decisions and existing requirements unless a review finding explicitly requires changing them.',
+    '- Make every new/changed requirement testable with BDD scenarios and ACs mapped to concrete test paths.',
+    '- Do NOT create git commits. Do NOT modify source code or files outside the change directory.',
+    `- End your response with a JSON object {"ok": true, "changeId": "${slug}", "addressed": <number>}.`,
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Standalone spec-PR review fix: drives the planning harness to amend only
+ * openspec/changes/<slug>/ using the actionable review findings, then refreshes
+ * the native tasks.md projection. Does not commit (caller owns git lifecycle).
+ */
+export async function fixSpecFromReviewWithHarness({
+  repoRoot,
+  slug,
+  prRef,
+  round = 1,
+  findings = [],
+  opts = {},
+}) {
+  const hCfg = resolveHarnessConfig({
+    cliHarness: opts.harness,
+    cliImplModel: opts.model,
+    repoRoot,
+  });
+  const probe = await probeHarness(hCfg.harness, { adapterOverride: opts.adapterOverride });
+  if (!probe.ok) {
+    fail(`Harness '${hCfg.harness}' is not available for spec review fixes`, {
+      code: 'HARNESS_UNAVAILABLE',
+      hint: `Install/authenticate '${probe.command}' or amend the spec manually then run \`asdlc lint ${slug}\`.`,
+    });
+  }
+  const pol = loadPolicy(repoRoot);
+  const allowAutoApprove = pol?.runner?.allow_auto_approve !== false;
+  const planTimeoutMs = Number(opts.planTimeoutMs) || 600000;
+  const planStallTimeoutMs = resolvePlanStallTimeoutMs(opts, pol);
+  const logPath = path.join(sddRunDir(repoRoot, slug, 'plan'), `spec-review-fix-r${round}.log`);
+
+  if (!opts.json && !opts.quiet) {
+    log.step(`[PR #${prRef}] invoking ${hCfg.harness}${hCfg.implModel ? ` (${hCfg.implModel})` : ''} to address ${findings.length} spec review finding(s)...`);
+    if (opts.verbose) log.info(`  log: ${path.relative(repoRoot, logPath)}`);
+  }
+
+  const invocation = await invokePlanningHarnessWithRetry({
+    opts,
+    pol,
+    args: {
+      harness: hCfg.harness,
+      role: 'impl',
+      model: hCfg.implModel,
+      prompt: buildSpecReviewFixPrompt({ slug, prRef, round, findings }),
+      cwd: repoRoot,
+      timeoutMs: planTimeoutMs,
+      idleTimeoutMs: planStallTimeoutMs,
+      allowAutoApprove,
+      logPath,
+      adapterOverride: opts.adapterOverride,
+    },
+  });
+  if (invocation?.aborted) return { aborted: true };
+
+  const native = generateTasksFromSpecs(repoRoot, slug, { force: true });
+  if (native.generated && !opts.json && !opts.quiet) {
+    log.ok(`refreshed native tasks.md (${native.taskCount} TDD task(s))`);
+  }
+  return { aborted: false, tasksGenerated: native.generated, taskCount: native.taskCount || 0 };
+}
+
 /**
  * Standalone (no IDE agent) `asdlc new` driver:
  * scaffold is done by `newChange`; this drives the configured planning harness to author
@@ -489,9 +576,9 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
   const native = generateTasksFromSpecs(repoRoot, slug);
   if (native.generated) log.ok(`generated native tasks.md (${native.taskCount} TDD task(s))`);
 
-  log.info(`[standalone] running \`asdlc lint ${slug}\`...`);
+  if (!opts.json && !opts.quiet) log.info(`[standalone] running \`asdlc lint ${slug}\`...`);
   const lintResults = [];
-  let lintCode = runLint(slug, { repoRoot, outResults: lintResults });
+  let lintCode = runLint(slug, { repoRoot, quiet: Boolean(opts.json || opts.quiet), outResults: lintResults });
   if (lintCode !== 0 && Number(opts.lintRepairRounds ?? 2) > 0) {
     lintCode = await repairLintWithHarness({ repoRoot, slug, initialResults: lintResults, opts });
   }
@@ -533,7 +620,7 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
     if (blockers.length === 0) break;
 
     const repairLogPath = path.join(sddRunDir(repoRoot, slug, 'plan'), `lint-fix-${round}.log`);
-    if (!opts.json) {
+    if (!opts.json && !opts.quiet) {
       log.warn(`[standalone] lint found ${blockers.length} blocker(s); running self-heal round ${round}/${maxRepairRounds} via '${hCfg.harness}'...`);
       log.info(`[standalone]   live log: ${path.relative(repoRoot, repairLogPath)}`);
     }
@@ -575,7 +662,7 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
     lintCode = runLint(slug, {
       repoRoot,
       json: false,
-      quiet: Boolean(opts.json),
+      quiet: Boolean(opts.json || opts.quiet),
       outResults: currentResults,
     });
   }

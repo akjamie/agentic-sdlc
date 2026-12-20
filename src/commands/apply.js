@@ -9,6 +9,7 @@ import { lastCommitTouching, git, resolveDefaultBranch, headSha } from '../lib/g
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { createApplyTui } from '../lib/tui.js';
+import { printGateReport } from '../lib/tui.js';
 import { isSinglePrLevel, readEffectiveLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
@@ -1446,12 +1447,33 @@ export async function executeApply(changeId, opts = {}) {
 
     log.step(`[PR #${prRef}] Running verification gates...`);
     // openingPr: true keeps pre-push verify read-only (no risk metadata / tree writes).
-    let verifyExit = runVerify(prSlug, { repoRoot: prRepoRoot, base: cleanTarget, protectedBranch: cleanTarget, openingPr: true });
+    const verifyResults = [];
+    let verifyExit = runVerify(prSlug, {
+      repoRoot: prRepoRoot,
+      base: cleanTarget,
+      protectedBranch: cleanTarget,
+      openingPr: true,
+      json: true,
+      quiet: true,
+      outResults: verifyResults,
+    });
     if (verifyExit !== 0) {
       log.warn(`[PR #${prRef}] Verify failed; retrying once in goal mode...`);
-      verifyExit = runVerify(prSlug, { repoRoot: prRepoRoot, base: cleanTarget, protectedBranch: cleanTarget, openingPr: true });
+      verifyResults.length = 0;
+      verifyExit = runVerify(prSlug, {
+        repoRoot: prRepoRoot,
+        base: cleanTarget,
+        protectedBranch: cleanTarget,
+        openingPr: true,
+        json: true,
+        quiet: true,
+        outResults: verifyResults,
+      });
     }
     if (verifyExit !== 0) {
+      if (verifyResults.length > 0) {
+        printGateReport({ title: 'verify', results: verifyResults, verbose: Boolean(opts.verbose) });
+      }
       fail(`[PR #${prRef}] Verification gates failed after fixing PR comments (run \`asdlc verify ${prSlug}\`)`);
     }
 
