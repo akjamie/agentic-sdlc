@@ -993,6 +993,7 @@ export async function runV2ApplyPipeline({
         });
       }
       if (!opts.json) {
+        tui.setPhase('review');
         tui.printReviewStart(hCfg.reviewHarness, hCfg.reviewModel);
       }
       const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
@@ -1082,6 +1083,7 @@ export async function runV2ApplyPipeline({
           payload: { phase: 'pr_pending', integrationBranch: res.integrationBranch },
         });
       } catch { /* phase checkpoint is advisory */ }
+      if (!opts.json) tui.setPhase('auto-PR');
       const prWorkspace = prepareAutoPrWorkspace({
         repoRoot,
         slug,
@@ -1191,6 +1193,17 @@ export async function runV2ApplyPipeline({
           }
         }
       }
+      } catch (autoPrErr) {
+        if (autoPrErr && typeof autoPrErr === 'object') {
+          autoPrErr.phase = 'auto-PR';
+          if (!String(autoPrErr.message || '').startsWith('[auto-PR]')) {
+            autoPrErr.message = `[auto-PR] ${autoPrErr.message || 'failed'}`;
+          }
+          if (!autoPrErr.hint) {
+            autoPrErr.hint = `Completed tasks/review are preserved. Re-run \`asdlc go ${slug}\` to retry auto-PR.`;
+          }
+        }
+        throw autoPrErr;
       } finally {
         prWorkspace.cleanup();
       }

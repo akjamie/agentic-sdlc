@@ -415,6 +415,7 @@ export async function invokeHarness({
   adapterOverride = null,
   onStdout = null,
   onStderr = null,
+  onStreamEvent = null,
 }) {
   const adapter = adapterOverride || getHarnessAdapter(harness);
   const safeModel = validateModelName(model);
@@ -434,6 +435,24 @@ export async function invokeHarness({
     fs.writeFileSync(logPath, `${header}\n`, 'utf8');
   }
 
+  let streamEventBuf = '';
+  const consumeStreamLines = (chunk, flush = false) => {
+    if (typeof onStreamEvent !== 'function') return;
+    streamEventBuf += String(chunk ?? '');
+    if (flush && streamEventBuf.trim()) streamEventBuf += '\n';
+    let nl;
+    while ((nl = streamEventBuf.indexOf('\n')) >= 0) {
+      const rawLine = streamEventBuf.slice(0, nl).trim();
+      streamEventBuf = streamEventBuf.slice(nl + 1);
+      if (!rawLine.startsWith('{')) continue;
+      try {
+        const obj = JSON.parse(rawLine);
+        if (obj && typeof obj.type === 'string') onStreamEvent(obj);
+      } catch { /* ignore non-JSON progress lines */ }
+    }
+    if (streamEventBuf.length > 1_000_000) streamEventBuf = '';
+  };
+
   const res = await spawnSupervised(adapter.command, args, {
     cwd,
     env,
@@ -444,6 +463,7 @@ export async function invokeHarness({
     input,
     shell: useShell,
     onStdout: (chunk) => {
+      consumeStreamLines(chunk, false);
       if (logPath) {
         try { fs.appendFileSync(logPath, redactSecrets(chunk), 'utf8'); } catch { /* ignore */ }
       }
@@ -456,6 +476,7 @@ export async function invokeHarness({
       if (onStderr) onStderr(chunk);
     },
   });
+  consumeStreamLines('', true);
 
   const parsed = adapter.parseOutput ? adapter.parseOutput(res.stdout) : parseJsonOutput(res.stdout);
 
@@ -705,6 +726,45 @@ export function createHarnessExecutor({
     monitor?.unref?.();
 
     let out;
+    const harnessStats = { steps: 0, tools: 0, stepMs: 0, lastStepAt: 0 };
+    const onStreamEvent = (obj) => {
+      if (obj.type === 'step_start') {
+        harnessStats.steps += 1;
+        harnessStats.lastStepAt = Number(obj.timestamp) || Date.now();
+        emitProg({
+          type: 'harness_progress',
+          taskId: task.id,
+          kind: 'step_start',
+          step: harnessStats.steps,
+          harness,
+        });
+      } else if (obj.type === 'tool_use') {
+        harnessStats.tools += 1;
+        const tool = obj.part?.tool || obj.tool || 'tool';
+        emitProg({
+          type: 'harness_progress',
+          taskId: task.id,
+          kind: 'tool',
+          step: harnessStats.steps,
+          tool,
+          harness,
+        });
+      } else if (obj.type === 'step_finish') {
+        if (harnessStats.lastStepAt > 0) {
+          harnessStats.stepMs += Math.max(0, (Number(obj.timestamp) || Date.now()) - harnessStats.lastStepAt);
+          harnessStats.lastStepAt = 0;
+        }
+        emitProg({
+          type: 'harness_progress',
+          taskId: task.id,
+          kind: 'step_finish',
+          step: harnessStats.steps,
+          reason: obj.part?.reason || obj.reason || null,
+          tokens: obj.part?.tokens || null,
+          harness,
+        });
+      }
+    };
     const invokeWithinBudget = async (invokeArgs) => {
       if (harnessBudgetRemainingMs <= 0) {
         const err = new Error(`Task '${task.id}' harness budget exhausted after ${taskTimeoutMs}ms`);
@@ -717,6 +777,7 @@ export function createHarnessExecutor({
         return await invokeHarness({
           ...invokeArgs,
           timeoutMs: harnessBudgetRemainingMs,
+          onStreamEvent,
         });
       } catch (err) {
         if (err?.code === 'HARNESS_TIMEOUT') {
@@ -846,6 +907,7 @@ export function createHarnessExecutor({
           testCmdHash: baselineTestRun.commandHash,
           testFileTreeHash: baselineTestRun.testFileTreeHash,
           sessionId: out.sessionId,
+          harnessStats: { ...harnessStats, elapsedMs: Date.now() - startedAt },
         };
       }
       return { blocked: true, reason: 'harness_produced_no_commits' };
@@ -1132,6 +1194,7 @@ export function createHarnessExecutor({
       testCmdHash: testRun.commandHash,
       testFileTreeHash: testRun.testFileTreeHash,
       sessionId: out.sessionId,
+      harnessStats: { ...harnessStats, elapsedMs: Date.now() - startedAt },
     };
   };
 }
