@@ -78,8 +78,14 @@ export function newChange(requirement, opts = {}) {
       });
       prefetchedResult = prefetched;
       prefetchedIssues = { [fromIssues[0]]: prefetched.fetched };
-      if (prefetched.title) issueTitle = prefetched.title;
-      if (prefetched.content) issueContent = prefetched.content;
+      const prefetchedStatus = typeof prefetched.fetched === 'object'
+        ? prefetched.fetched?.status
+        : null;
+      // Never derive a change slug from generic deferred-intake placeholder text.
+      if (prefetchedStatus !== 'deferred_to_skill') {
+        if (prefetched.title) issueTitle = prefetched.title;
+        if (prefetched.content) issueContent = prefetched.content;
+      }
     } catch {
       // Intake ingestion will retry and record a deferred_to_skill marker if still unavailable.
     }

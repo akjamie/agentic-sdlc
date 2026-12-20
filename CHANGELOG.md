@@ -2,6 +2,11 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.2.1] - 2026-12-20 — Issue-derived Change Slug Fix
+
+### Fixed
+- **Meaningless placeholder change IDs (`src/commands/new.js`, `src/lib/cliutil.js`)**: Deferred intake placeholders (`External Issue Reference: ...`) are no longer used as issue titles or content for slug derivation. When explicit deferred intake is allowed (IDE/agent mode), the slug now uses the stable issue reference (e.g. `issue-6`) instead of values like `external-issue-reference-6` or `bundled-fallback`. Strict standalone intake still fails fast with `INTAKE_FETCH_FAILED`.
+
 ## [2.2.0] - 2026-12-20 — Workflow Safety, State Contracts & Truthful TUI
 
 ### Added

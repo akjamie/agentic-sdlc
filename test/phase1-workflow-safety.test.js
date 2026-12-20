@@ -84,6 +84,30 @@ test('Phase1 intake: bare issue refs resolve via origin remote; strict fallback 
       const changesDir = path.join(repo2, 'openspec', 'changes');
       const created = fs.existsSync(changesDir) ? fs.readdirSync(changesDir) : [];
       assert.deepEqual(created, [], 'failed intake must not scaffold a change directory');
+
+      // Explicit deferred-intake mode (used by IDE/agent sessions) must still
+      // fall back to a stable issue reference, never a placeholder-derived slug.
+      const repo3 = initRepo('asdlc-phase1-deferred-');
+      try {
+        gitExec(['remote', 'add', 'origin', 'https://github.com/acme/demo.git'], repo3);
+        const deferredSlug = newChange(null, {
+          repoRoot: repo3,
+          openspec: false,
+          fromIssue: ['99'],
+          issueFetcher: () => ({
+            provider: 'github',
+            status: 'deferred_to_skill',
+            title: null,
+            content: 'External Issue Reference: acme/demo#99\nResolved via skill tier: bundled-fallback',
+          }),
+          allowDeferredIntake: true,
+          env: {},
+        });
+        assert.equal(deferredSlug, 'issue-99');
+        assert.doesNotMatch(deferredSlug, /fallback|reference/);
+      } finally {
+        fs.rmSync(repo3, { recursive: true, force: true });
+      }
     } finally {
       fs.rmSync(repo2, { recursive: true, force: true });
     }

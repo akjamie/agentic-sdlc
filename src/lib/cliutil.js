@@ -77,8 +77,13 @@ function isTechnicalSlugToken(token) {
  * terms (HandState/applyHandAction/finishOrder), then fall back to ordinary
  * English prose words. Used when an issue title is CJK-only.
  */
+function isDeferredPlaceholderContent(content) {
+  return /^\s*External (?:Issue|Confluence) Reference:/im.test(String(content ?? ''));
+}
+
 export function extractIssueContentSlugKeywords(content, { maxWords = 4 } = {}) {
-  const cleaned = String(content ?? '')
+  const safeContent = isDeferredPlaceholderContent(content) ? '' : content;
+  const cleaned = String(safeContent ?? '')
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<\/?untrusted-external-ticket[^>]*>/g, ' ')
     .replace(/^\s*#\s*\[[A-Z]+-\d+\][^\n]*$/gm, ' ')
