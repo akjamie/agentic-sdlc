@@ -1,7 +1,40 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { exists } from './fs.js';
 
 const GIT_MAX_BUFFER = 128 * 1024 * 1024;
+
+/**
+ * Run `git push` with captured stdio so transport progress, ref listings and
+ * GitHub's "create a pull request" hint never leak raw into the TUI. The
+ * caller prints its own compact status line and only surfaces `detail` on
+ * failure (or `output` in --verbose mode).
+ */
+export function gitPush(args, cwd = process.cwd()) {
+  const res = spawnSync('git', ['-c', 'core.quotepath=off', ...args], {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: GIT_MAX_BUFFER,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const raw = [res.stderr, res.stdout].filter(Boolean).join('\n').trim();
+  if (!res.error && res.status === 0) {
+    return { ok: true, output: raw, detail: '' };
+  }
+  return {
+    ok: false,
+    output: raw,
+    detail: summarizePushFailure(raw || res.error?.message),
+  };
+}
+
+export function summarizePushFailure(text, fallback = 'git push failed') {
+  const lines = String(text || '')
+    .split(/\r?\n|\r/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const key = lines.find((l) => /^(fatal|error):|!\s*\[|rejected|denied|does not appear|failed/i.test(l));
+  return (key || lines[0] || fallback).slice(0, 240);
+}
 
 export function git(args, cwd = process.cwd(), { allowFail = false } = {}) {
   try {

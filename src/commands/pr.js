@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { exists, readText, writeText } from '../lib/fs.js';
 import { changeDir } from '../lib/paths.js';
 import { requireRepo, toChangeSlug } from '../lib/cliutil.js';
-import { git, isGitRepo, changeOnRef, lastCommitTouching, safeCommit, resolveDefaultBranch } from '../lib/git.js';
+import { git, gitPush, isGitRepo, changeOnRef, lastCommitTouching, safeCommit, resolveDefaultBranch } from '../lib/git.js';
 import { loadPolicy, matchesAny } from '../lib/policy.js';
 import { runLint } from './lint.js';
 import { runVerify } from './verify.js';
@@ -211,12 +211,17 @@ export function ensureOriginRemote(repoRoot, { targetBranch = 'main', cliOrg = n
   try {
     execFn('gh', ['repo', 'create', targetSlug, '--private', '--source=.', '--remote=origin'], {
       cwd: repoRoot,
-      stdio: 'inherit',
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
     const base = String(targetBranch || 'main').replace(/^origin\//, '');
     const hasBase = git(['rev-parse', '--verify', base], repoRoot, { allowFail: true }) !== null;
     if (hasBase) {
-      execFn('git', ['push', '-u', 'origin', base], { cwd: repoRoot, stdio: 'inherit' });
+      execFn('git', ['push', '-u', 'origin', base], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
     }
     const createdUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
     if (createdUrl) {
@@ -456,18 +461,20 @@ export async function createPR(changeId, targetBranch, opts = {}) {
   if (remoteUrl) {
     log.step(`pushing branch '${currentBranch}' to origin...`);
     const pushArgs = ['-c', 'http.postBuffer=524288000', 'push', '-u', 'origin', currentBranch];
-    try {
-      execFileSync('git', pushArgs, { cwd: repoRoot, stdio: 'inherit' });
-      log.ok(`pushed branch '${currentBranch}' to origin`);
-    } catch (firstErr) {
-      log.warn(`git push failed (${firstErr.message}); retrying once...`);
-      try {
-        execFileSync('git', pushArgs, { cwd: repoRoot, stdio: 'inherit' });
-        log.ok(`pushed branch '${currentBranch}' to origin`);
-      } catch (err) {
-        fail(`git push to origin failed: ${err.message}`);
+    let push = gitPush(pushArgs, repoRoot);
+    if (!push.ok) {
+      log.warn(`git push failed (${push.detail}); retrying once...`);
+      push = gitPush(pushArgs, repoRoot);
+    }
+    if (!push.ok) {
+      fail(`git push to origin failed: ${push.detail}`);
+    }
+    if (opts.verbose && !opts.quiet && !opts.json && push.output) {
+      for (const line of push.output.split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean)) {
+        log.info(`  ${line}`);
       }
     }
+    log.ok(`pushed branch '${currentBranch}' to origin`);
   } else {
     log.warn('git push skipped: no origin remote configured');
   }
@@ -850,6 +857,8 @@ export function register(program) {
     .option('--lang <lang>', 'PR summary language: en (default) | zh-CN')
     .option('--draft', 'open a Draft Spec PR (asdlc:needs-grill) when clarifications.md still has [OPEN] items')
     .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')
+    .option('--verbose', 'expand pre-flight gates and push transport details')
+    .option('--quiet', 'suppress verbose detail output')
     .option('--repo-root <path>')
     .action(async (changeId, targetBranch, opts) => {
       await createPR(changeId, opts.targetBranch || targetBranch, opts);

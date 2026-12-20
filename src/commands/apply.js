@@ -5,7 +5,7 @@ import { Option } from 'commander';
 import { exists, readText, writeText } from '../lib/fs.js';
 import { changeDir, openspecDir, resolveRepoRoot, resolveTasksYamlPath } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, requireAgentRuntime, jsonOut } from '../lib/cliutil.js';
-import { lastCommitTouching, git, resolveDefaultBranch, headSha } from '../lib/git.js';
+import { lastCommitTouching, git, gitPush, resolveDefaultBranch, headSha } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { createApplyTui } from '../lib/tui.js';
@@ -1145,7 +1145,14 @@ export async function runV2ApplyPipeline({
       const prRoot = prWorkspace.repoRoot;
       try {
       const cleanTarget = String(baseBranch || 'main').replace(/^origin\//, '');
-      const prOpts = { mode: opts.mode, org: opts.org, repoRoot: prRoot, runnerMode };
+      const prOpts = {
+        mode: opts.mode,
+        org: opts.org,
+        repoRoot: prRoot,
+        runnerMode,
+        verbose: Boolean(opts.verbose),
+        quiet: Boolean(opts.quiet),
+      };
       const isVerifyFailure = (err) => String(err?.message || '').includes('implementation verification failed');
       const maxVerifyHealRounds = 2;
       if (!opts.json) tui.setPhase('verify + PR');
@@ -1479,10 +1486,18 @@ export async function executeApply(changeId, opts = {}) {
 
     log.step(`[PR #${prRef}] Pushing updated commits to origin...`);
     const pushArgs = ['-c', 'http.postBuffer=524288000', 'push', 'origin', 'HEAD'];
-    try {
-      execFileSync('git', pushArgs, { cwd: prRepoRoot, stdio: 'inherit' });
-    } catch {
-      execFileSync('git', pushArgs, { cwd: prRepoRoot, stdio: 'inherit' });
+    let push = gitPush(pushArgs, prRepoRoot);
+    if (!push.ok) {
+      log.warn(`[PR #${prRef}] git push failed (${push.detail}); retrying once...`);
+      push = gitPush(pushArgs, prRepoRoot);
+    }
+    if (!push.ok) {
+      fail(`[PR #${prRef}] git push failed: ${push.detail}`);
+    }
+    if (opts.verbose && !opts.quiet && !opts.json && push.output) {
+      for (const line of push.output.split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean)) {
+        log.info(`  ${line}`);
+      }
     }
 
     const finalSha = headSha(prRepoRoot);

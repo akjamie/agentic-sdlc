@@ -240,8 +240,73 @@ test('createPR fails fast when origin remote is configured and git push fails', 
 
   await assert.rejects(
     async () => createPR('PUSH-FAIL-1', 'main', { repoRoot: repo }),
-    /git push to origin failed/,
+    (err) => /git push to origin failed/.test(err.message) && !err.message.includes('\n'),
   );
+});
+
+async function captureStd(fn) {
+  const out = [];
+  const err = [];
+  const origOut = process.stdout.write;
+  const origErr = process.stderr.write;
+  process.stdout.write = (chunk) => { out.push(String(chunk)); return true; };
+  process.stderr.write = (chunk) => { err.push(String(chunk)); return true; };
+  try {
+    await fn();
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+  }
+  return { stdout: out.join(''), stderr: err.join('') };
+}
+
+test('pr: git push transport output stays out of default TUI, expands with --verbose, and fails compactly', async () => {
+  const { createPR } = await import('../src/commands/pr.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-pr-push-tui-'));
+  const remote = path.join(root, 'remote.git');
+  const repo = path.join(root, 'repo');
+  try {
+    execFileSync('git', ['init', '-q', '--bare', remote], { cwd: root });
+    fs.mkdirSync(repo);
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'README.md'), '# test\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo });
+    execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo });
+    execFileSync('git', ['remote', 'add', 'origin', remote], { cwd: repo });
+    execFileSync('git', ['push', '-qu', 'origin', 'main'], { cwd: repo });
+
+    scaffold(repo, 'PUSH-TUI-1');
+    execFileSync('git', ['checkout', '-qb', 'spec/push-tui-1'], { cwd: repo });
+    execFileSync('git', ['add', '-A'], { cwd: repo });
+    execFileSync('git', ['commit', '-qm', 'spec(push-tui-1): add spec'], { cwd: repo });
+
+    const normal = await captureStd(() => createPR('PUSH-TUI-1', 'main', { repoRoot: repo }));
+    assert.match(normal.stdout, /pushing branch 'spec\/push-tui-1' to origin/);
+    assert.match(normal.stdout, /pushed branch 'spec\/push-tui-1' to origin/);
+    assert.doesNotMatch(normal.stdout, /Enumerating objects|Counting objects|Delta compression|Writing objects|remote: Create a pull request|\* \[new branch\]/);
+    assert.doesNotMatch(normal.stderr, /Enumerating objects|remote: Create a pull request/);
+
+    // Verbose expands the captured transport summary under the TUI line.
+    fs.appendFileSync(path.join(repo, 'openspec', 'changes', 'push-tui-1', 'proposal.md'), '\n');
+    const verbose = await captureStd(() => createPR('PUSH-TUI-1', 'main', { repoRoot: repo, verbose: true }));
+    assert.match(verbose.stdout, /pushed branch 'spec\/push-tui-1' to origin/);
+    assert.match(verbose.stdout, /^\s+To /m);
+
+    // Failure detail is a single compact line, never the raw multi-line git dump.
+    execFileSync('git', ['remote', 'set-url', 'origin', path.join(root, 'missing.git')], { cwd: repo });
+    fs.appendFileSync(path.join(repo, 'openspec', 'changes', 'push-tui-1', 'proposal.md'), '\n');
+    const failed = await captureStd(async () => {
+      await assert.rejects(
+        () => createPR('PUSH-TUI-1', 'main', { repoRoot: repo }),
+        (err) => /git push to origin failed: /.test(err.message) && !err.message.includes('\n'),
+      );
+    });
+    assert.doesNotMatch(failed.stdout, /Enumerating objects|remote: Create a pull request/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 

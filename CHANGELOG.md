@@ -2,6 +2,15 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.5.2] - 2026-12-20 — Quiet Git Push in TUI
+
+### Fixed
+- **No raw `git push` dump in TUI**: `asdlc pr` and the `asdlc go` auto-PR / PR-fix flows now capture `git push` stdio instead of inheriting it. Default output keeps only the compact TUI lines (`• pushing branch ...` → `✓ pushed branch ...`); transport progress, ref listings, and GitHub's "Create a pull request" hint no longer leak into the terminal.
+- **Compact push failures**: failed pushes surface a single-line reason (e.g. `fatal: ... does not appear to be a git repository`) with one retry, instead of a multi-line raw git error.
+- **`--verbose` expansion**: `asdlc pr --verbose` / `asdlc go --verbose` expands the captured push transport summary; `asdlc pr` now registers `--verbose` and `--quiet`.
+- `ensureOriginRemote` (`gh repo create` / initial push) also captures output to keep auto-created-remote flows TUI-clean.
+- Added regression test covering default-silent push, `--verbose` expansion, and compact failure output.
+
 ## [2.5.1] - 2026-12-20 — Merged-PR Guard & Approval Target Sync
 
 ### Fixed
