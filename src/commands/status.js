@@ -2,7 +2,7 @@ import path from 'node:path';
 import { exists, readText, writeText, walkFiles, listDir } from '../lib/fs.js';
 import { changeDir, openspecDir, CHANGES_DIR, resolveTasksYamlPath } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, jsonOut } from '../lib/cliutil.js';
-import { lastCommitTouching, resolveDefaultBranch } from '../lib/git.js';
+import { lastCommitTouching, resolveDefaultBranch, currentBranch } from '../lib/git.js';
 import { verdictOf } from './lint.js';
 import { findMergedUnarchivedChanges } from './archive.js';
 import { countUncheckedTasks } from './verify.js';
@@ -114,6 +114,8 @@ export function statusChange(changeId, opts = {}) {
           const { ready, downstreamBlocked } = computeReadySet(dagState, parsed.doc);
           payload.dag = {
             run: dagState.run,
+            phase: dagState.phase || null,
+            review: dagState.review || null,
             planHash: dagState.planHash,
             ready,
             downstreamBlocked,
@@ -153,6 +155,20 @@ export function statusChange(changeId, opts = {}) {
           verbose: Boolean(opts.verbose),
         })) {
           log.plain(line);
+        }
+        const intBranch = dagState?.run?.integrationBranch || null;
+        const curBranch = (currentBranch(repoRoot) ?? '').trim();
+        if (intBranch) {
+          const where = curBranch && curBranch !== intBranch
+            ? `isolated integration branch (current checkout: ${curBranch || 'detached'})`
+            : 'current checkout';
+          log.plain(`Implementation: ${intBranch} — ${where}`);
+        }
+        if (dagState?.review) {
+          log.plain(`Review: ${dagState.review.verdict || 'recorded'} @ ${String(dagState.review.headSha || '').slice(0, 8) || 'unknown'}`);
+        }
+        if (dagState?.phase === 'pr_pending') {
+          log.plain('PR: pending (finish auto-PR via `asdlc go <ID> --auto-pr`, or run `asdlc pr <ID>` from the integration branch)');
         }
       } catch { /* ignore ledger read errors in human status */ }
     }

@@ -2,6 +2,11 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.2.6] - 2026-12-20 — Truthful Status for Isolated Implementation & PR Pending
+
+### Fixed
+- **`asdlc status <ID>` (`src/commands/status.js`)**: now explicitly prints the implementation integration branch when it differs from the current checkout, review verdict/head SHA, and `PR: pending` when auto-PR/verify has not completed. `status --json` includes `dag.phase` and `dag.review`. This prevents the misleading "Ready to Verify" view when code lives in an isolated integration worktree rather than the current branch.
+
 ## [2.2.5] - 2026-12-20 — Archive Debt Gate, Archive Commit & Graph Ordering
 
 ### Added
