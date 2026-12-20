@@ -2,6 +2,13 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.5.1] - 2026-12-20 — Merged-PR Guard & Approval Target Sync
+
+### Fixed
+- **`asdlc new --from-pr` refuses merged/closed PRs**: forge adapters now expose PR `state`, `mergedAt`, `isDraft`, and `baseRefName`; `syncSpecFromPr` fails closed with `PR_ALREADY_MERGED` (hint: fetch/switch target + `asdlc approve`) or `PR_CLOSED`, without invoking the harness, committing, or pushing to a merged PR branch.
+- **`asdlc approve` syncs target branch automatically**: fetches `origin/<target>`, switches a clean checkout to the target branch, and fast-forwards stale local target to the remote merge commit before checking merged-spec evidence. Fails closed with `APPROVE_DIRTY_WORKTREE` / `APPROVE_TARGET_DIVERGED` / `APPROVE_TARGET_SYNC_FAILED`; when the spec is not merged yet it does not switch branches.
+- Added regression tests for merged-PR refusal and stale `origin/main` approval flow.
+
 ## [2.5.0] - 2026-12-20 — Spec PR Review Auto-Fix & Preflight TUI Cleanup
 
 ### Added

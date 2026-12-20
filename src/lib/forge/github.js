@@ -8,6 +8,10 @@ query PullRequestReviewThreads($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       reviewDecision
+      state
+      mergedAt
+      isDraft
+      baseRefName
       headRefOid
       headRefName
       commits(last: 1) { nodes { commit { committedDate, oid } } }
@@ -138,7 +142,7 @@ export function createGitHubAdapter({ repoRoot = null, remoteUrl = null, exec = 
         });
       }
 
-      const viewRes = run('gh', ['pr', 'view', prRef, '--json', 'comments,reviews,reviewDecision']);
+      const viewRes = run('gh', ['pr', 'view', prRef, '--json', 'comments,reviews,reviewDecision,state,isDraft,mergedAt,baseRefName']);
       ensureOk(viewRes, 'PR_FETCH_FAILED', `gh pr view for PR #${prRef}`);
 
       let viewJson;
@@ -170,6 +174,10 @@ export function createGitHubAdapter({ repoRoot = null, remoteUrl = null, exec = 
 
       return {
         reviewDecision,
+        state: prNode.state || viewJson?.state || null,
+        mergedAt: prNode.mergedAt || viewJson?.mergedAt || null,
+        isDraft: typeof prNode.isDraft === 'boolean' ? prNode.isDraft : Boolean(viewJson?.isDraft),
+        baseRefName: prNode.baseRefName || viewJson?.baseRefName || null,
         headRefName: prNode.headRefName || null,
         headRefOid: prNode.headRefOid || null,
         reviewThreads: rawThreads,

@@ -581,6 +581,20 @@ export async function syncSpecFromPr(changeId, opts = {}) {
     if (!opts.json) log.warn(w);
   }
 
+  const prState = String(fetched?.state || '').toUpperCase();
+  if (prState === 'MERGED' || fetched?.mergedAt) {
+    fail(`Spec PR #${prRef} is already merged; refusing to sync or auto-fix a merged PR`, {
+      code: 'PR_ALREADY_MERGED',
+      hint: `Run \`git fetch origin && git checkout ${fetched?.baseRefName || 'main'} && git pull --ff-only\`, then \`asdlc approve ${slug}\`.`,
+    });
+  }
+  if (prState === 'CLOSED') {
+    fail(`Spec PR #${prRef} is closed without merge; refusing to sync or auto-fix it`, {
+      code: 'PR_CLOSED',
+      hint: 'Reopen the PR or start a new change; closed unmerged PRs cannot be amended by --from-pr.',
+    });
+  }
+
   const threads = fetched?.threads || fetched?.reviewThreads || [];
   const issueComments = fetched?.issueComments || [];
   const reviews = fetched?.reviews || [];

@@ -132,6 +132,45 @@ test('new --from-pr: standalone default invokes planning harness, amends spec, l
   }
 });
 
+test('new --from-pr refuses already-merged PR without mutating spec or invoking harness', async () => {
+  const slug = 'feat-refund';
+  const { repo, cdir, branch, head } = makeSpecRepo(slug);
+  try {
+    const before = fs.readFileSync(path.join(cdir, 'specs', 'refund', 'spec.md'), 'utf8');
+    const beforeHead = git(['rev-parse', 'HEAD'], repo);
+    const forge = {
+      fetchThreads: () => ({
+        state: 'MERGED',
+        mergedAt: '2026-12-20T12:04:10Z',
+        baseRefName: 'main',
+        reviewDecision: null,
+        warnings: [],
+        headRefName: branch,
+        headRefOid: head,
+        threads: [],
+        issueComments: [{ id: 'IC_1', author: { login: 'tech-lead' }, body: '<!-- asdlc:review-round:1 -->\n## 🤖 AI Spec Review — `feat-refund`\n> **Verdict**: 🔴 NEEDS_REVISION\n1. **[Blocker]** x' }],
+        reviews: [],
+      }),
+      markReady: () => { throw new Error('must not markReady merged PR'); },
+      addLabel: () => { throw new Error('must not label merged PR'); },
+    };
+    await assert.rejects(
+      () => syncSpecFromPr(slug, {
+        repoRoot: repo,
+        fromPr: '57',
+        forge,
+        fix: true,
+        adapterOverride: makeFixAdapter('<!-- should-not-run -->'),
+      }),
+      (err) => err?.code === 'PR_ALREADY_MERGED' && /asdlc approve feat-refund/.test(err.hint || ''),
+    );
+    assert.equal(fs.readFileSync(path.join(cdir, 'specs', 'refund', 'spec.md'), 'utf8'), before);
+    assert.equal(git(['rev-parse', 'HEAD'], repo), beforeHead);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('new --from-pr --json emits one machine-readable JSON object (no raw lint JSON dump)', async () => {
   const slug = 'feat-refund';
   const { repo, branch, head } = makeSpecRepo(slug);
