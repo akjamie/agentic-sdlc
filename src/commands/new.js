@@ -14,7 +14,7 @@ import { inferInitialLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode } from '../lib/config.js';
 import { resolveLanguage } from '../lib/i18n.js';
 import { ingestIntakeSources, extractIntakeContext, parseTicketSpec, prefetchIssueSource, normalizeIssueReference } from '../lib/intake.js';
-import { preflightStandaloneNew } from '../lib/preflight.js';
+import { preflightStandaloneNew, resolveBaseRefInfo } from '../lib/preflight.js';
 import { findMergedUnarchivedChanges, archiveMergedChanges } from './archive.js';
 import { recordEvent } from '../lib/telemetry.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
@@ -41,7 +41,7 @@ function ensureFeatureBranch(repoRoot, branchName, baseBranch) {
   const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
   if (curBranch !== baseBranch) return;
   const existsBranch = git(['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], repoRoot, { allowFail: true }) !== null;
-  const res = git(existsBranch ? ['checkout', branchName] : ['checkout', '-b', branchName], repoRoot, { allowFail: true });
+  const res = git(existsBranch ? ['checkout', branchName] : ['checkout', '-b', branchName, baseBranch], repoRoot, { allowFail: true });
   const after = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
   if (res === null || after !== branchName) {
     fail(`Failed to switch from '${baseBranch}' to '${branchName}'`, {
@@ -360,7 +360,11 @@ _(unavailable - graph query error)_
   const metaPath = path.join(cdir, '.openspec.yaml');
   if (exists(metaPath)) {
     const existing = readText(metaPath).trimEnd();
-    writeText(metaPath, `${existing}\nrequirement: ${JSON.stringify(groundedReq)}\ngrillMode: "${grillMode}"\nchangeType: "${changeType}"\nworkflowMode: "${workflowMode}"\ngovernanceMode: "${resolvedMode}"\nlevel: "${level}"\nlevelReason: ${JSON.stringify(levelReason)}\n`);
+    const baseInfo = resolveBaseRefInfo(repoRoot, opts);
+    const baseLines = baseInfo.baseSha
+      ? `\nbaseBranch: "${baseInfo.baseBranch}"\nbaseRef: "${baseInfo.baseRef}"\nbaseSha: "${baseInfo.baseSha}"`
+      : '';
+    writeText(metaPath, `${existing}\nrequirement: ${JSON.stringify(groundedReq)}\ngrillMode: "${grillMode}"\nchangeType: "${changeType}"\nworkflowMode: "${workflowMode}"\ngovernanceMode: "${resolvedMode}"\nlevel: "${level}"\nlevelReason: ${JSON.stringify(levelReason)}${baseLines}\n`);
   }
 
   if (workflowMode === 'single-pr') {
@@ -637,6 +641,7 @@ export function register(program) {
     .command('new [requirement]')
     .description('start a spec: scaffold + refresh the graph + explore.md + clarifications.md (for grilling)')
     .option('--id <slug>', 'explicit change slug (override auto-derivation)')
+    .option('--base <ref>', 'base branch/ref to branch from (default: repo policy / origin HEAD)')
     .option('--query <q>', 'graph query terms (default: extracted requirement terms)')
     .option('--from-file <path>', 'local requirement/PRD/schema file to snapshot (repeatable)', collectOption, [])
     .option('--file <path>', 'alias for --from-file (repeatable)', collectOption, [])

@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { git, resolveDefaultBranch } from './git.js';
+import { exists } from './fs.js';
+import { readYaml } from './yaml.js';
 import { fail } from './errors.js';
 import { log } from './log.js';
 
@@ -56,10 +58,40 @@ export function assertCleanWorktree(repoRoot, {
   });
 }
 
+function readPolicyBaseBranch(repoRoot) {
+  for (const rel of ['.sdlc/policy.yaml', '.sdd/policy.yaml']) {
+    const p = path.join(repoRoot, rel);
+    if (!exists(p)) continue;
+    try {
+      const y = readYaml(p) || {};
+      const raw = y?.branching?.base_branch ?? y?.base_branch;
+      if (raw) return String(raw).replace(/^origin\//, '');
+    } catch { /* ignore malformed policy here; policy loader validates later */ }
+  }
+  return null;
+}
+
 export function resolveLocalBaseBranch(repoRoot, opts = {}) {
-  const explicit = opts.targetBranch || opts.protectedBranch || opts.baseBranch;
+  const explicit = opts.base || opts.targetBranch || opts.protectedBranch || opts.baseBranch;
   if (explicit) return String(explicit).replace(/^origin\//, '');
+  if (opts.env?.ASDLC_BASE_BRANCH) return String(opts.env.ASDLC_BASE_BRANCH).replace(/^origin\//, '');
+  if (process.env.ASDLC_BASE_BRANCH) return String(process.env.ASDLC_BASE_BRANCH).replace(/^origin\//, '');
+  const policyBase = readPolicyBaseBranch(repoRoot);
+  if (policyBase) return policyBase;
   return resolveDefaultBranch(repoRoot).replace(/^origin\//, '');
+}
+
+/**
+ * Resolve the concrete base branch/ref/SHA used for a new change.
+ * Prefers origin/<base> when present; otherwise the local base branch.
+ */
+export function resolveBaseRefInfo(repoRoot, opts = {}) {
+  const baseBranch = resolveLocalBaseBranch(repoRoot, opts);
+  const originRef = `origin/${baseBranch}`;
+  const hasOriginRef = git(['rev-parse', '--verify', originRef], repoRoot, { allowFail: true }) !== null;
+  const baseRef = hasOriginRef ? originRef : baseBranch;
+  const baseSha = (git(['rev-parse', '--verify', baseRef], repoRoot, { allowFail: true }) || '').trim() || null;
+  return { baseBranch, baseRef, baseSha };
 }
 
 export function currentBranchName(repoRoot) {
@@ -76,32 +108,67 @@ export function preflightStandaloneNew(repoRoot, opts = {}) {
   const baseBranch = resolveLocalBaseBranch(repoRoot, opts);
   const current = currentBranchName(repoRoot);
   if (opts.resume) {
-    return { baseBranch, currentBranch: current, switchedFrom: null };
+    return { ...resolveBaseRefInfo(repoRoot, opts), currentBranch: current, switchedFrom: null };
   }
   assertCleanWorktree(repoRoot, {
     code: 'DIRTY_WORKTREE',
     hint: 'Commit or stash local changes, or finish the previous archive/metadata update before starting a new change.',
   });
-  if (current === baseBranch) {
-    return { baseBranch, currentBranch: current, switchedFrom: null };
+
+  // Refresh the base from origin when available so new branches never start
+  // from a stale local default branch.
+  const hasOriginRemote = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true }) !== null;
+  if (hasOriginRemote && opts.fetch !== false && !process.env.NODE_TEST_CONTEXT) {
+    git(['fetch', '--quiet', '--no-tags', 'origin', baseBranch], repoRoot, { allowFail: true });
   }
-  const existsBase = git(['rev-parse', '--verify', `refs/heads/${baseBranch}`], repoRoot, { allowFail: true }) !== null;
-  let checkoutOut = null;
-  if (existsBase) {
-    checkoutOut = git(['checkout', baseBranch], repoRoot, { allowFail: true });
-  } else {
-    // Try to create a local tracking branch from origin/<baseBranch>.
-    checkoutOut = git(['checkout', '-b', baseBranch, '--track', `origin/${baseBranch}`], repoRoot, { allowFail: true });
+
+  if (current !== baseBranch) {
+    const existsBase = git(['rev-parse', '--verify', `refs/heads/${baseBranch}`], repoRoot, { allowFail: true }) !== null;
+    let checkoutOut = null;
+    if (existsBase) {
+      checkoutOut = git(['checkout', baseBranch], repoRoot, { allowFail: true });
+    } else {
+      // Try to create a local tracking branch from origin/<baseBranch>.
+      checkoutOut = git(['checkout', '-b', baseBranch, '--track', `origin/${baseBranch}`], repoRoot, { allowFail: true });
+    }
+    const afterCheckout = currentBranchName(repoRoot);
+    if (checkoutOut === null || afterCheckout !== baseBranch) {
+      fail(`Cannot start a new change from stale branch '${current || 'detached'}'`, {
+        code: 'BRANCH_PREFLIGHT_FAILED',
+        hint: `Run: git checkout ${baseBranch} && asdlc new ...`,
+      });
+    }
+    log.info(`preflight: switched to base branch '${baseBranch}' from '${current || 'detached'}'`);
   }
-  const after = currentBranchName(repoRoot);
-  if (checkoutOut === null || after !== baseBranch) {
-    fail(`Cannot start a new change from stale branch '${current || 'detached'}'`, {
-      code: 'BRANCH_PREFLIGHT_FAILED',
-      hint: `Run: git checkout ${baseBranch} && asdlc new ...`,
-    });
+
+  const originRef = `origin/${baseBranch}`;
+  const hasOriginRef = git(['rev-parse', '--verify', originRef], repoRoot, { allowFail: true }) !== null;
+  if (hasOriginRef) {
+    const counts = (git(['rev-list', '--left-right', '--count', `${baseBranch}...${originRef}`], repoRoot, { allowFail: true }) || '').trim();
+    const [aheadRaw, behindRaw] = counts.split(/\s+/);
+    const ahead = Number(aheadRaw) || 0;
+    const behind = Number(behindRaw) || 0;
+    if (ahead > 0) {
+      fail(`Base branch '${baseBranch}' is ahead of '${originRef}' by ${ahead} commit(s)`, {
+        code: 'BASE_BRANCH_AHEAD',
+        hint: `Push or reset '${baseBranch}' so new branches do not include unpushed commits; then retry.`,
+      });
+    }
+    if (behind > 0) {
+      const ff = git(['merge', '--ff-only', originRef], repoRoot, { allowFail: true });
+      if (ff === null) {
+        fail(`Cannot fast-forward '${baseBranch}' to '${originRef}' (${behind} commit(s) behind)`, {
+          code: 'BASE_BRANCH_SYNC_FAILED',
+          hint: `Resolve local base branch state, then retry asdlc new.`,
+        });
+      }
+      log.info(`preflight: fast-forwarded '${baseBranch}' to '${originRef}' (${behind} commit(s))`);
+    }
   }
-  log.info(`preflight: switched to base branch '${baseBranch}' from '${current || 'detached'}'`);
-  return { baseBranch, currentBranch: after, switchedFrom: current };
+
+  const info = resolveBaseRefInfo(repoRoot, opts);
+  log.info(`preflight: base ${info.baseRef}@${String(info.baseSha || '').slice(0, 8) || 'unknown'}`);
+  return { ...info, currentBranch: currentBranchName(repoRoot), switchedFrom: current === baseBranch ? null : current };
 }
 
 export function isPathInsideRoot(repoRoot, rel) {

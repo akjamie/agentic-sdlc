@@ -2,6 +2,18 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.2.8] - 2026-12-20 — Explicit Base Contract & Remote-Synced Branching
+
+### Added
+- **Base branch contract (`src/lib/preflight.js`, `src/lib/git.js`, `src/commands/new.js`)**:
+  - `asdlc new --base <ref>` and repo policy `branching.base_branch` (`.sdlc/policy.yaml` / `.sdd/policy.yaml`) + `ASDLC_BASE_BRANCH`.
+  - Remote default branch resolved dynamically from `refs/remotes/origin/HEAD` instead of hardcoding `main`/`master`.
+  - New changes record `baseBranch`, `baseRef`, and `baseSha` in `.openspec.yaml`.
+  - Feature branches (`spec/<slug>`, `impl/<slug>`) are created explicitly from the resolved base branch.
+
+### Fixed
+- **Stale local base prevention**: standalone `new` preflight fetches the base from `origin` when available, fast-forwards a strictly-behind clean base, and fails closed (`BASE_BRANCH_AHEAD` / `BASE_BRANCH_SYNC_FAILED`) instead of silently branching from a stale or diverged local default branch.
+
 ## [2.2.7] - 2026-12-20 — PR Comment Fix Branch/Head Safety & Protected Path Restore Guard
 
 ### Fixed

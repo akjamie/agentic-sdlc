@@ -132,6 +132,9 @@ export function getBatchGitFiles(cwd = process.cwd(), ref = 'HEAD', filePaths = 
 }
 
 export function resolveDefaultBranch(repoRoot) {
+  // Prefer the remote's advertised default branch (origin/HEAD), never hardcode main/master.
+  const remoteHead = git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], repoRoot, { allowFail: true });
+  if (remoteHead && /^origin\/\S+/.test(remoteHead.trim())) return remoteHead.trim();
   for (const candidate of ['origin/main', 'origin/master', 'main', 'master', 'HEAD']) {
     const existsRef = git(['rev-parse', '--verify', candidate], repoRoot, { allowFail: true });
     if (existsRef) return candidate;
