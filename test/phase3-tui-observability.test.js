@@ -136,15 +136,8 @@ console.log(JSON.stringify({ sessionId: 's2', result: 'done', text: 'done' }));
       buildArgs: () => ['-e', commitScript],
       parseOutput: adapter.parseOutput,
     };
-    const exec = createHarnessExecutor({
-      harness: 'opencode',
-      repoRoot: tmp,
-      slug: 'stream-demo',
-      adapterOverride: execAdapter,
-    });
     const baseSha = gitExec(['rev-parse', 'HEAD'], tmp);
     const progress = [];
-    (exec); // ensure function exists
     const res = await createHarnessExecutor({
       harness: 'opencode',
       repoRoot: tmp,
