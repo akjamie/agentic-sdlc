@@ -125,6 +125,9 @@ function finish(results, policy, opts = {}) {
     if (status === 'fail') failed += 1;
     return { ...r, status };
   });
+  if (Array.isArray(opts.outResults)) {
+    opts.outResults.push(...processed);
+  }
 
   // Telemetry Fail-Silent Logging (Harness Observability)
   try {
@@ -194,6 +197,10 @@ ${tableRows}
     ].join('\n');
     writeText(path.resolve(opts.repoRoot, opts.report), reportMd);
     if (!opts.json) log.ok(`exported verification audit report -> ${opts.report}`);
+  }
+
+  if (opts.quiet) {
+    return failed ? 1 : 0;
   }
 
   if (opts.json) {

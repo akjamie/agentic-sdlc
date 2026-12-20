@@ -2,6 +2,16 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.4.0] - 2026-12-20 — Merged Auto-Archive, Review Reminders & TUI-Consistent Preflight
+
+### Changed
+- **Merged changes auto-archive by default**: `asdlc new` now auto-archives completed changes already merged into the source branch, commits the archive output, and logs the archived slugs + commit SHA. `--no-archive-merged` keeps the fail-closed `PENDING_ARCHIVE` gate; `--archive-merged` remains a compatibility alias.
+- **Unmerged ready-for-review reminder only**: open non-draft PRs (or explicitly `ready_for_review` changes) print a reminder with PR number/URL and are never archived or blocked. Draft / in-progress changes stay quiet; closed-unmerged PRs are called out for manual attention; offline state is marked `state unverified`.
+- **Status portfolio**: shows `Ready for review` reminders and `Archive pending` with auto-archive guidance; `status --json` includes `readyForReview` and `archivePending`.
+- **Preflight TUI**: `asdlc new` preflight now prints one compact TUI line by default (`✓ preflight passed · source origin/main@<sha> ...`), a structured checklist with `--verbose`, and stays silent in `--quiet`/`--json`.
+- **PR pre-flight output**: `asdlc pr` captures lint/verify results and prints one compact pre-flight line on success; failures expand compactly via the shared gate report, and `--verbose` expands all checks. No more duplicate verify report + PR summary lines.
+- **PR metadata stays clean**: `asdlc pr` commits `.openspec.yaml` metadata updates (`targetBranch`, `lastPrType`, `prUrl`) and pushes the branch when a remote exists, instead of leaving dirty metadata in the checkout.
+
 ## [2.3.0] - 2026-12-20 — Auto-Merge Matrix, Goal/Auto Defaults & Truthful Mode Semantics
 
 ### Added

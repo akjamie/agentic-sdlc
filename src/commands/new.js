@@ -1,5 +1,4 @@
 import path from 'node:path';
-import readline from 'node:readline';
 import { exists, readText, writeText, ensureDir, walkFiles } from '../lib/fs.js';
 import { changeDir, schemaAssetDir, resolveRepoRoot } from '../lib/paths.js';
 import { requireRepo, deriveChangeSlug, deriveIssueChangeSlug, extractRequirementTerms, isAgentRuntime, toChangeSlug, jsonOut } from '../lib/cliutil.js';
@@ -15,7 +14,13 @@ import { resolveWorkflowMode, resolveRunnerMode } from '../lib/config.js';
 import { resolveLanguage } from '../lib/i18n.js';
 import { ingestIntakeSources, extractIntakeContext, parseTicketSpec, prefetchIssueSource, normalizeIssueReference } from '../lib/intake.js';
 import { preflightStandaloneNew, resolveSourceRefInfo, resolveSourceBranch } from '../lib/preflight.js';
-import { findMergedUnarchivedChanges, archiveMergedChanges } from './archive.js';
+import {
+  findMergedUnarchivedChanges,
+  findReviewReadyChanges,
+  formatReviewReadyReminders,
+  archiveMergedChanges,
+  refreshArchiveTargetRef,
+} from './archive.js';
 import { recordEvent } from '../lib/telemetry.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
 import { triagePullRequest, isBotOrSelfAuthor } from '../lib/triage.js';
@@ -51,44 +56,61 @@ function ensureFeatureBranch(repoRoot, branchName, sourceBranch) {
   }
 }
 
-function askYesNo(question, defaultYes = true) {
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    rl.question(`${question} [${defaultYes ? 'Y/n' : 'y/N'}] `, (ans) => {
-      rl.close();
-      const s = String(ans ?? '').trim().toLowerCase();
-      resolve(s === '' ? defaultYes : (s === 'y' || s === 'yes'));
-    });
+function printReviewReadyReminders(repoRoot, targetRef, opts = {}) {
+  if (opts.json || opts.quiet) return;
+  const reminders = findReviewReadyChanges(repoRoot, {
+    targetBranch: targetRef,
+    fetchPrState: opts.fetchPrState,
+    ghRunner: opts.ghRunner,
   });
+  const text = formatReviewReadyReminders(reminders, { targetRef });
+  if (!text) return;
+  const lines = text.split('\n');
+  log.warn(lines[0]);
+  for (const line of lines.slice(1)) log.plain(line);
 }
 
-async function maybeArchivePendingBeforeNew(repoRoot, opts = {}) {
+function handleArchiveDebtBeforeNew(repoRoot, opts = {}) {
   if (opts.resume || opts.skipArchiveGate === true) return;
-  const targetRef = opts.archiveTargetRef || resolveDefaultBranch(repoRoot);
-  const pending = findMergedUnarchivedChanges(repoRoot, { targetBranch: targetRef });
-  if (pending.length === 0) return;
-  if (opts.archiveMerged === true) {
-    log.step(`Archiving ${pending.length} merged change(s) before new: ${pending.join(', ')}`);
-    archiveMergedChanges({ ...opts, repoRoot, targetBranch: targetRef });
-    return;
-  }
-  if (process.stdin.isTTY && process.stdout.isTTY && !opts.json) {
-    log.warn(`Merged changes pending archive (${targetRef}):`);
-    for (const slug of pending) log.plain(`  - ${slug}`);
-    const yes = await askYesNo('Archive and commit them before starting a new change?', true);
-    if (!yes) {
-      fail(`Refusing to start a new change with pending archive: ${pending.join(', ')}`, {
+  const changesRoot = path.join(repoRoot, 'openspec', 'changes');
+  if (!exists(changesRoot)) return;
+
+  const sourceBranch = resolveSourceBranch(repoRoot, opts);
+  const hasOriginSource = git(['rev-parse', '--verify', `origin/${sourceBranch}`], repoRoot, { allowFail: true }) !== null;
+  const targetRef = opts.archiveTargetRef || (hasOriginSource ? `origin/${sourceBranch}` : sourceBranch);
+  refreshArchiveTargetRef(repoRoot, targetRef, { fetch: opts.fetchArchive !== false });
+
+  const pendingArchive = findMergedUnarchivedChanges(repoRoot, { targetBranch: targetRef });
+  if (pendingArchive.length > 0) {
+    if (opts.archiveMerged === false) {
+      fail(`Cannot start a new change: merged changes are pending archive:\n${pendingArchive.map((s) => `  - ${s}`).join('\n')}`, {
         code: 'PENDING_ARCHIVE',
-        hint: 'Run `asdlc archive --merged` then retry `asdlc new`.',
+        hint: 'Run `asdlc archive --merged` (or omit `--no-archive-merged` to auto-archive before `asdlc new`).',
       });
     }
-    archiveMergedChanges({ ...opts, repoRoot, targetBranch: targetRef });
-    return;
+    const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+    const targetBase = String(targetRef).replace(/^origin\//, '');
+    if (curBranch && curBranch !== 'HEAD' && targetBase && curBranch !== targetBase) {
+      fail(`Cannot auto-archive merged changes while checked out on '${curBranch}' (archive target: '${targetBase}')`, {
+        code: 'ARCHIVE_WRONG_BRANCH',
+        hint: `Switch to '${targetBase}' (e.g. \`git checkout ${targetBase}\`) and retry \`asdlc new\`.`,
+      });
+    }
+    if (!opts.json && !opts.quiet) {
+      log.step(`auto-archiving ${pendingArchive.length} merged change(s) before new: ${pendingArchive.join(', ')}`);
+    }
+    const code = archiveMergedChanges({
+      ...opts,
+      repoRoot,
+      targetBranch: targetRef,
+      fetch: false,
+    });
+    if (code !== 0) {
+      fail(`failed to archive merged changes before new: ${pendingArchive.join(', ')}`, { code: 'ARCHIVE_FAILED' });
+    }
   }
-  fail(`Cannot start a new change: merged changes are pending archive:\n${pending.map((s) => `  - ${s}`).join('\n')}`, {
-    code: 'PENDING_ARCHIVE',
-    hint: 'Run `asdlc archive --merged`, or pass `--archive-merged` to archive and commit them automatically.',
-  });
+
+  printReviewReadyReminders(repoRoot, targetRef, opts);
 }
 
 // STAGE 1 of the spec (v10: explore + propose are ONE step).
@@ -98,26 +120,10 @@ async function maybeArchivePendingBeforeNew(repoRoot, opts = {}) {
 export function newChange(requirement, opts = {}) {
   const repoRoot = requireRepo(opts);
 
-  // Archive-debt gate: never scaffold a new change while merged changes are
-  // still sitting in active openspec/changes (stale living specs / dirty delta).
-  if (!opts.resume && opts.skipArchiveGate !== true && exists(path.join(repoRoot, 'openspec', 'changes'))) {
-    const targetRef = opts.archiveTargetRef || resolveDefaultBranch(repoRoot);
-    const pendingArchive = findMergedUnarchivedChanges(repoRoot, { targetBranch: targetRef });
-    if (pendingArchive.length > 0) {
-      if (opts.archiveMerged === true) {
-        log.step(`Archiving ${pendingArchive.length} merged change(s) before starting new change: ${pendingArchive.join(', ')}`);
-        const code = archiveMergedChanges({ ...opts, repoRoot, targetBranch: targetRef });
-        if (code !== 0) {
-          fail(`failed to archive merged changes before new: ${pendingArchive.join(', ')}`, { code: 'ARCHIVE_FAILED' });
-        }
-      } else {
-        fail(`Cannot start a new change: merged changes are pending archive:\n${pendingArchive.map((s) => `  - ${s}`).join('\n')}`, {
-          code: 'PENDING_ARCHIVE',
-          hint: 'Run `asdlc archive --merged` (or pass `--archive-merged` to archive and commit them automatically) before `asdlc new`.',
-        });
-      }
-    }
-  }
+  // Archive-debt gate: merged + complete changes are deterministic housekeeping,
+  // so archive + commit them by default (unless --no-archive-merged). Unmerged
+  // ready-for-review changes only print a reminder; in-progress/draft stays quiet.
+  handleArchiveDebtBeforeNew(repoRoot, opts);
 
   const fromFiles = normalizeMultiOpt(opts.fromFile, opts.file);
   const fromIssues = normalizeMultiOpt(opts.fromIssue, opts.ticket, opts.issue)
@@ -653,7 +659,7 @@ export function register(program) {
     .option('--no-design', 'skip generating technical design (design.md)')
     .option('--batch-grill', 'use batch-grill-me (present entire decision frontier in structured batches)')
     .option('--no-grill', 'skip interactive grilling interview (self-settle decisions in clarifications.md)')
-    .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--mode <mode>', 'workflow mode: auto (default) | supervised | spec-first')
     .option('--lang <lang>', 'spec/PR authoring language: en (default) | zh-CN')
     .option('--harness <name>', 'planning/spec harness adapter (default: opencode): agy | claude | codex | opencode')
     .option('--model <model>', 'override the planning harness model')
@@ -666,7 +672,8 @@ export function register(program) {
     .option('--auto-pr', 'automatically open Spec PR for L2/L3 (Dual-PR) changes after lint passes')
     .option('--no-auto-pr', 'disable automatic Spec PR creation')
     .option('--no-auto-go', 'stop after spec authoring & lint even in goal mode')
-    .option('--archive-merged', 'archive and commit merged pending changes before starting a new change')
+    .option('--archive-merged', 'archive and commit merged pending changes before starting a new change (default)')
+    .option('--no-archive-merged', 'do not auto-archive merged changes before starting a new change (fails with PENDING_ARCHIVE)')
     .option('--allow-deferred-intake', 'allow unresolved external intake snapshots (deferred to skill)')
     .option('--verbose', 'show planner file events, log paths, and detailed progress')
     .option('--quiet', 'only show failures and final results')
@@ -697,7 +704,6 @@ export function register(program) {
       const repoRoot = resolveRepoRoot(opts);
       if (exists(path.join(repoRoot, 'openspec'))) {
         preflightStandaloneNew(repoRoot, opts);
-        await maybeArchivePendingBeforeNew(repoRoot, opts);
       }
       const runtimeOpts = { ...opts, standaloneDrive: true };
       const slug = newChange(requirement, runtimeOpts);

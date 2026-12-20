@@ -4,7 +4,7 @@ import { changeDir, openspecDir, CHANGES_DIR, resolveTasksYamlPath } from '../li
 import { requireRepo, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { lastCommitTouching, resolveDefaultBranch, currentBranch } from '../lib/git.js';
 import { verdictOf } from './lint.js';
-import { findMergedUnarchivedChanges } from './archive.js';
+import { findMergedUnarchivedChanges, findReviewReadyChanges, formatReviewReadyReminders } from './archive.js';
 import { countUncheckedTasks } from './verify.js';
 import { parseTaskItems } from '../lib/tdd.js';
 import { log } from '../lib/log.js';
@@ -288,10 +288,22 @@ export function statusPortfolio(opts = {}) {
     return 0;
   }
 
+  const targetRef = resolveDefaultBranch(repoRoot);
+  let pendingArchive = [];
+  let readyForReview = [];
+  try {
+    pendingArchive = findMergedUnarchivedChanges(repoRoot, { targetBranch: targetRef });
+  } catch { /* advisory only */ }
+  try {
+    readyForReview = findReviewReadyChanges(repoRoot, { targetBranch: targetRef });
+  } catch { /* advisory only */ }
+
   if (opts.json) {
     jsonOut({
       total: active.length,
-      active
+      active,
+      readyForReview,
+      archivePending: pendingArchive,
     });
     return 0;
   }
@@ -311,16 +323,16 @@ export function statusPortfolio(opts = {}) {
   for (const a of active) {
     log.plain(`  ${pad(a.slug, colSlug)}  ${pad(a.level, colLevel)}  ${pad(a.stage, colStage)}  ${a.next}`);
   }
-  try {
-    const pendingArchive = findMergedUnarchivedChanges(repoRoot, {
-      targetBranch: resolveDefaultBranch(repoRoot),
-    });
-    if (pendingArchive.length > 0) {
-      log.plain('');
-      log.warn(`Archive pending (${pendingArchive.length} merged, unarchived): ${pendingArchive.join(', ')}`);
-      log.plain('  Run: asdlc archive --merged');
-    }
-  } catch { /* advisory only */ }
+  if (readyForReview.length > 0) {
+    const reminder = formatReviewReadyReminders(readyForReview, { targetRef });
+    log.plain('');
+    for (const line of reminder.split('\n')) log.plain(line);
+  }
+  if (pendingArchive.length > 0) {
+    log.plain('');
+    log.warn(`Archive pending (${pendingArchive.length} merged, unarchived): ${pendingArchive.join(', ')}`);
+    log.plain('  These will be auto-archived on the next `asdlc new` (or run: asdlc archive --merged).');
+  }
   log.plain('');
   return 0;
 }
@@ -352,7 +364,7 @@ export function register(program) {
     .command('status [changeId]')
     .description('show where a change is in the 7 stages + the next command (or portfolio overview if omitted)')
     .option('--protected-branch <ref>', 'branch the approved spec must be merged into', 'origin/main')
-    .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--mode <mode>', 'workflow mode: auto (default) | supervised | spec-first')
     .option('--metrics', 'show team governance metrics & gate friction dashboard')
     .option('--days <count>', 'number of days to aggregate metrics for', '30')
     .option('--report <path>', 'export metrics report to a Markdown file')

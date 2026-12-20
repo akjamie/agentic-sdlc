@@ -202,6 +202,22 @@ test('ASDLC_LABELS and ensureRemoteLabels are properly exported and robust', asy
   });
 });
 
+test('pr: records PR metadata as a clean commit instead of leaving the checkout dirty', async () => {
+  const { createPR } = await import('../src/commands/pr.js');
+  const repo = tmpRepo();
+  scaffold(repo, 'META-1');
+  execFileSync('git', ['checkout', '-b', 'spec/meta-1'], { cwd: repo });
+  execFileSync('git', ['add', '-A'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'spec(meta-1): add spec'], { cwd: repo });
+
+  const res = await createPR('META-1', 'main', { repoRoot: repo });
+  assert.equal(res.type, 'spec');
+  const status = execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).trim();
+  assert.equal(status, '', 'createPR must not leave .openspec.yaml metadata uncommitted');
+  const logOut = execFileSync('git', ['log', '-1', '--format=%s'], { cwd: repo, encoding: 'utf8' }).trim();
+  assert.match(logOut, /chore\(meta-1\): record PR metadata/);
+});
+
 test('createPR resolves default targetBranch when omitted (does not fail with MISSING_TARGET_BRANCH)', async () => {
   const { createPR } = await import('../src/commands/pr.js');
   const repo = tmpRepo();

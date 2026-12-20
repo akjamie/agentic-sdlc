@@ -792,6 +792,48 @@ export function createPlanTui({
 }
 
 /**
+ * Compact preflight report for `asdlc new`: one TUI line by default, a
+ * structured checklist in --verbose, and silence in --quiet/--json.
+ */
+export function renderPreflightLines({
+  sourceBranch = '',
+  sourceRef = '',
+  sourceSha = '',
+  switchedFrom = null,
+  fastForwarded = 0,
+  verbose = false,
+  stream = process.stdout,
+} = {}) {
+  const c = makePainters(stream);
+  const sha = String(sourceSha || '').slice(0, 8) || 'unknown';
+  const source = `${sourceRef || sourceBranch || 'source'}@${sha}`;
+  if (!verbose) {
+    const notes = [];
+    if (switchedFrom) notes.push(`switched from ${switchedFrom}`);
+    if (fastForwarded > 0) notes.push(`fast-forwarded ${fastForwarded} commit(s)`);
+    const suffix = notes.length > 0 ? ` · ${notes.join(' · ')}` : '';
+    return [`${c.green('✓')} ${c.bold('preflight passed')} ${c.dim(`· source ${source}${suffix}`)}`];
+  }
+  const lines = [`${c.bold('Preflight')} ${c.dim(`(source ${source})`)}`];
+  lines.push(`  ${c.green('✓')} worktree clean`);
+  lines.push(`  ${c.green('✓')} source branch ${sourceBranch || 'unknown'}${switchedFrom ? c.dim(` (switched from ${switchedFrom})`) : ''}`);
+  lines.push(`  ${c.green('✓')} sync ${sourceRef || sourceBranch || 'source'}${fastForwarded > 0 ? c.dim(` (fast-forwarded ${fastForwarded} commit(s))`) : c.dim(' (up to date)')}`);
+  return lines;
+}
+
+export function printPreflightReport({
+  quiet = false,
+  json = false,
+  stream = process.stdout,
+  ...rest
+} = {}) {
+  if (quiet || json) return;
+  for (const line of renderPreflightLines({ ...rest, stream })) {
+    stream.write(`${line}\n`);
+  }
+}
+
+/**
  * Renders gate results (lint / verify) with progressive disclosure:
  * - Default: compact 1-line pass summary; expands only FAIL / WARN items.
  * - Verbose: aligned table of every gate.

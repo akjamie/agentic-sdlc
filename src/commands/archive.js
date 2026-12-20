@@ -106,6 +106,161 @@ export function findMergedUnarchivedChanges(repoRoot, { targetBranch = null } = 
     .filter((slug) => isChangeMergedAndComplete(repoRoot, slug, targetRef));
 }
 
+/**
+ * Best-effort refresh of the remote target ref before archive-debt checks.
+ * Never throws: offline / no-origin / detached environments simply keep the
+ * existing refs and the caller proceeds with local knowledge.
+ */
+export function refreshArchiveTargetRef(repoRoot, targetRef, { fetch = true } = {}) {
+  if (fetch === false || process.env.NODE_TEST_CONTEXT) return false;
+  const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+  if (!remoteUrl) return false;
+  const branch = String(targetRef || resolveDefaultBranch(repoRoot)).replace(/^origin\//, '');
+  const res = git(['fetch', '--quiet', '--no-tags', 'origin', branch], repoRoot, { allowFail: true });
+  return res !== null;
+}
+
+function readActiveChangeMeta(repoRoot, slug) {
+  const metaPath = path.join(changeDir(repoRoot, slug), '.openspec.yaml');
+  if (!exists(metaPath)) return {};
+  try {
+    return readYaml(metaPath) ?? {};
+  } catch {
+    const text = readText(metaPath);
+    const pick = (key) => {
+      const m = text.match(new RegExp(`^\\s*${key}:\\s*['"]?([^\\s'"]+)['"]?\\s*$`, 'm'));
+      return m ? m[1] : null;
+    };
+    return {
+      status: pick('status'),
+      prUrl: pick('prUrl'),
+      prNumber: pick('prNumber'),
+      lastPrType: pick('lastPrType'),
+      targetBranch: pick('targetBranch'),
+    };
+  }
+}
+
+function parsePrNumber(prUrl, prNumber) {
+  if (Number.isFinite(Number(prNumber)) && Number(prNumber) > 0) return Number(prNumber);
+  const m = String(prUrl || '').match(/\/(?:pull|merge_requests)\/(\d+)(?:$|[/?#])/);
+  return m ? Number(m[1]) : null;
+}
+
+function fetchPrReviewState(repoRoot, { prUrl, prNumber }, opts = {}) {
+  if (typeof opts.fetchPrState === 'function') {
+    try {
+      return opts.fetchPrState({ repoRoot, prUrl, prNumber }) || { state: 'unverified' };
+    } catch {
+      return { state: 'unverified' };
+    }
+  }
+  const ref = prUrl || (prNumber ? String(prNumber) : null);
+  if (!ref) return { state: 'unverified' };
+  const args = ['pr', 'view', String(ref), '--json', 'number,url,state,isDraft,title'];
+  try {
+    let raw;
+    if (typeof opts.ghRunner === 'function') {
+      const res = opts.ghRunner('gh', args);
+      if (!res || (res.status ?? 1) !== 0) return { state: 'unverified' };
+      raw = res.stdout;
+    } else {
+      raw = execFileSync('gh', args, {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        timeout: 10000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    }
+    const parsed = JSON.parse(String(raw || '{}'));
+    const state = String(parsed.state || '').toUpperCase();
+    if (!state) return { state: 'unverified' };
+    return {
+      state: state.toLowerCase(),
+      isDraft: Boolean(parsed.isDraft),
+      number: Number(parsed.number) || prNumber || null,
+      url: parsed.url || prUrl || null,
+      title: parsed.title || null,
+    };
+  } catch {
+    return { state: 'unverified' };
+  }
+}
+
+/**
+ * Active changes that are not merged yet but are waiting for human review.
+ * Only open non-draft PRs (or explicitly marked ready_for_review) are reported;
+ * draft / in-progress changes stay quiet. Never throws and never blocks new.
+ */
+export function findReviewReadyChanges(repoRoot, { targetBranch = null, fetchPrState = null, ghRunner = null } = {}) {
+  const changesRoot = path.join(openspecDir(repoRoot), 'changes');
+  if (!exists(changesRoot)) return [];
+  const targetRef = targetBranch || resolveDefaultBranch(repoRoot);
+  const entries = fs.readdirSync(changesRoot, { withFileTypes: true });
+  const results = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory() || ent.name === 'archive' || ent.name.startsWith('.')) continue;
+    const slug = ent.name;
+    if (isChangeMergedAndComplete(repoRoot, slug, targetRef)) continue;
+    const meta = readActiveChangeMeta(repoRoot, slug);
+    const status = String(meta.status || '').toLowerCase();
+    if (status === 'archived') continue;
+    const prUrl = meta.prUrl ? String(meta.prUrl) : null;
+    const prNumber = parsePrNumber(prUrl, meta.prNumber);
+    const explicitlyReady = status === 'ready_for_review' || meta.reviewReady === true || meta.reviewReady === 'true';
+    if (!prUrl && !prNumber && !explicitlyReady) continue;
+
+    let stateInfo = { state: explicitlyReady ? 'open' : 'unverified', isDraft: false, number: prNumber, url: prUrl };
+    if (prUrl || prNumber) {
+      stateInfo = {
+        ...stateInfo,
+        ...fetchPrReviewState(repoRoot, { prUrl, prNumber }, { fetchPrState, ghRunner }),
+      };
+    }
+    const state = String(stateInfo.state || 'unverified').toLowerCase();
+    if (state === 'merged') continue;
+    if (state === 'open' && stateInfo.isDraft) continue;
+    if (state === 'closed') {
+      results.push({
+        slug,
+        state: 'closed',
+        prNumber: stateInfo.number || prNumber,
+        prUrl: stateInfo.url || prUrl,
+        title: stateInfo.title || null,
+        lastPrType: meta.lastPrType || null,
+      });
+      continue;
+    }
+    results.push({
+      slug,
+      state: state === 'open' ? 'open' : 'unverified',
+      prNumber: stateInfo.number || prNumber,
+      prUrl: stateInfo.url || prUrl,
+      title: stateInfo.title || null,
+      lastPrType: meta.lastPrType || null,
+    });
+  }
+  return results.sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+export function formatReviewReadyReminders(reminders = [], { targetRef = 'target branch' } = {}) {
+  if (!Array.isArray(reminders) || reminders.length === 0) return '';
+  const lines = [
+    `Reminder: ${reminders.length} change(s) are ready for review but not merged yet (archive will run automatically after merge into ${targetRef}):`,
+  ];
+  for (const r of reminders) {
+    const pr = r.prNumber ? `PR #${r.prNumber}` : (r.prUrl ? 'PR' : 'no PR');
+    const url = r.prUrl ? `  ${r.prUrl}` : '';
+    const note = r.state === 'unverified'
+      ? '  (state unverified)'
+      : r.state === 'closed'
+        ? '  (closed unmerged — needs manual attention)'
+        : '';
+    lines.push(`  - ${r.slug}  ${pr}${url}${note}`);
+  }
+  return lines.join('\n');
+}
+
 function resolvePrReviewRounds(repoRoot, slug, opts = {}) {
   try {
     if (typeof opts.fetchPrRounds === 'function') {

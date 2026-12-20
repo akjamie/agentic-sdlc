@@ -14,6 +14,7 @@ import { assess, renderLabels, renderPRComment } from '../assess/index.js';
 import { readEffectiveLevel, resolveTopology } from '../lib/level.js';
 import { resolveLanguage } from '../lib/i18n.js';
 import { resolveGitOrg, resolveRunnerMode } from '../lib/config.js';
+import { printGateReport } from '../lib/tui.js';
 
 const SAFE_ENV_TEMPLATE_RE = /(^|\/)\.env\.(example|sample|template|defaults|schema)$/i;
 const SENSITIVE_OR_DUMP_PATTERNS = [
@@ -379,16 +380,32 @@ export async function createPR(changeId, targetBranch, opts = {}) {
   const diffFiles = (git(['diff', '--name-only', `${targetBranch}...HEAD`], repoRoot, { allowFail: true }) ?? '')
     .split(/\r?\n/).filter(Boolean);
 
-  // 2. Pre-flight self-check (evaluates committed HEAD vs targetBranch)
+  // 2. Pre-flight self-check (evaluates committed HEAD vs targetBranch).
+  // Gate output stays inside the PR TUI: one concise line on success; compact
+  // failed-check report on failure; --verbose expands the full check list.
   if (isSpec) {
     log.step(`running spec lint pre-flight for ${slug}...`);
-    const lintExit = runLint(slug, { repoRoot, json: true, allowOpenClarifications: isDraftSpec });
+    const lintResults = [];
+    const lintExit = runLint(slug, {
+      repoRoot,
+      json: true,
+      quiet: true,
+      allowOpenClarifications: isDraftSpec,
+      outResults: lintResults,
+    });
     if (lintExit !== 0) {
+      if (lintResults.length > 0) {
+        printGateReport({ title: 'lint', results: lintResults, verbose: Boolean(opts.verbose) });
+      }
       fail(`spec lint failed; fix all blocking findings before opening the Spec PR (run \`asdlc lint ${slug}\`)`);
     }
-    log.ok(isDraftSpec ? 'spec lint passed (draft mode: [OPEN] questions deferred to PR)' : 'spec lint passed (0 blockers)');
+    if (opts.verbose && lintResults.length > 0) {
+      printGateReport({ title: 'lint', results: lintResults, verbose: true });
+    }
+    log.ok(isDraftSpec ? 'spec lint pre-flight passed (draft mode: [OPEN] questions deferred to PR)' : 'spec lint pre-flight passed');
   } else {
     log.step(`running implementation verify pre-flight for ${slug}...`);
+    const verifyResults = [];
     const verifyExit = runVerify(slug, {
       repoRoot,
       base: targetBranch,
@@ -396,11 +413,20 @@ export async function createPR(changeId, targetBranch, opts = {}) {
       openingPr: true,
       mode: resolvedMode,
       ...opts,
+      json: true,
+      quiet: true,
+      outResults: verifyResults,
     });
     if (verifyExit !== 0) {
+      if (verifyResults.length > 0) {
+        printGateReport({ title: 'verify', results: verifyResults, verbose: Boolean(opts.verbose) });
+      }
       fail(`implementation verification failed; all verification gates must pass before opening the Implementation PR (run \`asdlc verify ${slug}\`)`);
     }
-    log.ok('implementation verify passed (all verification gates passed)');
+    if (opts.verbose && verifyResults.length > 0) {
+      printGateReport({ title: 'verify', results: verifyResults, verbose: true });
+    }
+    log.ok('implementation verify pre-flight passed');
   }
 
   // 3. Extract Title and Description from proposal.md
@@ -720,6 +746,42 @@ ${proposalText}
     }
   }
 
+  // Persist targetBranch/prUrl to .openspec.yaml for full traceability, then
+  // commit (and push when a remote exists) so `asdlc pr` never leaves the
+  // caller's checkout dirty with metadata noise.
+  if (exists(metaPath)) {
+    const originalMeta = readText(metaPath);
+    let metaTextUpdated = originalMeta;
+    const upsertKey = (text, key, val) => {
+      const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
+      return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
+    };
+    metaTextUpdated = upsertKey(metaTextUpdated, 'targetBranch', targetBranch);
+    metaTextUpdated = upsertKey(metaTextUpdated, 'lastPrType', prType);
+    if (prUrl) metaTextUpdated = upsertKey(metaTextUpdated, 'prUrl', prUrl);
+    if (metaTextUpdated !== originalMeta) {
+      writeText(metaPath, metaTextUpdated);
+      if (!opts.dryRun) {
+        try {
+          git(['add', '--', `openspec/changes/${slug}/.openspec.yaml`], repoRoot, { allowFail: true });
+          const stagedMeta = git(['diff', '--cached', '--name-only', '--', `openspec/changes/${slug}/.openspec.yaml`], repoRoot, { allowFail: true });
+          if (stagedMeta && stagedMeta.trim()) {
+            safeCommit(repoRoot, `chore(${slug}): record PR metadata`);
+            if (remoteUrl) {
+              try {
+                execFileSync('git', ['push', 'origin', currentBranch], { cwd: repoRoot, stdio: 'ignore' });
+              } catch (pushErr) {
+                log.warn(`PR metadata commit is local but push failed: ${pushErr.message}`);
+              }
+            }
+          }
+        } catch (metaErr) {
+          log.warn(`could not commit PR metadata: ${metaErr.message}`);
+        }
+      }
+    }
+  }
+
   // Auto-merge gate: only auto + goal + L0/L1 with AI-only approval may enable
   // GitHub auto-merge. Every other mode/combination is left untouched.
   const metaTextForMerge = exists(metaPath) ? readText(metaPath) : '';
@@ -763,19 +825,6 @@ ${proposalText}
     log.info(`Auto-merge skipped: runner mode is '${runnerMode}' (guided keeps human merge).`);
   }
 
-  // Persist targetBranch and prUrl to .openspec.yaml for full traceability
-  if (exists(metaPath)) {
-    let metaTextUpdated = readText(metaPath);
-    const upsertKey = (text, key, val) => {
-      const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-      return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
-    };
-    metaTextUpdated = upsertKey(metaTextUpdated, 'targetBranch', targetBranch);
-    metaTextUpdated = upsertKey(metaTextUpdated, 'lastPrType', prType);
-    if (prUrl) metaTextUpdated = upsertKey(metaTextUpdated, 'prUrl', prUrl);
-    writeText(metaPath, metaTextUpdated);
-  }
-
   return { slug, type: prType, title, targetBranch, prUrl, labels: [labelPrefix, secondaryLabel], autoMerge };
 }
 
@@ -792,7 +841,7 @@ export function register(program) {
   program
     .command('pr <changeId> [targetBranch]')
     .description('automatically open a Spec or Implementation PR: auto-detects stage, pre-flight checks, pushes branch, and attaches labels for CI AI review')
-    .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--mode <mode>', 'workflow mode: auto (default) | supervised | spec-first')
     .option('--target-branch <branch>', 'PR target branch (merge target; overrides positional target)')
     .option('--runner-mode <mode>', 'runner mode context for auto-merge eligibility (guided | goal)')
     .option('--auto-merge', 'enable auto-merge when governance matrix allows (auto + goal + L0/L1)')

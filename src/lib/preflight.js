@@ -4,7 +4,7 @@ import { git, resolveDefaultBranch } from './git.js';
 import { exists } from './fs.js';
 import { readYaml } from './yaml.js';
 import { fail } from './errors.js';
-import { log } from './log.js';
+import { printPreflightReport } from './tui.js';
 
 /**
  * Parse `git status --porcelain -uall` into normalized change entries.
@@ -124,6 +124,8 @@ export function preflightStandaloneNew(repoRoot, opts = {}) {
     git(['fetch', '--quiet', '--no-tags', 'origin', sourceBranch], repoRoot, { allowFail: true });
   }
 
+  let switchedFrom = null;
+  let fastForwarded = 0;
   if (current !== sourceBranch) {
     const existsSource = git(['rev-parse', '--verify', `refs/heads/${sourceBranch}`], repoRoot, { allowFail: true }) !== null;
     let checkoutOut = null;
@@ -139,7 +141,7 @@ export function preflightStandaloneNew(repoRoot, opts = {}) {
         hint: `Run: git checkout ${sourceBranch} && asdlc new ...`,
       });
     }
-    log.info(`preflight: switched to source branch '${sourceBranch}' from '${current || 'detached'}'`);
+    switchedFrom = current || 'detached';
   }
 
   const originRef = `origin/${sourceBranch}`;
@@ -163,12 +165,19 @@ export function preflightStandaloneNew(repoRoot, opts = {}) {
           hint: `Resolve local source branch state, then retry asdlc new.`,
         });
       }
-      log.info(`preflight: fast-forwarded '${sourceBranch}' to '${originRef}' (${behind} commit(s))`);
+      fastForwarded = behind;
     }
   }
 
   const info = resolveSourceRefInfo(repoRoot, opts);
-  log.info(`preflight: source ${info.sourceRef}@${String(info.sourceSha || '').slice(0, 8) || 'unknown'}`);
+  printPreflightReport({
+    ...info,
+    switchedFrom,
+    fastForwarded,
+    verbose: Boolean(opts.verbose),
+    quiet: Boolean(opts.quiet),
+    json: Boolean(opts.json),
+  });
   return { ...info, currentBranch: currentBranchName(repoRoot), switchedFrom: current === sourceBranch ? null : current };
 }
 
