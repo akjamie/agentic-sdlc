@@ -2,6 +2,21 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.2.0] - 2026-12-20 — Workflow Safety, State Contracts & Truthful TUI
+
+### Added
+- **Execution preflight and strict issue intake (`src/lib/preflight.js`, `src/lib/intake.js`, `src/commands/new.js`, #107)**: standalone `asdlc new` now validates repository state and base branch before scaffolding; bare issue references are resolved against the repository `origin` remote; unresolved intake fallbacks are rejected by default with an explicit `--allow-deferred-intake` override.
+- **Resumable isolated auto-PR (`src/commands/apply.js`, #107)**: auto-PR and verification run in an isolated temporary worktree without mutating the user checkout, preserve completed tasks/review state on failure, and expose structured `AUTO_PR_*` recovery errors.
+- **State contracts and deterministic recovery (`src/lib/contracts.js`, `src/lib/policy.js`, `src/run/ledger.js`, `src/commands/doctor.js`, #108)**: schema validation for metadata, policy, intake, review credentials, and change state; fail-closed `POLICY_INVALID`; ledger schema validation and `phase.recorded` checkpoints; `asdlc doctor [changeId]` / `--change` diagnostics with `--fix` for deterministic `tasks.md` drift repair; stale review credential detection.
+- **Truthful TUI and runtime telemetry (`src/lib/tui.js`, `src/run/harness.js`, `src/run/runner.js`, #109)**: event-derived current phase/step/tool progress, compact status without stale pending counts, pause phase/reason summary, streamed harness `step_start`/`tool_use`/`step_finish` progress, and merged `harnessStats` including steps, tools, `stepMs`, and `testMs`.
+- **Harness runtime hardening**: stall heartbeat/watchdog with retryable `HARNESS_STALLED` classification, `opencode --standalone` session isolation, cumulative timeout budget/quota pause handling, and compact `--quiet` / `--verbose` output modes.
+- **Improved change slug & DAG task generation**: issue titles/content derive meaningful English slugs; task generation, scope inference, and concurrency scheduling improvements.
+
+### Fixed
+- **Review and PR reliability**: ignore `APPROVE` summaries during PR comment fixes, guard protected paths, sync change metadata before independent review, parse fenced verdict blocks, pass complete review feedback to fix rounds, and raise git diff buffer limits for large diffs.
+- **Integration and task recovery**: avoid duplicate per-task integration tests, preserve integration failure context/logs, prevent reverting pre-existing base commits on no-op merges, bind baseline test command hashes, and block artifact staging.
+- **Planner robustness**: bound idle stalls, retry transient harness stalls with a fresh session, stop killing long reasoning steps, and clean up child processes on interruption.
+
 ## [2.1.0] - 2026-12-18 — Goal Mode Convergence & Recovery
 
 ### Added
