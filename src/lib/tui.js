@@ -275,6 +275,7 @@ export function createApplyTui({
   let activeTaskId = '';
   let activeTaskLabel = '';
   let activeStartedAt = 0;
+  let currentPhase = 'running';
 
   const taskRuntime = new Map();
   const getTaskRt = (id) => {
@@ -289,6 +290,8 @@ export function createApplyTui({
         title: '',
         agentDurationSec: null,
         commitCount: null,
+        step: 0,
+        lastTool: null,
       });
     }
     return taskRuntime.get(id);
@@ -310,6 +313,7 @@ export function createApplyTui({
     const elapsedTotal = formatDuration(Date.now() - runStartedAt);
     const bar = renderProgressBar(counts.done, counts.total, 12, { stream });
     const parts = [
+      currentPhase ? currentPhase : null,
       counts.running ? `${counts.running} running` : null,
       counts.retryable ? `${counts.retryable} retryable` : null,
       counts.blocked ? `${counts.blocked} blocked` : null,
@@ -380,13 +384,7 @@ export function createApplyTui({
         : null,
     ].filter(Boolean).join(' · ');
 
-    const counts = [
-      `${init.total} tasks`,
-      init.done.length ? `${init.done.length} done` : null,
-      init.retryable.length ? `${init.retryable.length} retryable` : null,
-      init.blocked.length ? `${init.blocked.length} blocked` : null,
-      init.pending.length ? `${init.pending.length} pending` : null,
-    ].filter(Boolean).join(' · ');
+    const counts = init.total > 0 ? `${init.total} task(s)` : '';
 
     writeLine('');
     if (!process.env.CI) {
@@ -433,10 +431,26 @@ export function createApplyTui({
       } else {
         rt.extraFiles += 1;
       }
+    } else if (ev.type === 'harness_progress') {
+      if (isQuiet) return;
+      if (ev.kind === 'step_start') {
+        rt.step = ev.step || rt.step;
+        activeTaskLabel = `running '${ev.harness || harness}' (step ${rt.step})`;
+      } else if (ev.kind === 'tool') {
+        rt.step = ev.step || rt.step;
+        rt.lastTool = ev.tool || null;
+        activeTaskLabel = `running '${ev.harness || harness}' (step ${rt.step}${rt.lastTool ? ` · ${rt.lastTool}` : ''})`;
+      } else if (ev.kind === 'step_finish') {
+        rt.step = ev.step || rt.step;
+        activeTaskLabel = `running '${ev.harness || harness}' (step ${rt.step} done)`;
+      } else {
+        return;
+      }
+      if (c.isTTY && panelEnabled) renderPanel();
     } else if (ev.type === 'idle') {
       if (isQuiet) return;
       if (c.isTTY) {
-        activeTaskLabel = `waiting on '${ev.harness}' (idle ${ev.idleSec}s)`;
+        activeTaskLabel = `waiting on '${ev.harness}' (idle ${ev.idleSec}s${rt.step ? ` · step ${rt.step}` : ''}${rt.lastTool ? ` · ${rt.lastTool}` : ''})`;
         renderPanel();
       } else if (isVerbose && ev.idleSec >= 60 && ev.idleSec - rt.lastIdleLogged >= 60) {
         rt.lastIdleLogged = ev.idleSec;
@@ -504,6 +518,9 @@ export function createApplyTui({
       const metaParts = [];
       if (rt.agentDurationSec !== null) metaParts.push(`${rt.agentDurationSec}s`);
       if (rt.commitCount !== null) metaParts.push(`${rt.commitCount} commit(s)`);
+      const stats = ev.payload?.harnessStats;
+      if (stats && Number.isFinite(Number(stats.steps)) && Number(stats.steps) > 0) metaParts.push(`${stats.steps} step(s)`);
+      if (stats && Number.isFinite(Number(stats.tools)) && Number(stats.tools) > 0) metaParts.push(`${stats.tools} tool(s)`);
       const meta = metaParts.length ? ` ${c.dim(`· ${metaParts.join(', ')}`)}` : '';
       const label = title ? ` ${clip(title, 60)}` : ` ${c.dim('TDD red → green → merged')}`;
       writeLine(`  ${c.green('✓')} ${c.bold(`[${taskId}]`)}${label}${meta}${progress}`);
@@ -545,6 +562,7 @@ export function createApplyTui({
 
   const printReviewStart = (rHarness = reviewHarness || harness, rModel = reviewModel || model) => {
     stopTicker();
+    currentPhase = 'review';
     panelEnabled = false;
     clearSpinner();
     if (isQuiet) return;
@@ -617,9 +635,8 @@ export function createApplyTui({
     }
 
     if (status === 'paused') {
-      if (pausedReason && (/^harness_quota_exceeded:/.test(pausedReason) || /^goal_retry_failed:/.test(pausedReason))) {
-        writeLine(`  ${c.dim(`Stage reason: ${pausedReason}`)}`);
-      }
+      if (state?.phase) writeLine(`  ${c.dim(`Phase: ${state.phase}`)}`);
+      if (pausedReason) writeLine(`  ${c.dim(`Reason: ${pausedReason}`)}`);
       writeLine(`  ${c.dim(`Next: run \`asdlc apply ${slug}\` to continue, or \`asdlc status ${slug}\` for details.`)}`);
     } else if (status !== 'completed') {
       writeLine(`  ${c.dim(`Next: run \`asdlc status ${slug}\` to inspect blocked tasks.`)}`);
@@ -635,6 +652,7 @@ export function createApplyTui({
     printInterrupting,
     printSummary,
     clearSpinner,
+    setPhase: (phase) => { currentPhase = phase || currentPhase; },
   };
 }
 

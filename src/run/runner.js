@@ -627,6 +627,7 @@ export async function runChangeDag(changeId, opts = {}) {
                   mergeCommit: merged.mergeCommit,
                   taskBranch: wt.branch,
                   ...(mergeNoop ? { noop: true } : {}),
+                  ...(result?.harnessStats ? { harnessStats: result.harnessStats } : {}),
                 },
               };
               let integrationPassed = true;

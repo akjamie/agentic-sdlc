@@ -948,6 +948,8 @@ export async function runV2ApplyPipeline({
       signal: ac.signal,
       onEvent: (ev) => {
         if (opts.json) return;
+        if (ev.type === 'task.started') tui.setPhase(ev.taskId ? `task ${ev.taskId}` : 'tasks');
+        else if (ev.type === 'merged') tui.setPhase('integration');
         tui.handleEvent(ev);
       },
       executor: createHarnessExecutor({
@@ -993,6 +995,7 @@ export async function runV2ApplyPipeline({
         });
       }
       if (!opts.json) {
+        tui.setPhase('review');
         tui.printReviewStart(hCfg.reviewHarness, hCfg.reviewModel);
       }
       const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
@@ -1086,6 +1089,7 @@ export async function runV2ApplyPipeline({
       } catch (checkpointErr) {
         if (!opts.json && !opts.quiet) log.warn(`[${slug}] phase checkpoint 'pr_pending' not recorded: ${checkpointErr.message}`);
       }
+      if (!opts.json) tui.setPhase('auto-PR');
       const prWorkspace = prepareAutoPrWorkspace({
         repoRoot,
         slug,
@@ -1098,6 +1102,7 @@ export async function runV2ApplyPipeline({
       const prOpts = { mode: opts.mode, org: opts.org, repoRoot: prRoot };
       const isVerifyFailure = (err) => String(err?.message || '').includes('implementation verification failed');
       const maxVerifyHealRounds = 2;
+      if (!opts.json) tui.setPhase('verify + PR');
       const attemptPr = () => prCreator(slug, cleanTarget, prOpts);
       try {
         prResult = await attemptPr();
@@ -1195,6 +1200,15 @@ export async function runV2ApplyPipeline({
           }
         }
       }
+      } catch (autoPrErr) {
+        if (autoPrErr && typeof autoPrErr === 'object') {
+          autoPrErr.phase = 'auto-PR';
+          if (!autoPrErr.code) autoPrErr.code = 'AUTO_PR_FAILED';
+          if (!autoPrErr.hint) {
+            autoPrErr.hint = `Completed tasks/review are preserved. Re-run \`asdlc go ${slug}\` to retry auto-PR.`;
+          }
+        }
+        throw autoPrErr;
       } finally {
         prWorkspace.cleanup();
       }
