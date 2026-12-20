@@ -119,6 +119,11 @@ test('Phase1 intake: bare issue refs resolve via origin remote; strict fallback 
 test('Phase1 preflight: dirty worktree rejected; clean stale branch switches to base branch', () => {
   const repo = initRepo('asdlc-phase1-preflight-');
   try {
+    fs.writeFileSync(path.join(repo, 'README.md'), '# changed\n', 'utf8');
+    assert.throws(() => preflightStandaloneNew(repo, { env: {} }), (err) => err?.code === 'DIRTY_WORKTREE' && /README\.md/.test(err.message));
+    assert.equal(gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], repo), 'main');
+    fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n', 'utf8');
+
     fs.writeFileSync(path.join(repo, 'dirty.txt'), 'wip\n', 'utf8');
     assert.throws(() => preflightStandaloneNew(repo, { env: {} }), (err) => err?.code === 'DIRTY_WORKTREE' && /dirty\.txt/.test(err.message));
     assert.equal(gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], repo), 'main');

@@ -1,13 +1,25 @@
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { git, resolveDefaultBranch } from './git.js';
 import { fail } from './errors.js';
 import { log } from './log.js';
 
 /**
  * Parse `git status --porcelain -uall` into normalized change entries.
+ * Uses raw stdout (NOT the trimmed `git()` helper) so the leading status
+ * column of the first line is preserved (e.g. " M tracked.txt").
  */
 export function listWorktreeChanges(repoRoot) {
-  const raw = git(['status', '--porcelain', '-uall'], repoRoot, { allowFail: true }) || '';
+  let raw = '';
+  try {
+    raw = execFileSync('git', ['-c', 'core.quotepath=off', 'status', '--porcelain', '-uall'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    return [];
+  }
   return raw
     .split(/\r?\n/)
     .filter(Boolean)

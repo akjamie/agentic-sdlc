@@ -2,6 +2,11 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.2.3] - 2026-12-20 — Dirty-Worktree Metadata Path Parsing Fix
+
+### Fixed
+- **Preflight status parsing (`src/lib/preflight.js`)**: `listWorktreeChanges` now reads raw `git status --porcelain` output instead of the trimmed `git()` helper, preserving the leading status column on the first line. This fixes corrupted paths like `penspec/...` and ensures generated change metadata paths are correctly ignored by `asdlc go/apply` preflight.
+
 ## [2.2.2] - 2026-12-20 — Strict TDD Test-Edit Ordering Guidance
 
 ### Fixed
