@@ -2,6 +2,17 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.2.5] - 2026-12-20 — Archive Debt Gate, Archive Commit & Graph Ordering
+
+### Added
+- **Archive gate before `new` (`src/commands/new.js`, `src/commands/archive.js`)**: `asdlc new` now detects merged, task-complete changes still active on the base branch. Interactive terminals prompt to archive and commit (default `Y`); declining or non-interactive runs fail with `PENDING_ARCHIVE`; `--archive-merged` explicitly archives automatically. Unmerged/open PR changes stay active and are never auto-archived.
+- **Pending archive visibility (`src/commands/status.js`)**: `asdlc status` warns when merged changes are pending archive.
+- **`--archive-merged` option** on `asdlc new`.
+
+### Fixed
+- **Archive output is committed by default (`src/commands/archive.js`)**: `archive <ID>` and `archive --merged` create a `chore(asdlc): archive ...` commit; `--no-commit` remains available for debugging. Single-change archive requires merge completion on the resolved target branch (`ARCHIVE_NOT_MERGED` otherwise); `--merged` defaults to the resolved base branch instead of `HEAD`.
+- **Graph freshness after archive commit**: Graphify refresh runs after the archive commit so `graphify-out/.asdlc_ref` binds to the new HEAD.
+
 ## [2.2.4] - 2026-12-20 — Auto-PR Verify Evidence Copy Fix
 
 ### Fixed

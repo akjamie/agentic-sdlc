@@ -4,6 +4,7 @@ import { changeDir, openspecDir, CHANGES_DIR, resolveTasksYamlPath } from '../li
 import { requireRepo, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { lastCommitTouching, resolveDefaultBranch } from '../lib/git.js';
 import { verdictOf } from './lint.js';
+import { findMergedUnarchivedChanges } from './archive.js';
 import { countUncheckedTasks } from './verify.js';
 import { parseTaskItems } from '../lib/tdd.js';
 import { log } from '../lib/log.js';
@@ -294,6 +295,16 @@ export function statusPortfolio(opts = {}) {
   for (const a of active) {
     log.plain(`  ${pad(a.slug, colSlug)}  ${pad(a.level, colLevel)}  ${pad(a.stage, colStage)}  ${a.next}`);
   }
+  try {
+    const pendingArchive = findMergedUnarchivedChanges(repoRoot, {
+      targetBranch: resolveDefaultBranch(repoRoot),
+    });
+    if (pendingArchive.length > 0) {
+      log.plain('');
+      log.warn(`Archive pending (${pendingArchive.length} merged, unarchived): ${pendingArchive.join(', ')}`);
+      log.plain('  Run: asdlc archive --merged');
+    }
+  } catch { /* advisory only */ }
   log.plain('');
   return 0;
 }

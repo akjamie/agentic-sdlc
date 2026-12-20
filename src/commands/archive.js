@@ -7,7 +7,7 @@ import { requireRepo, toChangeSlug } from '../lib/cliutil.js';
 import { runOpenspec } from '../lib/openspec.js';
 import { refreshAgents } from '../lib/agents.js';
 import { ensureFreshGraph } from '../lib/graphify.js';
-import { git } from '../lib/git.js';
+import { git, resolveDefaultBranch, safeCommit, headSha } from '../lib/git.js';
 import { readYaml, writeYaml } from '../lib/yaml.js';
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
@@ -69,6 +69,41 @@ function compactChangeFallback(repoRoot, slug) {
   ensureDir(path.dirname(archiveDest));
   copyTree(cdir, archiveDest);
   removeDir(cdir);
+}
+
+/**
+ * Stage and commit archive compaction output. Archive output must not remain as
+ * uncommitted working-tree debt.
+ */
+export function commitArchiveChanges(repoRoot, slugs = [], { message = null } = {}) {
+  const list = (Array.isArray(slugs) ? slugs : [slugs]).filter(Boolean);
+  if (list.length === 0) return null;
+  const paths = ['openspec/changes', 'openspec/specs'];
+  if (exists(path.join(repoRoot, 'AGENTS.md'))) paths.push('AGENTS.md');
+  git(['add', '-A', '--', ...paths], repoRoot, { allowFail: true });
+  const staged = (git(['diff', '--cached', '--name-only'], repoRoot, { allowFail: true }) ?? '').trim();
+  if (!staged) return null;
+  const msg = message || (list.length === 1
+    ? `chore(asdlc): archive ${list[0]}`
+    : `chore(asdlc): archive merged changes (${list.join(', ')})`);
+  safeCommit(repoRoot, msg);
+  return headSha(repoRoot);
+}
+
+/**
+ * List active changes that are already merged and complete on targetRef.
+ * Open/unmerged PR changes are not present (or not complete) on targetRef and
+ * therefore stay active.
+ */
+export function findMergedUnarchivedChanges(repoRoot, { targetBranch = null } = {}) {
+  const changesRoot = path.join(openspecDir(repoRoot), 'changes');
+  if (!exists(changesRoot)) return [];
+  const targetRef = targetBranch || resolveDefaultBranch(repoRoot);
+  const entries = fs.readdirSync(changesRoot, { withFileTypes: true });
+  return entries
+    .filter((ent) => ent.isDirectory() && ent.name !== 'archive' && !ent.name.startsWith('.'))
+    .map((ent) => ent.name)
+    .filter((slug) => isChangeMergedAndComplete(repoRoot, slug, targetRef));
 }
 
 function resolvePrReviewRounds(repoRoot, slug, opts = {}) {
@@ -154,7 +189,22 @@ export function archiveChange(changeId, opts = {}) {
     log.ok(`archived ${slug}: synced living specs -> openspec/specs/`);
   }
 
-  // Refresh derived AST knowledge graph cache if Graphify is available (gitignored, no merge conflicts)
+  // Conflict-free root governance rule:
+  // Routine feature archives NEVER rewrite root README.md or AGENTS.md.
+  // AGENTS.md is updated ONLY when explicitly requested via --agents or when constitutional paths changed.
+  const shouldUpdateAgents = opts.agents === true || (opts.agents !== false && isConstitutionalChange(repoRoot, opts));
+  if (shouldUpdateAgents) {
+    refreshAgents(repoRoot, { systemStatus: true });
+    log.ok('updated AGENTS.md (explicit --agents or constitutional governance change)');
+  }
+
+  if (opts.commit !== false) {
+    const commit = commitArchiveChanges(repoRoot, [slug], { message: `chore(asdlc): archive ${slug}` });
+    if (commit) log.ok(`committed archive for ${slug} at ${commit.slice(0, 7)}`);
+  }
+
+  // Refresh derived AST knowledge graph cache AFTER the archive commit so
+  // .asdlc_ref binds to the new HEAD (gitignored, no merge conflicts).
   if (opts.graph !== false) {
     try {
       const g = ensureFreshGraph(repoRoot);
@@ -164,15 +214,6 @@ export function archiveChange(changeId, opts = {}) {
     } catch (err) {
       log.warn(`knowledge graph refresh skipped: ${err.message}`);
     }
-  }
-
-  // Conflict-free root governance rule:
-  // Routine feature archives NEVER rewrite root README.md or AGENTS.md.
-  // AGENTS.md is updated ONLY when explicitly requested via --agents or when constitutional paths changed.
-  const shouldUpdateAgents = opts.agents === true || (opts.agents !== false && isConstitutionalChange(repoRoot, opts));
-  if (shouldUpdateAgents) {
-    refreshAgents(repoRoot, { systemStatus: true });
-    log.ok('updated AGENTS.md (explicit --agents or constitutional governance change)');
   }
 
   recordEvent('lifecycle.transition', {
@@ -215,27 +256,32 @@ export function archiveMergedChanges(opts = {}) {
     return 0;
   }
 
-  const targetRef = opts.targetBranch ?? 'HEAD';
-  const entries = fs.readdirSync(changesRoot, { withFileTypes: true });
-  const candidates = entries
-    .filter((ent) => ent.isDirectory() && ent.name !== 'archive' && !ent.name.startsWith('.'))
-    .map((ent) => ent.name);
-
-  const mergedSlugs = candidates.filter((slug) => isChangeMergedAndComplete(repoRoot, slug, targetRef));
+  const targetRef = opts.targetBranch ?? resolveDefaultBranch(repoRoot);
+  const mergedSlugs = findMergedUnarchivedChanges(repoRoot, { targetBranch: targetRef });
   if (mergedSlugs.length === 0) {
     log.info('No completed merged changes pending archive.');
     return 0;
   }
 
   for (const slug of mergedSlugs) {
-    archiveChange(slug, { ...opts, graph: false, agents: false });
-  }
-
-  if (opts.graph !== false) {
-    try { ensureFreshGraph(repoRoot); } catch { /* ignore */ }
+    archiveChange(slug, { ...opts, graph: false, agents: false, commit: false });
   }
   if (opts.agents === true) {
     refreshAgents(repoRoot, { systemStatus: true });
+  }
+
+  if (opts.commit !== false) {
+    const commit = commitArchiveChanges(repoRoot, mergedSlugs);
+    if (commit) log.ok(`committed archive changes at ${commit.slice(0, 7)}`);
+  }
+
+  if (opts.graph !== false) {
+    try {
+      const g = ensureFreshGraph(repoRoot);
+      if (g.status === 'missing' || g.status === 'stale') {
+        log.ok(`rebuilt knowledge graph (graphify ${g.status} -> fresh)`);
+      }
+    } catch { /* ignore */ }
   }
 
   log.ok(`batch archived ${mergedSlugs.length} merged change(s): ${mergedSlugs.join(', ')}`);
@@ -247,11 +293,12 @@ export function register(program) {
     .command('archive [changeId]')
     .description('post-merge compaction: archive completed change(s) and sync living specs to openspec/specs/')
     .option('--merged', 'batch-archive all completed changes merged on target branch')
-    .option('--target-branch <ref>', 'target branch ref to check for --merged (default: HEAD)')
+    .option('--target-branch <ref>', 'target branch ref to check merge completion (default: resolved base branch)')
     .option('--repo-root <path>')
     .option('--agents', 'explicitly refresh AGENTS.md')
     .option('--no-agents', 'skip updating AGENTS.md (default for non-constitutional changes)')
     .option('--no-graph', 'skip rebuilding knowledge graph')
+    .option('--no-commit', 'leave archive output uncommitted (debug only)')
     .option('--no-openspec', 'use native compaction without invoking openspec archive')
     .action((changeId, opts) => {
       if (opts.merged) {
@@ -260,6 +307,15 @@ export function register(program) {
       }
       if (!changeId) {
         fail('specify <changeId> or pass --merged to batch-archive merged changes');
+      }
+      const repoRoot = requireRepo(opts);
+      const slug = toChangeSlug(changeId);
+      const targetRef = opts.targetBranch ?? resolveDefaultBranch(repoRoot);
+      if (!isChangeMergedAndComplete(repoRoot, slug, targetRef)) {
+        fail(`cannot archive '${slug}': not merged and complete on '${targetRef}'`, {
+          code: 'ARCHIVE_NOT_MERGED',
+          hint: `Merge the change into '${targetRef}' first; open or unmerged changes must stay active.`,
+        });
       }
       process.exitCode = archiveChange(changeId, opts);
     });
