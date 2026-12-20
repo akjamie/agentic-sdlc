@@ -2,6 +2,15 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.2.9] - 2026-12-20 — Self-Explanatory `sourceBranch` / `targetBranch` Naming
+
+### Changed
+- **Branch terminology (`src/lib/preflight.js`, `src/commands/new.js`, `src/commands/pr.js`)**: replaced ambiguous `--base`/`base*` metadata with explicit source/target naming:
+  - `asdlc new --source-branch <ref>` (env `ASDLC_SOURCE_BRANCH`, policy `branching.source_branch`; `base_branch`/`ASDLC_BASE_BRANCH` retained as legacy fallback).
+  - `.openspec.yaml` records `sourceBranch`, `sourceRef`, `sourceSha`; PR merge target remains `targetBranch`.
+  - `asdlc pr --target-branch <branch>` added (positional `[targetBranch]` remains compatible) to explicitly specify the PR merge target.
+  - Preflight log/errors now say `source branch` (`SOURCE_BRANCH_AHEAD`, `SOURCE_BRANCH_SYNC_FAILED`).
+
 ## [2.2.8] - 2026-12-20 — Explicit Base Contract & Remote-Synced Branching
 
 ### Added

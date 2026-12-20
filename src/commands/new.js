@@ -14,7 +14,7 @@ import { inferInitialLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode } from '../lib/config.js';
 import { resolveLanguage } from '../lib/i18n.js';
 import { ingestIntakeSources, extractIntakeContext, parseTicketSpec, prefetchIssueSource, normalizeIssueReference } from '../lib/intake.js';
-import { preflightStandaloneNew, resolveBaseRefInfo } from '../lib/preflight.js';
+import { preflightStandaloneNew, resolveSourceRefInfo, resolveSourceBranch } from '../lib/preflight.js';
 import { findMergedUnarchivedChanges, archiveMergedChanges } from './archive.js';
 import { recordEvent } from '../lib/telemetry.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
@@ -37,14 +37,14 @@ function normalizeMultiOpt(...values) {
   return out;
 }
 
-function ensureFeatureBranch(repoRoot, branchName, baseBranch) {
+function ensureFeatureBranch(repoRoot, branchName, sourceBranch) {
   const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
-  if (curBranch !== baseBranch) return;
+  if (curBranch !== sourceBranch) return;
   const existsBranch = git(['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], repoRoot, { allowFail: true }) !== null;
-  const res = git(existsBranch ? ['checkout', branchName] : ['checkout', '-b', branchName, baseBranch], repoRoot, { allowFail: true });
+  const res = git(existsBranch ? ['checkout', branchName] : ['checkout', '-b', branchName, sourceBranch], repoRoot, { allowFail: true });
   const after = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
   if (res === null || after !== branchName) {
-    fail(`Failed to switch from '${baseBranch}' to '${branchName}'`, {
+    fail(`Failed to switch from '${sourceBranch}' to '${branchName}'`, {
       code: 'BRANCH_CHECKOUT_FAILED',
       hint: `Commit or resolve conflicting changes, then run \`git checkout ${branchName}\`.`,
     });
@@ -360,11 +360,11 @@ _(unavailable - graph query error)_
   const metaPath = path.join(cdir, '.openspec.yaml');
   if (exists(metaPath)) {
     const existing = readText(metaPath).trimEnd();
-    const baseInfo = resolveBaseRefInfo(repoRoot, opts);
-    const baseLines = baseInfo.baseSha
-      ? `\nbaseBranch: "${baseInfo.baseBranch}"\nbaseRef: "${baseInfo.baseRef}"\nbaseSha: "${baseInfo.baseSha}"`
+    const sourceInfo = resolveSourceRefInfo(repoRoot, opts);
+    const sourceLines = sourceInfo.sourceSha
+      ? `\nsourceBranch: "${sourceInfo.sourceBranch}"\nsourceRef: "${sourceInfo.sourceRef}"\nsourceSha: "${sourceInfo.sourceSha}"`
       : '';
-    writeText(metaPath, `${existing}\nrequirement: ${JSON.stringify(groundedReq)}\ngrillMode: "${grillMode}"\nchangeType: "${changeType}"\nworkflowMode: "${workflowMode}"\ngovernanceMode: "${resolvedMode}"\nlevel: "${level}"\nlevelReason: ${JSON.stringify(levelReason)}${baseLines}\n`);
+    writeText(metaPath, `${existing}\nrequirement: ${JSON.stringify(groundedReq)}\ngrillMode: "${grillMode}"\nchangeType: "${changeType}"\nworkflowMode: "${workflowMode}"\ngovernanceMode: "${resolvedMode}"\nlevel: "${level}"\nlevelReason: ${JSON.stringify(levelReason)}${sourceLines}\n`);
   }
 
   if (workflowMode === 'single-pr') {
@@ -641,7 +641,7 @@ export function register(program) {
     .command('new [requirement]')
     .description('start a spec: scaffold + refresh the graph + explore.md + clarifications.md (for grilling)')
     .option('--id <slug>', 'explicit change slug (override auto-derivation)')
-    .option('--base <ref>', 'base branch/ref to branch from (default: repo policy / origin HEAD)')
+    .option('--source-branch <ref>', 'branch/ref to create the new change branch from (default: repo policy / origin HEAD)')
     .option('--query <q>', 'graph query terms (default: extracted requirement terms)')
     .option('--from-file <path>', 'local requirement/PRD/schema file to snapshot (repeatable)', collectOption, [])
     .option('--file <path>', 'alias for --from-file (repeatable)', collectOption, [])
@@ -705,30 +705,30 @@ export function register(program) {
       const lintCode = await driveSpecAuthoring({ repoRoot, slug, requirement: effectiveRequirement, opts });
       process.exitCode = lintCode;
       if (lintCode === 0 && !opts.json) {
-        const baseBranch = resolveDefaultBranch(repoRoot).replace(/^origin\//, '');
-        const topo = resolveTopology({ repoRoot, slug, baseRef: baseBranch, cliMode: opts.mode });
-        const runnerMode = resolveRunnerMode({ repoRoot, baseRef: baseBranch, riskLevel: topo?.effectiveLevel });
+        const sourceBranch = resolveSourceBranch(repoRoot, opts);
+        const topo = resolveTopology({ repoRoot, slug, baseRef: sourceBranch, cliMode: opts.mode });
+        const runnerMode = resolveRunnerMode({ repoRoot, baseRef: sourceBranch, riskLevel: topo?.effectiveLevel });
         if (!topo.isSinglePr) {
           log.info(`Governance level: ${topo.effectiveLevel} (Dual-PR required before implementation).`);
           const shouldAutoSpecPr = (opts.autoPr === true || (runnerMode === 'goal' && opts.autoPr !== false))
             && !process.env.NODE_TEST_CONTEXT
             && !opts.dryRun;
           if (shouldAutoSpecPr) {
-            ensureFeatureBranch(repoRoot, `spec/${slug}`, baseBranch);
-            await createPR(slug, baseBranch, { type: 'spec', mode: opts.mode, org: opts.org, repoRoot });
+            ensureFeatureBranch(repoRoot, `spec/${slug}`, sourceBranch);
+            await createPR(slug, sourceBranch, { type: 'spec', mode: opts.mode, org: opts.org, repoRoot });
           } else {
             log.info(`Next: \`git checkout -b spec/${slug}; asdlc pr ${slug}\` to open the Spec PR.`);
           }
         } else {
           if (topo.mode === 'auto' && runnerMode === 'goal' && opts.autoGo !== false && !process.env.NODE_TEST_CONTEXT && !opts.dryRun) {
             log.info(`Governance level: ${topo.effectiveLevel} (Single-PR · workflow.mode=auto) — continuing into \`asdlc go ${slug}\`...`);
-            ensureFeatureBranch(repoRoot, `impl/${slug}`, baseBranch);
+            ensureFeatureBranch(repoRoot, `impl/${slug}`, sourceBranch);
             git(['add', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
             const pendingSpec = git(['status', '--porcelain', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
             if (pendingSpec && pendingSpec.trim()) {
               safeCommit(repoRoot, `spec(${slug}): author initial spec`);
             }
-            process.exitCode = await executeApply(slug, { ...opts, targetBranch: baseBranch, runnerMode: 'goal' });
+            process.exitCode = await executeApply(slug, { ...opts, targetBranch: sourceBranch, runnerMode: 'goal' });
           } else {
             log.info(`Governance level: ${topo.effectiveLevel} (Single-PR) — Next: run \`asdlc go ${slug}\`.`);
           }

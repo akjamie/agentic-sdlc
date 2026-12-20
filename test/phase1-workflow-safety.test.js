@@ -135,9 +135,9 @@ test('Phase1 preflight: dirty worktree rejected; clean stale branch switches to 
     gitExec(['commit', '-q', '-m', 'old work'], repo);
 
     const res = preflightStandaloneNew(repo, { env: {} });
-    assert.equal(res.baseBranch, 'main');
-    assert.equal(res.baseRef, 'main');
-    assert.equal(res.baseSha, gitExec(['rev-parse', 'main'], repo));
+    assert.equal(res.sourceBranch, 'main');
+    assert.equal(res.sourceRef, 'main');
+    assert.equal(res.sourceSha, gitExec(['rev-parse', 'main'], repo));
     assert.equal(res.switchedFrom, 'asdlc/int/old/run-1');
     assert.equal(gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], repo), 'main');
   } finally {

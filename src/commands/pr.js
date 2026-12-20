@@ -696,12 +696,13 @@ export function register(program) {
     .command('pr <changeId> [targetBranch]')
     .description('automatically open a Spec or Implementation PR: auto-detects stage, pre-flight checks, pushes branch, and attaches labels for CI AI review')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--target-branch <branch>', 'PR target branch (merge target; overrides positional target)')
     .option('--lang <lang>', 'PR summary language: en (default) | zh-CN')
     .option('--draft', 'open a Draft Spec PR (asdlc:needs-grill) when clarifications.md still has [OPEN] items')
     .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')
     .option('--repo-root <path>')
     .action(async (changeId, targetBranch, opts) => {
-      await createPR(changeId, targetBranch, opts);
+      await createPR(changeId, opts.targetBranch || targetBranch, opts);
     });
 }
 
