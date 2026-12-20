@@ -250,6 +250,43 @@ test('createApplyTui drops running count when a task is interrupted', () => {
   assert.match(out, /Overall \(demo\).*2\/4 \(50%\).*1 running · 1 retryable · 0 pending/);
 });
 
+test('createApplyTui handles integration failure retry and final blocked output', () => {
+  const stream = makeBufferStream(false);
+  const tui = createApplyTui({
+    slug: 'demo',
+    level: 'L1',
+    runnerMode: 'goal',
+    harness: 'opencode',
+    model: 'm1',
+    stream,
+  });
+  tui.handleProgress({ type: 'log_path', taskId: 'T1', title: 'Task One', ac: ['AC1'], logPath: '.sdd/T1-a2.log' });
+  tui.handleEvent({
+    type: 'task.interrupted',
+    taskId: 'T1',
+    payload: {
+      reason: 'integration_test_failed:exit_1',
+      exitCode: 1,
+      retryAttempt: 2,
+      maxAttempts: 2,
+      integrationLog: '.sdd/integration-T1-a1.log',
+    },
+  });
+  tui.handleEvent({
+    type: 'blocked',
+    taskId: 'T1',
+    payload: {
+      reason: 'max_iterations_exhausted:2 (integration_test_failed:exit_1)',
+      integrationLog: '.sdd/integration-T1-a2.log',
+    },
+  });
+  const out = stream.text();
+  assert.match(out, /↻ .*\[T1\].*integration test failed \(exit 1\) · retry 2\/2/);
+  assert.match(out, /failed after 2 attempt\(s\) · integration test failed \(exit 1\)/);
+  assert.match(out, /integration log: \.sdd\/integration-T1-a2\.log/);
+  assert.doesNotMatch(out, /✓.*\[T1\]/);
+});
+
 test('createApplyTui renders live Overall parent panel in TTY mode with updating counts', () => {
   const stream = makeBufferStream(true);
   const tasksDoc = {
@@ -277,6 +314,32 @@ test('createApplyTui renders live Overall parent panel in TTY mode with updating
   const out = stream.text();
   assert.match(out, /Overall \(demo\).*0\/2 \(0%\).*1 running · 1 pending/);
   assert.match(out, /Overall \(demo\).*1\/2 \(50%\).*1 pending/);
+});
+
+test('createApplyTui renders review verdicts and review-fix phase progress', () => {
+  const stream = makeBufferStream(false);
+  const tui = createApplyTui({
+    slug: 'demo',
+    harness: 'opencode',
+    reviewHarness: 'agy',
+    model: 'm1',
+    tasksDoc: { tasks: [] },
+    stream,
+  });
+  tui.printReviewStart('agy', 'gemini');
+  tui.handleReviewProgress({ type: 'review_done', afterFixRound: 0, verdict: 'REQUEST_CHANGES', harness: 'agy' });
+  tui.handleReviewProgress({ type: 'review_fix_start', round: 1, maxRounds: 2, harness: 'opencode', model: 'm1', logPath: '.sdd/fix.log' });
+  tui.handleReviewProgress({ type: 'review_fix_done', round: 1, maxRounds: 2, ok: true });
+  tui.handleReviewProgress({ type: 'review_start', afterFixRound: 1, harness: 'agy', model: 'gemini' });
+  tui.handleReviewProgress({ type: 'review_done', afterFixRound: 1, verdict: 'APPROVE', harness: 'agy' });
+  tui.printSummary({ status: 'completed', durationMs: 1000, state: { tasks: {} } });
+  const out = stream.text();
+  assert.match(out, /▸ \[Review\] agy \(gemini\)/);
+  assert.match(out, /\[Review\] agy: REQUEST_CHANGES/);
+  assert.match(out, /\[review-fix 1\/2\] opencode \(m1\)/);
+  assert.match(out, /\[review-fix 1\/2\] merged/);
+  assert.match(out, /\[Review after fix 1\] agy: APPROVE/);
+  assert.doesNotMatch(out, /running '/);
 });
 
 test('createPlanTui renders ASDLC header with level/track and round progress', () => {
@@ -319,6 +382,6 @@ test('createPlanTui renders ASDLC header with level/track and round progress', (
   const compactOut = compactStream.text();
   assert.doesNotMatch(compactOut, /log: \.sdd\/plan/);
   assert.doesNotMatch(compactOut, /\+ proposal\.md/);
-  assert.match(compactOut, /still running 'opencode' \(idle 130s/);
+  assert.match(compactOut, /'opencode' is still working \(no output 130s/);
   assert.match(compactOut, /round 1\/3 completed in 45\.0s/);
 });

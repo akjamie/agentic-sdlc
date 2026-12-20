@@ -1,10 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import { exists } from './fs.js';
 
+const GIT_MAX_BUFFER = 128 * 1024 * 1024;
+
 export function git(args, cwd = process.cwd(), { allowFail = false } = {}) {
   try {
     const fullArgs = ['-c', 'core.quotepath=off', ...args];
-    return execFileSync('git', fullArgs, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    return execFileSync('git', fullArgs, {
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: GIT_MAX_BUFFER,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
   } catch (err) {
     if (allowFail) return null;
     const detail = err.stderr ? String(err.stderr).trim() : err.message;

@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { exists, readText, writeText, ensureDir, walkFiles } from '../lib/fs.js';
 import { changeDir, schemaAssetDir, resolveRepoRoot } from '../lib/paths.js';
-import { requireRepo, deriveChangeSlug, extractRequirementTerms, isAgentRuntime, toChangeSlug, jsonOut } from '../lib/cliutil.js';
+import { requireRepo, deriveChangeSlug, deriveIssueChangeSlug, extractRequirementTerms, isAgentRuntime, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { ensureGraphify, ensureFreshGraph, graphifyQuery } from '../lib/graphify.js';
 import { runOpenspec } from '../lib/openspec.js';
 import { runShell } from '../lib/exec.js';
@@ -12,7 +12,7 @@ import { Option } from 'commander';
 import { inferInitialLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode } from '../lib/config.js';
 import { resolveLanguage } from '../lib/i18n.js';
-import { ingestIntakeSources, extractIntakeContext } from '../lib/intake.js';
+import { ingestIntakeSources, extractIntakeContext, parseTicketSpec, prefetchIssueSource } from '../lib/intake.js';
 import { recordEvent } from '../lib/telemetry.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
 import { triagePullRequest, isBotOrSelfAuthor } from '../lib/triage.js';
@@ -57,7 +57,32 @@ export function newChange(requirement, opts = {}) {
 
   const fromFiles = normalizeMultiOpt(opts.fromFile, opts.file);
   const fromIssues = normalizeMultiOpt(opts.fromIssue, opts.ticket, opts.issue);
+  let prefetchedIssues = null;
+  let issueTitle = null;
+  let issueContent = null;
+  if (!String(requirement || '').trim() && fromIssues.length > 0) {
+    try {
+      const prefetched = prefetchIssueSource(fromIssues[0], {
+        homeDir: opts.homeDir,
+        issueFetcher: opts.issueFetcher,
+        globalConfig: opts.globalConfig,
+        env: opts.env,
+        ghRunner: opts.ghRunner,
+        httpFetcher: opts.httpFetcher,
+      });
+      prefetchedIssues = { [fromIssues[0]]: prefetched.fetched };
+      if (prefetched.title) issueTitle = prefetched.title;
+      if (prefetched.content) issueContent = prefetched.content;
+    } catch {
+      // Intake ingestion will retry and record a deferred_to_skill marker if still unavailable.
+    }
+  }
+  const issueSpec = fromIssues.length > 0 ? parseTicketSpec(fromIssues[0]) : null;
+  const issueFallbackId = issueSpec
+    ? (issueSpec.issueNumber ? `issue-${issueSpec.issueNumber}` : (issueSpec.provider === 'jira' ? issueSpec.id : null))
+    : null;
   const effectiveReq = requirement
+    || issueTitle
     || (fromIssues.length > 0 ? fromIssues[0] : null)
     || (fromFiles.length > 0 ? path.basename(fromFiles[0], path.extname(fromFiles[0])) : null);
 
@@ -67,6 +92,8 @@ export function newChange(requirement, opts = {}) {
       hint: 'Run `asdlc new "<requirement>"` or provide `--from-file` / `--from-issue` / `--ticket`.',
     });
   }
+  // Surface the resolved requirement (e.g. issue title) to the standalone driver/planner.
+  opts.resolvedRequirement = effectiveReq;
 
   // Pre-validate intake files before scaffolding directories
   for (const f of fromFiles) {
@@ -79,7 +106,18 @@ export function newChange(requirement, opts = {}) {
     }
   }
 
-  const slug = deriveChangeSlug(effectiveReq, opts);
+  const slug = opts.id
+    ? toChangeSlug(opts.id)
+    : (!String(requirement || '').trim() && fromIssues.length > 0
+      ? deriveIssueChangeSlug({
+        title: issueTitle || '',
+        content: issueContent || '',
+        fallbackId: issueFallbackId || '',
+      })
+      : deriveChangeSlug(effectiveReq, {
+        ...opts,
+        ...(!opts.id && !String(requirement || '').trim() && issueFallbackId ? { fallbackId: issueFallbackId } : {}),
+      }));
   const cdir = changeDir(repoRoot, slug);
   if (exists(cdir)) {
     const metaPath = path.join(cdir, '.openspec.yaml');
@@ -142,6 +180,7 @@ export function newChange(requirement, opts = {}) {
     env: opts.env,
     ghRunner: opts.ghRunner,
     httpFetcher: opts.httpFetcher,
+    prefetchedIssues,
   });
   const intakeCtx = extractIntakeContext(intakeIndex);
   const groundedReq = intakeCtx.summaryTerms
@@ -530,6 +569,8 @@ export function register(program) {
     .option('--harness <name>', 'planning/spec harness adapter (default: opencode): agy | claude | codex | opencode')
     .option('--model <model>', 'override the planning harness model')
     .option('--plan-rounds <n>', 'max clarification rounds when driving the planning harness standalone (default: 3)')
+    .option('--plan-stall-timeout-ms <ms>', 'planning harness idle stall timeout in ms (default: 300000)')
+    .option('--plan-stall-retries <n>', 'retries after a planning harness stall (default: 1)')
     .option('--json', 'output machine-readable JSON (for --from-pr)')
     .option('--scaffold-only', 'only scaffold change directory and explore.md in terminal without an AI agent')
     .option('--resume', 'resume grilling or spec authoring on an existing unapproved draft change')
@@ -563,8 +604,9 @@ export function register(program) {
       }
 
       const repoRoot = resolveRepoRoot(opts);
-      const slug = newChange(requirement, { ...opts, standaloneDrive: true });
-      const effectiveRequirement = requirement || slug;
+      const runtimeOpts = { ...opts, standaloneDrive: true };
+      const slug = newChange(requirement, runtimeOpts);
+      const effectiveRequirement = requirement || runtimeOpts.resolvedRequirement || slug;
       const lintCode = await driveSpecAuthoring({ repoRoot, slug, requirement: effectiveRequirement, opts });
       process.exitCode = lintCode;
       if (lintCode === 0 && !opts.json) {

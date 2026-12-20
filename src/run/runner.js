@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { changeDir, resolveTasksYamlPath } from '../lib/paths.js';
+import { changeDir, resolveTasksYamlPath, sddRunDir } from '../lib/paths.js';
 import { exists, readText, writeText, walkFiles } from '../lib/fs.js';
 import { fail } from '../lib/errors.js';
 import { git } from '../lib/git.js';
@@ -39,11 +39,64 @@ import {
   integrationBranchName,
 } from './worktree.js';
 import { selectReadyTasks } from './scheduler.js';
-import { checkGreenNoTestEdits, runTrustedTestInWorktree, getDirtyWorktreePaths } from './testing.js';
+import { checkGreenNoTestEdits, runTrustedTestInWorktree, getDirtyWorktreePaths, resolveTrustedTestCommand } from './testing.js';
 import { DEFAULT_TASK_TIMEOUT_MS } from './process.js';
 
 function sha256Text(text) {
   return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
+}
+
+function commitTreeSha(worktreePath, ref) {
+  if (!ref) return null;
+  const out = git(['rev-parse', `${ref}^{tree}`], worktreePath, { allowFail: true });
+  return out ? out.trim() : null;
+}
+
+function tailForContext(text, maxChars = 3000) {
+  const s = String(text ?? '').trim();
+  if (!s) return '';
+  return s.length > maxChars ? s.slice(-maxChars) : s;
+}
+
+function writeIntegrationFailureLog(repoRoot, slug, runId, taskId, attempt, intTest) {
+  try {
+    const runDir = sddRunDir(repoRoot, slug, runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    const abs = path.join(runDir, `integration-${taskId}-a${attempt}.log`);
+    const lines = [
+      `task: ${taskId}`,
+      `attempt: ${attempt}`,
+      `command: ${intTest.command}`,
+      `exitCode: ${intTest.exitCode}`,
+      `timedOut: ${intTest.timedOut}`,
+      `report: ${JSON.stringify(intTest.report)}`,
+      '--- STDOUT ---',
+      String(intTest.stdout || ''),
+      '--- STDERR ---',
+      String(intTest.stderr || ''),
+      '',
+    ];
+    fs.writeFileSync(abs, lines.join('\n'), 'utf8');
+    return path.relative(repoRoot, abs).replace(/\\/g, '/');
+  } catch {
+    return null;
+  }
+}
+
+function buildIntegrationFailureContext(intTest, reason, logPath) {
+  return {
+    reason,
+    exitCode: intTest.exitCode,
+    command: intTest.command,
+    logPath,
+    report: {
+      format: intTest.report?.format || 'unknown',
+      total: intTest.report?.total ?? 0,
+      failures: intTest.report?.failures ?? 0,
+      errors: intTest.report?.errors ?? 0,
+    },
+    outputTail: tailForContext(`${intTest.stdout || ''}\n${intTest.stderr || ''}`, 3000),
+  };
 }
 
 function loadSpecAcsForChange(cdir) {
@@ -204,6 +257,21 @@ export async function runChangeDag(changeId, opts = {}) {
     const existingEvents = loadLedger(repoRoot, slug);
     const state = deriveState(existingEvents, tasksDoc);
     const rec = reconcileWithGit(state, repoRoot);
+    const retryContextByTask = new Map();
+    for (const ev of existingEvents) {
+      if (!ev?.taskId) continue;
+      if (ev.type === 'merged') retryContextByTask.delete(ev.taskId);
+      if (ev.type === 'task.interrupted' && String(ev.payload?.reason || '').startsWith('integration_test_failed')) {
+        retryContextByTask.set(ev.taskId, {
+          reason: ev.payload.reason,
+          exitCode: ev.payload.exitCode ?? null,
+          command: ev.payload.command ?? null,
+          logPath: ev.payload.integrationLog ?? null,
+          report: ev.payload.report ?? null,
+          outputTail: ev.payload.outputTail ?? '',
+        });
+      }
+    }
 
     const effectiveBaseRef = baseRef || 'HEAD';
     const intBaseRef = resolveIntegrationBaseRef(repoRoot, { baseRef: effectiveBaseRef, existingEvents, state });
@@ -309,6 +377,9 @@ export async function runChangeDag(changeId, opts = {}) {
     const tasksById = new Map(tasksDoc.tasks.map((t) => [t.id, t]));
     let pauseReason = initialGoalPauseReason;
     let mergedCount = 0;
+    // Tree SHA already verified by a post-merge integration test in this run.
+    // Used to avoid re-running the final integration gate on the same tree.
+    let integrationVerifiedTree = null;
     let wavesSinceCheckpoint = 0;
     let currentWave = new Set();
     let goalRound = 0;
@@ -376,6 +447,7 @@ export async function runChangeDag(changeId, opts = {}) {
           return `${depId} (${dt?.title || depId}): merged=${dt?.mergeCommit?.slice(0, 8) || 'none'}`;
         });
 
+        const retryContext = retryContextByTask.get(task.id) || null;
         const execPromise = Promise.resolve(executor({
           task,
           slug,
@@ -391,6 +463,8 @@ export async function runChangeDag(changeId, opts = {}) {
           env: { ASDLC_TASK_ID: task.id },
           signal: taskAbort.signal,
           timeoutMs: configuredTimeoutMs,
+          attempt,
+          retryContext,
         }));
 
         const timeoutPromise = watchdogTimeoutMs > 0
@@ -544,7 +618,8 @@ export async function runChangeDag(changeId, opts = {}) {
             const mergeNoop = Boolean(result?.alreadySatisfied)
               || (merged.ok && merged.mergeCommit === preMergeHead);
             if (merged.ok) {
-              emit(appendEvent(repoRoot, slug, {
+              mergedCount += 1;
+              const mergedEvent = {
                 runId,
                 type: 'merged',
                 taskId: task.id,
@@ -553,9 +628,36 @@ export async function runChangeDag(changeId, opts = {}) {
                   taskBranch: wt.branch,
                   ...(mergeNoop ? { noop: true } : {}),
                 },
-              }));
-              mergedCount += 1;
+              };
+              let integrationPassed = true;
               if (effectiveIntegrationEvery > 0 && mergedCount % effectiveIntegrationEvery === 0) {
+                const mergedTree = commitTreeSha(intWt.worktreePath, merged.mergeCommit || 'HEAD');
+                const greenTree = commitTreeSha(intWt.worktreePath, result?.greenCommit);
+                let trustedCommand = testCommandOverride;
+                if (!trustedCommand) {
+                  try {
+                    trustedCommand = resolveTrustedTestCommand(repoRoot, {
+                      baseRef: effectiveBaseRef,
+                      worktreePath: intWt.worktreePath,
+                    }).command;
+                  } catch { trustedCommand = null; }
+                }
+                const reuseVerifiedTree = Boolean(
+                  result?.reportDigest
+                  && result?.testCmdHash
+                  && trustedCommand
+                  && result.testCmdHash === sha256Text(trustedCommand)
+                  && mergedTree
+                  && greenTree
+                  && mergedTree === greenTree
+                );
+                if (reuseVerifiedTree) {
+                  // Serial/clean merges keep the exact tree the task's green trusted test
+                  // already verified. Re-running the identical suite here would be pure
+                  // duplicate work; concurrent merges produce a new tree, so they still
+                  // go through the post-merge integration gate below.
+                  mergedEvent.payload.integration = 'reused_verified_task_tree';
+                } else {
                 const intTest = await runTrustedTestInWorktree({
                   repoRoot,
                   worktreePath: intWt.worktreePath,
@@ -568,6 +670,18 @@ export async function runChangeDag(changeId, opts = {}) {
                   commandOverride: testCommandOverride,
                 });
                 if (!intTest.report.passed) {
+                  integrationPassed = false;
+                  const intFailReason = `integration_test_failed:exit_${intTest.exitCode}`;
+                  const integrationLog = writeIntegrationFailureLog(repoRoot, slug, runId, task.id, attempt, intTest);
+                  const failureContext = buildIntegrationFailureContext(intTest, intFailReason, integrationLog);
+                  retryContextByTask.set(task.id, failureContext);
+                  const integrationFields = {
+                    exitCode: intTest.exitCode,
+                    command: intTest.command,
+                    integrationLog,
+                    report: failureContext.report,
+                    outputTail: failureContext.outputTail,
+                  };
                   if (mergeNoop) {
                     // No commit was introduced by this task; never revert the pre-existing base commit.
                     const baseReason = `integration_baseline_failed:exit_${intTest.exitCode}`;
@@ -575,7 +689,7 @@ export async function runChangeDag(changeId, opts = {}) {
                       runId,
                       type: 'blocked',
                       taskId: task.id,
-                      payload: { reason: baseReason, preMergeHead },
+                      payload: { reason: baseReason, preMergeHead, ...integrationFields },
                     }));
                     if (!pauseReason) {
                       pauseReason = baseReason;
@@ -593,7 +707,7 @@ export async function runChangeDag(changeId, opts = {}) {
                         runId,
                         type: 'blocked',
                         taskId: task.id,
-                        payload: { reason: revertFailReason, mergeCommit: merged.mergeCommit, preMergeHead },
+                        payload: { reason: revertFailReason, mergeCommit: merged.mergeCommit, preMergeHead, ...integrationFields },
                       }));
                       if (!pauseReason) {
                         pauseReason = revertFailReason;
@@ -614,7 +728,7 @@ export async function runChangeDag(changeId, opts = {}) {
                           runId,
                           type: 'blocked',
                           taskId: task.id,
-                          payload: { reason: mismatchReason, mergeCommit: merged.mergeCommit, preMergeHead },
+                          payload: { reason: mismatchReason, mergeCommit: merged.mergeCommit, preMergeHead, ...integrationFields },
                         }));
                         if (!pauseReason) {
                           pauseReason = mismatchReason;
@@ -624,7 +738,6 @@ export async function runChangeDag(changeId, opts = {}) {
                         }
                       } else {
                         const revertCommit = (git(['rev-parse', 'HEAD'], intWt.worktreePath, { allowFail: true }) || '').trim();
-                        const intFailReason = `integration_test_failed:exit_${intTest.exitCode}`;
                         emit(appendEvent(repoRoot, slug, {
                           runId,
                           type: 'task.interrupted',
@@ -633,6 +746,7 @@ export async function runChangeDag(changeId, opts = {}) {
                             reason: intFailReason,
                             revertedMerge: merged.mergeCommit,
                             revertCommit: revertCommit || null,
+                            ...integrationFields,
                           },
                         }));
                         if (mode === 'goal') {
@@ -644,7 +758,12 @@ export async function runChangeDag(changeId, opts = {}) {
                               runId,
                               type: 'task.requeued',
                               taskId: task.id,
-                              payload: { reason: intFailReason },
+                              payload: {
+                                reason: intFailReason,
+                                retryAttempt: prevAttempt + 2,
+                                maxAttempts: iterLimit,
+                                integrationLog,
+                              },
                             }));
                           } else {
                             const exhaustedReason = `max_iterations_exhausted:${prevAttempt + 1} (${intFailReason})`;
@@ -652,7 +771,12 @@ export async function runChangeDag(changeId, opts = {}) {
                               runId,
                               type: 'blocked',
                               taskId: task.id,
-                              payload: { reason: exhaustedReason },
+                              payload: {
+                                reason: exhaustedReason,
+                                attempt: prevAttempt + 1,
+                                maxAttempts: iterLimit,
+                                ...integrationFields,
+                              },
                             }));
                             if (!pauseReason) {
                               pauseReason = `goal_retry_failed:${task.id}:${exhaustedReason}`;
@@ -668,6 +792,14 @@ export async function runChangeDag(changeId, opts = {}) {
                     }
                   }
                 }
+                if (intTest.report.passed && mergedTree) {
+                  integrationVerifiedTree = mergedTree;
+                }
+                }
+              }
+              if (integrationPassed) {
+                retryContextByTask.delete(task.id);
+                emit(appendEvent(repoRoot, slug, mergedEvent));
               }
               resolveMerge();
               return;
@@ -1028,7 +1160,17 @@ export async function runChangeDag(changeId, opts = {}) {
     const lastRunTerminal = [...preFinalEvents].reverse().find((e) => e.type === 'run.paused' || e.type === 'run.finished');
     const prevRunFailedFinalInt = lastRunTerminal?.type === 'run.paused' && lastRunTerminal?.payload?.reason === 'final_integration_test_failed';
 
-    if (!isPaused && preAllDone && effectiveIntegrationEvery > 0 && ((mergedCount > 0 && mergedCount % effectiveIntegrationEvery !== 0) || prevRunFailedFinalInt)) {
+    const finalTreeSha = commitTreeSha(intWt.worktreePath, 'HEAD');
+    const finalAlreadyIntegrationVerified = Boolean(
+      finalTreeSha && integrationVerifiedTree && integrationVerifiedTree === finalTreeSha
+    );
+    if (
+      !isPaused
+      && preAllDone
+      && effectiveIntegrationEvery > 0
+      && (mergedCount > 0 || prevRunFailedFinalInt)
+      && (prevRunFailedFinalInt || !finalAlreadyIntegrationVerified)
+    ) {
       let finalIntTest = await runTrustedTestInWorktree({
         repoRoot,
         worktreePath: intWt.worktreePath,
@@ -1084,11 +1226,14 @@ export async function runChangeDag(changeId, opts = {}) {
       if (!finalIntTest.report.passed) {
         integrationFailed = true;
         isPaused = true;
+        pauseReason = 'final_integration_test_failed';
         emit(appendEvent(repoRoot, slug, {
           runId,
           type: 'run.paused',
           payload: { reason: 'final_integration_test_failed', exitCode: finalIntTest.exitCode },
         }));
+      } else {
+        integrationVerifiedTree = commitTreeSha(intWt.worktreePath, 'HEAD') || finalTreeSha;
       }
     }
 

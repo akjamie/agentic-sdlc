@@ -10,6 +10,7 @@ import { resolveHarnessConfig, validateHarness } from '../src/lib/config.js';
 import {
   getHarnessAdapter,
   invokeHarness,
+  buildTaskPrompt,
   createHarnessExecutor,
   invokeReviewSession,
   parseReviewVerdict,
@@ -20,6 +21,7 @@ import {
 } from '../src/run/harness.js';
 import { loadLedger, deriveState } from '../src/run/ledger.js';
 import { runChangeDag } from '../src/run/runner.js';
+import { git } from '../src/lib/git.js';
 
 function makeTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -83,6 +85,23 @@ test('Harness Config: validates adapters and resolves CLI > Env > Repo > Global 
   assert.equal(fromCli.reviewHarness, 'codex');
   assert.equal(fromCli.implModel, 'cli-impl');
   assert.equal(fromCli.reviewModel, 'cli-rev');
+
+  // Accept snake_case and camelCase flat aliases while keeping nested canonical.
+  for (const [harnessKey, modelKey] of [
+    ['review_harness', 'review_model'],
+    ['reviewHarness', 'reviewModel'],
+  ]) {
+    const aliasPath = path.join(tmp, `alias-${harnessKey}.yaml`);
+    fs.writeFileSync(
+      aliasPath,
+      `runner:\n  harness: opencode\n  model: base-model\n  ${harnessKey}: agy\n  ${modelKey}: review-model\n`,
+      'utf8'
+    );
+    const aliased = resolveHarnessConfig({ customGlobalPath: aliasPath });
+    assert.equal(aliased.harness, 'opencode');
+    assert.equal(aliased.reviewHarness, 'agy');
+    assert.equal(aliased.reviewModel, 'review-model');
+  }
 
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -160,8 +179,26 @@ test('Harness Invocation: idle watchdog fails silently hung harness with HARNESS
   }
 });
 
-test('Harness Executor: silent harness maps idle watchdog to stalled block reason', async () => {
-  const tmp = makeTmpDir('asdlc-exec-stall-');
+test('buildTaskPrompt: injects previous integration failure context for retry', () => {
+  const prompt = buildTaskPrompt({
+    slug: 'demo',
+    task: { id: 'T1', title: 'Task 1', ac: ['AC1'], scope: ['src/a.js'] },
+    worktreePath: '/tmp/wt',
+    retryContext: {
+      reason: 'integration_test_failed:exit_1',
+      exitCode: 1,
+      command: 'npm test',
+      report: { format: 'tap', total: 2, failures: 1, errors: 0 },
+      outputTail: 'not ok 1 - hint budget\nAssertionError: expected 51 to be <= 50',
+    },
+  });
+  assert.match(prompt, /Previous attempt failed integration verification:/);
+  assert.match(prompt, /integration_test_failed:exit_1/);
+  assert.match(prompt, /not ok 1 - hint budget/);
+  assert.match(prompt, /Do NOT weaken\/delete tests/);
+});
+
+test('Harness Executor: silent harness maps idle watchdog to stalled block reason', async () => {  const tmp = makeTmpDir('asdlc-exec-stall-');
   try {
     const silentAdapter = {
       id: 'mock-silent-exec',
@@ -334,6 +371,39 @@ test('Review Verdict & Security (B2 & Major 2): rejects false APPROVE, prompt ec
   assert.equal(parseReviewVerdict({ text: 'Respond with verdict: APPROVE or REQUEST_CHANGES' }), null);
   // B2: conflicting standalone lines -> null
   assert.equal(parseReviewVerdict({ text: 'APPROVE\nREQUEST_CHANGES' }), null);
+  // Fenced JSON block at end of review (common LLM formatting) -> parsed
+  assert.equal(
+    parseReviewVerdict({
+      text: '## Blocking findings\n1. issue\n\n```json\n{"verdict": "REQUEST_CHANGES"}\n```',
+    }),
+    'REQUEST_CHANGES'
+  );
+  assert.equal(
+    parseReviewVerdict({ text: 'LGTM\n```json\n{"verdict": "APPROVE"}\n```' }),
+    'APPROVE'
+  );
+  // Conflicting fenced verdicts still fail closed
+  assert.equal(
+    parseReviewVerdict({ text: '```json\n{"verdict": "APPROVE"}\n```\n```json\n{"verdict": "REQUEST_CHANGES"}\n```' }),
+    null
+  );
+
+  // OpenCode NDJSON stream: assistant text lives in part.text, not top-level text.
+  const opencodeStream = [
+    JSON.stringify({ type: 'step_start', sessionID: 'ses_review_1', part: { type: 'step-start' } }),
+    JSON.stringify({ type: 'tool_use', sessionID: 'ses_review_1', part: { type: 'tool', tool: 'read' } }),
+    JSON.stringify({ type: 'text', sessionID: 'ses_review_1', part: { type: 'text', text: 'Intermediate narration.' } }),
+    JSON.stringify({
+      type: 'text',
+      sessionID: 'ses_review_1',
+      part: { type: 'text', text: '## Findings\n1. blocking issue\n\n```json\n{"verdict": "REQUEST_CHANGES"}\n```' },
+    }),
+    JSON.stringify({ type: 'step_finish', sessionID: 'ses_review_1', part: { type: 'step-finish' } }),
+  ].join('\n');
+  const parsedOpencode = parseJsonOutput(opencodeStream);
+  assert.equal(parsedOpencode.sessionId, 'ses_review_1');
+  assert.match(parsedOpencode.text, /blocking issue/);
+  assert.equal(parseReviewVerdict(parsedOpencode), 'REQUEST_CHANGES');
 
   // Major 2: model injection guard
   assert.throws(() => validateModelName('glm-5.4 && calc.exe'), (err) => err.code === 'INVALID_MODEL');
@@ -343,6 +413,125 @@ test('Review Verdict & Security (B2 & Major 2): rejects false APPROVE, prompt ec
   const streamed = parseJsonOutput('{"type":"start","sessionId":"s-99"}\n{"type":"done","result":"ok"}');
   assert.equal(streamed.sessionId, 's-99');
   assert.equal(streamed.text, 'ok');
+});
+
+test('invokeReviewSession caps inline diff for large changes and exposes full diff file', async () => {
+  const { execFileSync: run } = await import('node:child_process');
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-review-big-'));
+  try {
+    run('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+    run('git', ['config', 'user.name', 't'], { cwd: repo });
+    run('git', ['config', 'user.email', 't@x'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n', 'utf8');
+    run('git', ['add', 'base.txt'], { cwd: repo });
+    run('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    run('git', ['checkout', '-q', '-b', 'int'], { cwd: repo });
+    const line = 'y'.repeat(1000);
+    const big = Array.from({ length: 1500 }, (_, i) => `${line}-${i}`).join('\n');
+    fs.writeFileSync(path.join(repo, 'big.txt'), `${big}\n`, 'utf8');
+    fs.writeFileSync(path.join(repo, 'package-lock.json'), `{"lock":"${line}"}\n`, 'utf8');
+    run('git', ['add', '.'], { cwd: repo });
+    run('git', ['commit', '-m', 'big'], { cwd: repo, stdio: 'ignore' });
+
+    const capturePath = path.join(repo, 'capture.json');
+    const adapter = {
+      id: 'mock-big-review',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => [
+        '-e',
+        `const fs = require('fs'); let d = '';
+         process.stdin.on('data', (c) => d += c);
+         process.stdin.on('end', () => {
+           fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
+             promptLen: d.length,
+             diffFileSize: fs.statSync('.asdlc-review.diff').size,
+             hasTruncatedNote: d.includes('Inline diff preview (truncated'),
+             hasFullDiffPointer: d.includes('.asdlc-review.diff'),
+           }));
+           console.log(JSON.stringify({ sessionId: 'rev-big', verdict: 'APPROVE' }));
+         });`,
+      ],
+    };
+
+    const res = await invokeReviewSession({
+      harness: 'opencode',
+      model: 'm1',
+      repoRoot: repo,
+      slug: 'big-demo',
+      runId: 'r-big',
+      integrationBranch: 'int',
+      baseRef: 'main',
+      adapterOverride: adapter,
+    });
+    assert.equal(res.verdict, 'APPROVE');
+    assert.notEqual(res.diffDigest, 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+    const capture = JSON.parse(fs.readFileSync(capturePath, 'utf8'));
+    assert.ok(capture.diffFileSize > 1_000_000, `expected full diff file >1MB, got ${capture.diffFileSize}`);
+    assert.ok(capture.promptLen < 200_000, `expected capped prompt, got ${capture.promptLen}`);
+    assert.equal(capture.hasTruncatedNote, true);
+    assert.equal(capture.hasFullDiffPointer, true);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('invokeReviewSession diffs integration branch from merge-base, ignoring base-only commits', async () => {
+  const { execFileSync: run } = await import('node:child_process');
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-review-mergebase-'));
+  try {
+    run('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+    run('git', ['config', 'user.name', 't'], { cwd: repo });
+    run('git', ['config', 'user.email', 't@x'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n', 'utf8');
+    run('git', ['add', 'base.txt'], { cwd: repo });
+    run('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    run('git', ['checkout', '-q', '-b', 'int'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'feature.txt'), 'feature\n', 'utf8');
+    run('git', ['add', 'feature.txt'], { cwd: repo });
+    run('git', ['commit', '-m', 'feat: int change'], { cwd: repo, stdio: 'ignore' });
+
+    // Base branch advances independently after the integration branch was cut.
+    run('git', ['checkout', '-q', 'main'], { cwd: repo });
+    fs.mkdirSync(path.join(repo, '.sdd'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.sdd', 'policy.yaml'), 'version: 1\n', 'utf8');
+    run('git', ['add', '.sdd/policy.yaml'], { cwd: repo });
+    run('git', ['commit', '-m', 'chore: base-only policy'], { cwd: repo, stdio: 'ignore' });
+
+    const capturePath = path.join(repo, 'captured-diff.txt');
+    const adapter = {
+      id: 'mock-mergebase-review',
+      command: process.execPath,
+      useStdin: true,
+      buildArgs: () => [
+        '-e',
+        `const fs = require('fs'); let d = '';
+         process.stdin.on('data', (c) => d += c);
+         process.stdin.on('end', () => {
+           fs.writeFileSync(${JSON.stringify(capturePath)}, fs.readFileSync('.asdlc-review.diff', 'utf8'));
+           console.log(JSON.stringify({ sessionId: 'rev-mb', verdict: 'APPROVE' }));
+         });`,
+      ],
+    };
+    const res = await invokeReviewSession({
+      harness: 'opencode',
+      model: 'm1',
+      repoRoot: repo,
+      slug: 'mb-demo',
+      runId: 'r-mb',
+      integrationBranch: 'int',
+      baseRef: 'main',
+      adapterOverride: adapter,
+    });
+    assert.equal(res.verdict, 'APPROVE');
+    const diff = fs.readFileSync(capturePath, 'utf8');
+    assert.match(diff, /feature\.txt/);
+    assert.doesNotMatch(diff, /\.sdd\/policy\.yaml/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
 });
 
 test('Harness Probe: probeHarnessSync passes for real binary and fails for missing binary', () => {

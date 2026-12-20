@@ -275,6 +275,42 @@ export function defaultIssueFetcher(issueId, ctx = {}) {
 }
 
 /**
+ * Pre-fetches one external issue reference so callers can derive the change
+ * slug from the human-readable issue title before scaffolding directories.
+ * The raw fetch result can be passed to ingestIntakeSources to avoid a
+ * duplicate network/gh call.
+ */
+export function prefetchIssueSource(issueId, {
+  homeDir = os.homedir(),
+  issueFetcher = null,
+  globalConfig = null,
+  env = null,
+  ghRunner = null,
+  httpFetcher = null,
+} = {}) {
+  const skillInfo = resolveIntakeSkillPath(homeDir);
+  const fetcherFn = typeof issueFetcher === 'function' ? issueFetcher : defaultIssueFetcher;
+  const fetched = fetcherFn(issueId, {
+    skillPath: skillInfo.path,
+    skillTier: skillInfo.tier,
+    globalConfig,
+    env,
+    ghRunner,
+    httpFetcher,
+  });
+  const raw = typeof fetched === 'string' ? fetched : (fetched?.content ?? '');
+  const title = (typeof fetched === 'object' && fetched?.title
+    ? String(fetched.title)
+    : extractMarkdownHeading(raw)) || '';
+  return {
+    issueId: String(issueId),
+    fetched,
+    title: title.trim(),
+    content: String(raw || ''),
+  };
+}
+
+/**
  * Snapshots local files (--from-file / --file) and external issue tickets (--from-issue / --ticket)
  * into openspec/changes/<changeId>/intake/ with SHA-256 digests recorded in index.yaml.
  */
@@ -287,6 +323,7 @@ export function ingestIntakeSources(repoRoot, changeId, {
   env = null,
   ghRunner = null,
   httpFetcher = null,
+  prefetchedIssues = null,
 } = {}) {
   const fileList = Array.isArray(fromFiles) ? fromFiles.filter(Boolean) : [fromFiles].filter(Boolean);
   const issueList = Array.isArray(fromIssues) ? fromIssues.filter(Boolean) : [fromIssues].filter(Boolean);
@@ -352,14 +389,20 @@ export function ingestIntakeSources(repoRoot, changeId, {
     for (const issueId of issueList) {
       const safeName = `${sanitizeFilename(issueId)}.md`;
       const destPath = path.join(issuesDir, safeName);
-      const fetched = fetcherFn(issueId, {
-        skillPath: skillInfo.path,
-        skillTier: skillInfo.tier,
-        globalConfig,
-        env,
-        ghRunner,
-        httpFetcher,
-      });
+      const hasPrefetched = prefetchedIssues !== null
+        && prefetchedIssues !== undefined
+        && typeof prefetchedIssues === 'object'
+        && Object.prototype.hasOwnProperty.call(prefetchedIssues, String(issueId));
+      const fetched = hasPrefetched
+        ? prefetchedIssues[String(issueId)]
+        : fetcherFn(issueId, {
+          skillPath: skillInfo.path,
+          skillTier: skillInfo.tier,
+          globalConfig,
+          env,
+          ghRunner,
+          httpFetcher,
+        });
       const fetchedRaw = typeof fetched === 'string' ? fetched : (fetched?.content ?? '');
       const status = typeof fetched === 'object' && fetched?.status ? fetched.status : 'fetched';
       const provider = typeof fetched === 'object' && fetched?.provider ? fetched.provider : parseTicketSpec(issueId).provider;

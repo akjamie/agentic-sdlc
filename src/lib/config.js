@@ -33,9 +33,11 @@ export function validateHarness(name) {
  *
  * Fallback rules:
  * - `runner.harness` defaults to 'opencode'.
- * - `runner.review.harness` falls back to resolved `runner.harness` when unset.
+ * - `runner.review.harness` (aliases: `runner.review_harness`, `runner.reviewHarness`)
+ *   falls back to resolved `runner.harness` when unset.
  * - `runner.model` (or `runner.impl_model`) defaults to null (harness default).
- * - `runner.review.model` (or `runner.review_model`) falls back to resolved `implModel` when unset.
+ * - `runner.review.model` (aliases: `runner.review_model`, `runner.reviewModel`)
+ *   falls back to resolved `implModel` when unset.
  */
 export function resolveHarnessConfig({
   cliHarness = null,
@@ -70,7 +72,11 @@ export function resolveHarnessConfig({
     cliReviewHarness ||
     process.env.ASDLC_REVIEW_HARNESS ||
     pol?.runner?.review?.harness ||
+    pol?.runner?.review_harness ||
+    pol?.runner?.reviewHarness ||
     globalCfg?.runner?.review?.harness ||
+    globalCfg?.runner?.review_harness ||
+    globalCfg?.runner?.reviewHarness ||
     null;
   const reviewHarness = rawReviewHarness ? validateHarness(rawReviewHarness) : harness;
 
@@ -89,8 +95,10 @@ export function resolveHarnessConfig({
     process.env.ASDLC_REVIEW_MODEL ||
     pol?.runner?.review?.model ||
     pol?.runner?.review_model ||
+    pol?.runner?.reviewModel ||
     globalCfg?.runner?.review?.model ||
     globalCfg?.runner?.review_model ||
+    globalCfg?.runner?.reviewModel ||
     implModel;
 
   return {

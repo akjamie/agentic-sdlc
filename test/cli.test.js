@@ -34,8 +34,42 @@ test('deriveChangeSlug: derives clean slug from natural language requirement', a
   assert.equal(deriveChangeSlug('i want to build redis caching', { id: 'custom-cache' }), 'custom-cache');
   assert.match(deriveChangeSlug('用户输入一个中国城市名系统返回天气'), /^change-[a-z0-9]+$/);
   assert.match(deriveChangeSlug('掼蛋同事版-项目总览与启动包'), /^change-[a-z0-9]+$/);
+  // Issue URLs/refs must never leak URL words into change IDs.
+  assert.equal(deriveChangeSlug('https://github.com/akjamie/guandan/issues/5'), 'issue-5');
+  assert.equal(deriveChangeSlug('akjamie/guandan#42'), 'issue-42');
+  assert.equal(deriveChangeSlug('#7'), 'issue-7');
+  assert.equal(deriveChangeSlug('[M2] 手牌运行时核心状态机', { fallbackId: 'issue-5' }), 'issue-5');
+  assert.equal(deriveChangeSlug('[M2] hand runtime core state machine', { fallbackId: 'issue-5' }), 'm2-hand-runtime-core-state');
 
   assert.equal(extractRequirementTerms('i want to build jwt authentication for payment api'), 'jwt authentication payment api');
+});
+
+test('deriveIssueChangeSlug: uses English technical terms from issue content for CJK titles', async () => {
+  const { deriveIssueChangeSlug } = await import('../src/lib/cliutil.js');
+  assert.equal(
+    deriveIssueChangeSlug({
+      title: '[M2] 手牌运行时核心状态机',
+      content: '在 `packages/rules` 增加 `HandState` / `HandAction` / `HandEvent` / `HandActionResult`。',
+      fallbackId: 'issue-5',
+    }),
+    'm2-hand-state-action-event',
+  );
+  assert.equal(
+    deriveIssueChangeSlug({
+      title: 'Add rate limiting to payment API',
+      content: 'unused body',
+      fallbackId: 'issue-9',
+    }),
+    'rate-limiting-payment-api',
+  );
+  assert.equal(
+    deriveIssueChangeSlug({
+      title: '[M2] 只有中文标题',
+      content: '只有中文正文。',
+      fallbackId: 'issue-5',
+    }),
+    'issue-5',
+  );
 });
 
 function runCli(args, envOverrides = {}) {

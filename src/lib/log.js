@@ -13,3 +13,7 @@ export const log = {
 
 export const dim = (text) => paint(90, text);
 export const bold = (text) => paint(1, text);
+export const cyan = (text) => paint(36, text);
+export const green = (text) => paint(32, text);
+export const red = (text) => paint(31, text);
+export const yellow = (text) => paint(33, text);

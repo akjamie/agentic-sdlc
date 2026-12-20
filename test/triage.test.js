@@ -6,6 +6,7 @@ import {
   isBotOrSelfAuthor,
   filterUnaddressedThreads,
   classifyReviewComment,
+  isActionableAsdlcReviewComment,
   triagePullRequest,
   applySuggestionToLines,
   buildThreadResolutionPlan,
@@ -95,6 +96,42 @@ test('Tier 2 classification: accurately classifies Categories A, B, C, D and enf
   assert.equal(catD.category, 'D');
   assert.equal(catD.intent, 'NON_ACTIONABLE');
   assert.equal(catD.actionable, false);
+});
+
+test('triagePullRequest: APPROVE asdlc review summary is not actionable; REQUEST_CHANGES is actionable', () => {
+  const anchor = '<!-- asdlc:review-round:1 -->';
+  const approveSummary = [
+    anchor,
+    '## 🤖 AI Implementation Review — `demo`',
+    '> **Verdict**: ✅ APPROVE',
+    '### 🔴 Blocking Findings (Introduced)',
+    'None.',
+    '### 🟢 Advisory Notes',
+    '1. [Advisory]** Please fix the duplicated validator and update tests. Suggest handling error paths.',
+  ].join('\n');
+  const requestSummary = approveSummary.replace('✅ APPROVE', '❌ REQUEST_CHANGES');
+
+  assert.equal(isActionableAsdlcReviewComment(approveSummary), false);
+  assert.equal(isActionableAsdlcReviewComment(requestSummary), true);
+  assert.equal(isActionableAsdlcReviewComment(`${anchor}\n### Blocking Findings\nNone.`), false);
+  assert.equal(isActionableAsdlcReviewComment(`${anchor}\n### Blocking Findings\n- Missing null check in handler`), true);
+
+  const prPayload = {
+    issueComments: [{ id: 'IC_summary', author: { login: 'akjamie' }, body: approveSummary }],
+    reviewThreads: [],
+  };
+  const triagedApprove = triagePullRequest(prPayload);
+  assert.equal(triagedApprove.topComments.length, 0);
+  assert.equal(triagedApprove.requiresFixCommit, false);
+  assert.equal(triagedApprove.hasHumanFeedback, false);
+
+  const triagedRequest = triagePullRequest({
+    ...prPayload,
+    issueComments: [{ id: 'IC_request', author: { login: 'akjamie' }, body: requestSummary }],
+  });
+  assert.equal(triagedRequest.topComments.length, 1);
+  assert.equal(triagedRequest.topComments[0].classification.requiresCodeOrSpecEdit, true);
+  assert.equal(triagedRequest.requiresFixCommit, true);
 });
 
 test('triagePullRequest: flags hasHumanFeedback even when reviewDecision is COMMENTED (never missed)', () => {
@@ -275,6 +312,62 @@ test('WP2 applyGuard --from-pr: trips Anti-Thrashing Circuit Breaker with exitCo
   } finally {
     process.stdout.write = origOut;
     process.stderr.write = origErr;
+  }
+});
+
+test('applyGuard --from-pr triage is read-only: APPROVE summary does not trigger fix and does not mutate metadata', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { applyGuard } = await import('../src/commands/apply.js');
+
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-frompr-readonly-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    const cdir = path.join(repo, 'openspec', 'changes', 'fix-pr');
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    const meta = 'schema: agentic-repo-change\nlevel: L1\nworkflowMode: "single-pr"\nstatus: draft\n';
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), meta, 'utf8');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '- [x] 1.1 Done\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, '.agent-assess.json'), '{}\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+
+    const approveSummary = [
+      '<!-- asdlc:review-round:1 -->',
+      '## AI Implementation Review',
+      '> **Verdict**: ✅ APPROVE',
+      '### 🔴 Blocking Findings (Introduced)',
+      'None.',
+    ].join('\n');
+    const prContext = { issueComments: [{ id: 'IC_approve', author: { login: 'akjamie' }, body: approveSummary }], reviewThreads: [] };
+
+    let out = '';
+    const origOut = process.stdout.write;
+    try {
+      process.stdout.write = (c) => { out += c; return true; };
+      const exitCode = applyGuard('fix-pr', {
+        repoRoot: repo,
+        protectedBranch: 'main',
+        fromPr: '54',
+        prContext,
+        json: true,
+      });
+      assert.equal(exitCode, 0);
+      const parsed = JSON.parse(out);
+      assert.equal(parsed.triage.topComments.length, 0);
+      assert.equal(parsed.triage.requiresFixCommit, false);
+    } finally {
+      process.stdout.write = origOut;
+    }
+    assert.equal(fs.readFileSync(path.join(cdir, '.openspec.yaml'), 'utf8'), meta);
+    assert.equal(fs.existsSync(path.join(cdir, 'risk-history.jsonl')), false);
+    assert.equal(fs.existsSync(path.join(cdir, 'risk-assessment.yaml')), false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });
 

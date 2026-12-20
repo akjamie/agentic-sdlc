@@ -4,7 +4,7 @@ import readline from 'node:readline';
 import { exists, readText, writeText, ensureDir, walkFiles } from '../lib/fs.js';
 import { changeDir, sddChangeDir, sddRunDir, resolveTasksYamlPath } from '../lib/paths.js';
 import { resolveHarnessConfig } from '../lib/config.js';
-import { loadPolicy } from '../lib/policy.js';
+import { loadPolicy, matchesAny } from '../lib/policy.js';
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { runLint } from '../commands/lint.js';
@@ -45,7 +45,7 @@ export function buildSpecAuthoringPrompt({ slug, requirement, round = 1, intakeN
     '- `openspec/changes/' + slug + '/specs/**/*.md` — OpenSpec capability delta with `### Requirement:` groups and BDD `#### Scenario:` blocks.',
     '- Acceptance criteria as `- [ ] AC<n>: <description> (test: <path>)` lines under each Requirement.',
     '- `openspec/changes/' + slug + '/design.md` — technical design' + (designSeeded ? ' (template already seeded — fill it in)' : ' (only if the requirement involves UI/API/security/NFR complexity)') + '.',
-    '- `openspec/changes/' + slug + '/tasks.md` — native OpenSpec task checklist (one `- [ ]` item per TDD step).',
+    '- `openspec/changes/' + slug + '/tasks.md` — concise execution checklist: use vertical, independently verifiable slices (one task per Requirement/capability, normally a small list, not one task per micro-step). Do NOT split TDD into separate [TEST]/[IMPL] tasks — one task runs its own red→green loop. Mention target file paths only as hints; do not prescribe internal class/function names unless architecturally required.',
     '',
     'Clarifications contract:',
     '- If a material design fork genuinely requires the human author, record it in',
@@ -54,6 +54,10 @@ export function buildSpecAuthoringPrompt({ slug, requirement, round = 1, intakeN
     '- If there are no open questions, settle the `## Open questions` section (leave it as `<!-- none -->`) and finalize every artifact above.',
     '',
     'Do NOT create git commits. Do NOT modify files outside openspec/changes/' + slug + '/.',
+    '',
+    'Efficiency: OpenCode CLI does not stream step output while the model is reasoning. Keep exploration focused on',
+    'the files needed to author these artifacts (explore.md, clarifications.md, intake notes, relevant source/types);',
+    'avoid reading entire test suites unless required, and author artifacts in small focused tool calls promptly.',
   ];
   if (answered.length > 0) {
     lines.push('', 'Human answers to your previously raised questions:');
@@ -67,10 +71,52 @@ export function buildSpecAuthoringPrompt({ slug, requirement, round = 1, intakeN
   return lines.join('\n');
 }
 
+function inferTaskScope(acs, envelope) {
+  const testPaths = [...new Set(acs.map((a) => String(a.testPath || '').replace(/\\/g, '/').trim()).filter(Boolean))];
+  if (envelope.length === 0) return testPaths;
+
+  const sourceCandidates = [];
+  const testCandidates = [];
+  for (const env of envelope) {
+    const envNorm = env.replace(/\\/g, '/').trim();
+    const matchesAnyTest = testPaths.some((tp) => matchesAny(tp, [envNorm]));
+    if (matchesAnyTest) {
+      testCandidates.push(envNorm);
+      continue;
+    }
+    const staticPrefix = envNorm.split(/[*?[{]/)[0].replace(/\/+$/, '');
+    const prefixSegs = staticPrefix.split('/').filter(Boolean);
+    const genericSegs = new Set(['src', 'test', 'tests', 'lib', 'app', 'apps', 'packages', 'dist', 'build', 'docs', 'spec', 'specs']);
+    const sharesSpecificSegment = testPaths.some((tp) => {
+      const tpSegs = tp.split('/').filter(Boolean);
+      return prefixSegs.some((seg) => seg && !genericSegs.has(seg.toLowerCase()) && tpSegs.includes(seg));
+    });
+    const acText = acs.map((a) => `${a.requirement || ''} ${a.text || ''}`).join(' ');
+    const referenced = Boolean(staticPrefix) && acText.includes(staticPrefix);
+    if (sharesSpecificSegment || referenced) sourceCandidates.push(envNorm);
+  }
+
+  const chosen = [];
+  const add = (p) => {
+    const norm = p.replace(/\\/g, '/').trim();
+    if (norm && !chosen.includes(norm)) chosen.push(norm);
+  };
+  for (const env of sourceCandidates) add(env);
+  // Keep a matching test-directory glob only when no narrower source path exists (e.g. a single package glob).
+  if (sourceCandidates.length === 0) {
+    for (const env of testCandidates) add(env);
+  }
+  for (const tp of testPaths) {
+    if (matchesAny(tp, envelope)) add(tp);
+  }
+  return chosen.length > 0 ? chosen : [...envelope];
+}
+
 /**
  * Deterministically compile `.sdd/changes/<slug>/tasks.yaml` from spec ACs + the
  * Impact envelope when the harness did not (or a user wants a safe default DAG).
- * One task per Requirement group, scoped to the Impact envelope (safe serial default).
+ * One vertical-slice task per Requirement group with a narrowed task scope; no
+ * synthetic Red/Green tasks or heuristic dependency fan-in.
  * Idempotent: never overwrites an existing tasks.yaml.
  */
 export function generateTasksYamlFromSpecs(repoRoot, slug) {
@@ -106,39 +152,13 @@ export function generateTasksYamlFromSpecs(repoRoot, slug) {
   const tasks = [];
   let idx = 1;
   for (const [req, acs] of groups) {
-    const scope = [...(envelope.length ? envelope : [])];
     tasks.push({
       id: `T${idx}`,
       title: req,
       ac: acs.map((a) => a.id),
-      scope,
+      scope: inferTaskScope(acs, envelope),
     });
     idx += 1;
-  }
-
-  // Enforce a real DAG topology when multiple tasks share the workspace:
-  // - A foundation/scaffold task runs first (no dependsOn).
-  // - Domain implementation tasks depend on the foundation task.
-  // - Verification/property/integration/e2e tasks depend on all implementation tasks.
-  if (tasks.length > 1) {
-    const FOUNDATION_RE = /\b(?:scaffold|setup|boundary|package|workspace|bootstrap|foundation|init|core|model|schema|deck|config)\b/i;
-    const VERIFICATION_RE = /\b(?:property|oracle|self-play|e2e|integration|contract|end-to-end|benchmark|smoke|regression)\b/i;
-    const foundationTask = tasks.find((t) => FOUNDATION_RE.test(t.title)) || tasks[0];
-    const implIds = [];
-    for (const t of tasks) {
-      if (t.id === foundationTask.id) {
-        implIds.push(t.id);
-        continue;
-      }
-      if (VERIFICATION_RE.test(t.title)) continue;
-      t.dependsOn = [foundationTask.id];
-      implIds.push(t.id);
-    }
-    for (const t of tasks) {
-      if (t.id !== foundationTask.id && VERIFICATION_RE.test(t.title)) {
-        t.dependsOn = implIds.length > 0 ? [...implIds] : [foundationTask.id];
-      }
-    }
   }
 
   const doc = { version: 1, tasks };
@@ -205,6 +225,80 @@ function askViaStdin(questions) {
   return ask(0).then(() => { rl.close(); return answers; });
 }
 
+function resolvePlanStallTimeoutMs(opts = {}, pol = null) {
+  const configured = opts.planStallTimeoutMs ?? pol?.runner?.plan_stall_timeout_ms;
+  const ms = Number(configured);
+  // OpenCode CLI emits no stdout while a reasoning step is generating (events
+  // arrive at step boundaries). A 5-minute silence budget avoids killing valid
+  // long reasoning turns while still surfacing a genuinely dead stream.
+  return Number.isFinite(ms) && ms > 0 ? ms : 300000;
+}
+
+function resolvePlanStallRetries(opts = {}, pol = null) {
+  const configured = opts.planStallRetries ?? pol?.runner?.plan_stall_retries;
+  if (configured === undefined || configured === null) return 1;
+  const n = Number(configured);
+  if (!Number.isFinite(n) || n < 0) return 1;
+  return Math.min(3, Math.floor(n));
+}
+
+async function invokePlanningHarness({ opts = {}, args, onInterrupt = null }) {
+  if (opts.signal) return invokeHarness({ ...args, signal: opts.signal });
+  const ac = new AbortController();
+  let interrupted = false;
+  const onSignal = () => {
+    interrupted = true;
+    if (typeof onInterrupt === 'function') {
+      try { onInterrupt(); } catch { /* ignore UI cleanup errors */ }
+    }
+    log.warn(`[standalone] interrupt received — stopping '${args.harness}' child process...`);
+    ac.abort();
+  };
+  // `once` listeners restore Node's default hard-exit behavior for a second Ctrl+C.
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  try {
+    const result = await invokeHarness({ ...args, signal: ac.signal });
+    return interrupted ? { aborted: true } : result;
+  } catch (err) {
+    if (interrupted || ac.signal.aborted || err?.code === 'ABORTED') {
+      return { aborted: true };
+    }
+    throw err;
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+  }
+}
+
+/**
+ * Retry a stalled planning harness with a fresh process/session. OpenCode's
+ * model stream can occasionally hang without an error; a fresh request usually
+ * recovers instead of failing the whole change. Interrupts are never retried.
+ */
+async function invokePlanningHarnessWithRetry({ opts = {}, pol = null, args, onInterrupt = null, onRetry = null }) {
+  const maxRetries = resolvePlanStallRetries(opts, pol);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await invokePlanningHarness({ opts, args, onInterrupt });
+    } catch (err) {
+      if (err?.code !== 'HARNESS_STALLED' || attempt > maxRetries) throw err;
+      log.warn(`[standalone] planning harness '${args.harness}' made no progress for ${args.idleTimeoutMs}ms (attempt ${attempt}/${maxRetries + 1}); retrying with a fresh session...`);
+      if (args.logPath) {
+        const archived = args.logPath.replace(/\.log$/i, `.attempt-${attempt}.log`);
+        try {
+          if (fs.existsSync(args.logPath)) fs.renameSync(args.logPath, archived);
+        } catch { /* ignore log archive errors */ }
+      }
+      if (typeof onRetry === 'function') {
+        try { onRetry(attempt, err); } catch { /* ignore UI progress errors */ }
+      }
+      const delayMs = Number(opts.planStallRetryDelayMs);
+      await new Promise((resolve) => setTimeout(resolve, Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 500));
+    }
+  }
+}
+
 /**
  * Standalone (no IDE agent) `asdlc new` driver:
  * scaffold is done by `newChange`; this drives the configured planning harness to author
@@ -242,6 +336,7 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
     : '';
   const designSeeded = exists(path.join(cdir, 'design.md'));
   const planTimeoutMs = Number(opts.planTimeoutMs) || 600000;
+  const planStallTimeoutMs = resolvePlanStallTimeoutMs(opts, pol);
   const idleHeartbeatMs = Number(opts.heartbeatMs) || 30000;
 
   const snapshotChangeFiles = () => {
@@ -288,8 +383,10 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
     const startedAt = Date.now();
     let lastActivityAt = startedAt;
     let prevSnap = snapshotChangeFiles();
+    let roundAborted = false;
 
     const monitor = setInterval(() => {
+      if (roundAborted) return;
       const now = Date.now();
       const curSnap = snapshotChangeFiles();
       for (const [rel, info] of curSnap.entries()) {
@@ -308,27 +405,48 @@ export async function driveSpecAuthoring({ repoRoot, slug, requirement, opts = {
       if (idleMs >= idleHeartbeatMs && !opts.json) {
         const idleSec = Math.round(idleMs / 1000);
         const totalSec = Math.round((now - startedAt) / 1000);
-        tui.handleIdle(idleSec, totalSec);
+        tui.handleIdle(idleSec, totalSec, Math.round(planStallTimeoutMs / 1000));
       }
     }, 2000);
     monitor.unref?.();
     try {
-      await invokeHarness({
-        harness: hCfg.harness,
-        role: 'impl',
-        model: hCfg.implModel,
-        prompt,
-        cwd: repoRoot,
-        timeoutMs: planTimeoutMs,
-        allowAutoApprove,
-        logPath: roundLogPath,
-        adapterOverride: opts.adapterOverride,
-        onStdout: () => { lastActivityAt = Date.now(); },
-        onStderr: () => { lastActivityAt = Date.now(); },
+      const invocation = await invokePlanningHarnessWithRetry({
+        opts,
+        pol,
+        args: {
+          harness: hCfg.harness,
+          role: 'impl',
+          model: hCfg.implModel,
+          prompt,
+          cwd: repoRoot,
+          timeoutMs: planTimeoutMs,
+          idleTimeoutMs: planStallTimeoutMs,
+          allowAutoApprove,
+          logPath: roundLogPath,
+          adapterOverride: opts.adapterOverride,
+          onStdout: () => { lastActivityAt = Date.now(); },
+          onStderr: () => { lastActivityAt = Date.now(); },
+        },
+        onInterrupt: () => {
+          roundAborted = true;
+          if (!opts.json) tui.stop();
+        },
+        onRetry: () => {
+          lastActivityAt = Date.now();
+          if (!opts.json) {
+            const totalSec = Math.round((Date.now() - startedAt) / 1000);
+            tui.handleIdle(0, totalSec, Math.round(planStallTimeoutMs / 1000));
+          }
+        },
       });
+      if (invocation?.aborted) roundAborted = true;
     } finally {
       clearInterval(monitor);
       if (!opts.json) tui.stop();
+    }
+    if (roundAborted) {
+      if (!opts.json) log.warn('[standalone] spec authoring aborted by interrupt.');
+      return 130;
     }
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
     if (!opts.json) {
@@ -403,6 +521,7 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
   const allowAutoApprove = pol?.runner?.allow_auto_approve !== false;
   const maxRepairRounds = Math.max(1, Number(opts.lintRepairRounds ?? 2));
   const planTimeoutMs = Number(opts.planTimeoutMs) || 600000;
+  const planStallTimeoutMs = resolvePlanStallTimeoutMs(opts, pol);
   let currentResults = [...initialResults];
   let lintCode = currentResults.some((r) => r.status === 'fail') ? 1 : 0;
   let repairedAny = false;
@@ -428,17 +547,26 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
       `- Do NOT modify or auto-settle \`[OPEN]\` questions in \`clarifications.md\`.`,
     ].join('\n');
 
-    await invokeHarness({
-      harness: hCfg.harness,
-      role: 'impl',
-      model: hCfg.implModel,
-      prompt,
-      cwd: repoRoot,
-      timeoutMs: planTimeoutMs,
-      logPath: repairLogPath,
-      allowAutoApprove,
-      adapterOverride: opts.adapterOverride,
+    const repairInvocation = await invokePlanningHarnessWithRetry({
+      opts,
+      pol,
+      args: {
+        harness: hCfg.harness,
+        role: 'impl',
+        model: hCfg.implModel,
+        prompt,
+        cwd: repoRoot,
+        timeoutMs: planTimeoutMs,
+        idleTimeoutMs: planStallTimeoutMs,
+        logPath: repairLogPath,
+        allowAutoApprove,
+        adapterOverride: opts.adapterOverride,
+      },
     });
+    if (repairInvocation?.aborted) {
+      if (!opts.json) log.warn('[standalone] lint auto-repair aborted by interrupt.');
+      return 130;
+    }
 
     const native = generateTasksFromSpecs(repoRoot, slug, { force: true });
     if (native.generated && !opts.json) log.ok(`refreshed native tasks.md (${native.taskCount} TDD task(s))`);
