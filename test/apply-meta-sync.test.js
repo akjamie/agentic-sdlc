@@ -120,6 +120,25 @@ test('restoreProtectedPrFixPaths reverts agent edits under openspec/ but keeps i
   }
 });
 
+test('restoreProtectedPrFixPaths rejects a preFixHead that diverged from current HEAD (branch switched mid-fix)', () => {
+  const slug = 'pr-fix-diverged';
+  const { repo } = setupRepo(slug);
+  try {
+    gitExec(['checkout', '-q', '-b', 'other-branch'], repo);
+    fs.writeFileSync(path.join(repo, 'other.txt'), 'other\n', 'utf8');
+    gitExec(['add', 'other.txt'], repo);
+    gitExec(['commit', '-q', '-m', 'divergent commit'], repo);
+    const divergentHead = gitExec(['rev-parse', 'HEAD'], repo);
+    gitExec(['checkout', '-q', 'main'], repo);
+    assert.throws(
+      () => restoreProtectedPrFixPaths({ repoRoot: repo, preFixHead: divergentHead }),
+      (err) => err?.code === 'PR_FIX_HEAD_DIVERGED',
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('runV2ApplyPipeline binds review credential to final integration HEAD after metadata sync', async () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-meta-sync-e2e-'));
   try {

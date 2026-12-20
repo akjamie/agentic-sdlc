@@ -2,6 +2,15 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.2.7] - 2026-12-20 — PR Comment Fix Branch/Head Safety & Protected Path Restore Guard
+
+### Fixed
+- **Wrong-branch / mid-run branch-switch corruption in `--from-pr` goal mode (`src/commands/apply.js`, forge adapters)**:
+  - Forge `fetchThreads` now returns `headRefName` and `headRefOid` (GitHub GraphQL + GitLab MR).
+  - `asdlc go <ID> --from-pr <N>` verifies the current branch matches the PR head branch and local HEAD includes the remote PR head commit before invoking the fixer (`PR_FIX_WRONG_BRANCH` / `PR_FIX_HEAD_MISMATCH`).
+  - After the fixer runs, asdlc verifies the branch did not change and HEAD still descends from `preFixHead` before restoring `openspec/` (`PR_FIX_BRANCH_CHANGED` / `PR_FIX_HEAD_DIVERGED`).
+- **`restoreProtectedPrFixPaths` fail-closed (`src/commands/apply.js`)**: rejects stale/diverged `preFixHead`, no longer swallows `git rm`/`git checkout` failures, and verifies `openspec/` matches the pre-fix baseline with no leftover untracked files before continuing. Prevents accidental commits deleting active `openspec/changes/<id>` or staging archive output during PR comment fixes.
+
 ## [2.2.6] - 2026-12-20 — Truthful Status for Isolated Implementation & PR Pending
 
 ### Fixed

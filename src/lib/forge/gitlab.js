@@ -127,6 +127,8 @@ export function createGitLabAdapter({ repoRoot = null, remoteUrl = null, exec = 
       const reviewDecision = mrJson?.approved === true ? 'APPROVED' : null;
       return {
         reviewDecision,
+        headRefName: mrJson?.source_branch || null,
+        headRefOid: mrJson?.sha || mrJson?.diff_refs?.head_sha || null,
         reviewThreads: threads,
         threads,
         issueComments,

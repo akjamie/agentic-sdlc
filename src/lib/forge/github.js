@@ -9,6 +9,7 @@ query PullRequestReviewThreads($owner: String!, $repo: String!, $number: Int!) {
     pullRequest(number: $number) {
       reviewDecision
       headRefOid
+      headRefName
       commits(last: 1) { nodes { commit { committedDate, oid } } }
       reviewThreads(first: 100) {
         pageInfo { hasNextPage endCursor }
@@ -169,6 +170,8 @@ export function createGitHubAdapter({ repoRoot = null, remoteUrl = null, exec = 
 
       return {
         reviewDecision,
+        headRefName: prNode.headRefName || null,
+        headRefOid: prNode.headRefOid || null,
         reviewThreads: rawThreads,
         threads: rawThreads.map(normalizeThread),
         issueComments,
