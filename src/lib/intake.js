@@ -8,6 +8,8 @@ import { changeDir, skillsAssetDir } from './paths.js';
 import { fail } from './errors.js';
 import { loadGlobalConfig } from './config.js';
 import { readYaml, stringifyYaml } from './yaml.js';
+import { git } from './git.js';
+import { parseRemoteUrl } from './remote.js';
 
 function sha256Hex(bufOrStr) {
   return crypto.createHash('sha256').update(bufOrStr).digest('hex');
@@ -87,6 +89,34 @@ export function parseTicketSpec(rawRef) {
   return { provider: 'generic', id: ref, raw: ref };
 }
 
+/**
+ * Resolve the GitHub owner/repo from the repository's origin remote.
+ */
+function resolveGitHubRepoFromRoot(repoRoot) {
+  if (!repoRoot) return null;
+  const url = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+  if (!url) return null;
+  const info = parseRemoteUrl(url);
+  if (info?.isGitHub && info.repoPath) return info.repoPath.replace(/\/+$/, '');
+  return null;
+}
+
+/**
+ * Normalize bare numeric or short GitHub issue refs (`6`, `#6`, `GH-6`)
+ * against the current repo remote so intake never silently degrades to a generic reference.
+ */
+export function normalizeIssueReference(rawRef, { repoRoot = null } = {}) {
+  const ref = String(rawRef ?? '').trim();
+  if (!ref) return ref;
+  const spec = parseTicketSpec(ref);
+  if ((spec.provider === 'github' && !spec.repo && spec.issueNumber)
+    || (spec.provider === 'generic' && /^\d+$/.test(ref))) {
+    const repo = resolveGitHubRepoFromRoot(repoRoot);
+    if (repo) return `${repo}#${spec.issueNumber || ref}`;
+  }
+  return ref;
+}
+
 function extractMarkdownHeading(text) {
   const lines = String(text ?? '').split(/\r?\n/);
   for (const line of lines) {
@@ -129,17 +159,26 @@ function syncHttpGetJson(url, headers = {}, httpFetcher = null) {
  * Falls back cleanly to a skill-deferred marker when credentials or network are absent.
  */
 export function defaultIssueFetcher(issueId, ctx = {}) {
-  const spec = parseTicketSpec(issueId);
+  let spec = parseTicketSpec(issueId);
   const globalCfg = ctx.globalConfig || loadGlobalConfig();
   const mergedEnv = { ...(globalCfg?.env || {}), ...process.env, ...(ctx.env || {}) };
   const skillHint = `Resolved via skill tier: ${ctx.skillTier || 'bundled-fallback'} (${ctx.skillPath || 'asdlc-intake'})`;
+
+  // Bare issue refs resolve against the current git remote when repoRoot is available.
+  if ((spec.provider === 'github' && !spec.repo) || (spec.provider === 'generic' && /^\d+$/.test(String(issueId).trim()))) {
+    const repo = resolveGitHubRepoFromRoot(ctx.repoRoot);
+    if (repo) {
+      const issueNumber = spec.issueNumber || String(issueId).trim();
+      spec = { provider: 'github', id: `${repo}#${issueNumber}`, repo, issueNumber, raw: String(issueId) };
+    }
+  }
 
   if (spec.provider === 'github') {
     try {
       const ghArgs = ['issue', 'view', spec.issueNumber];
       if (spec.repo) ghArgs.push('--repo', spec.repo);
       ghArgs.push('--json', 'number,title,body,labels,url,comments');
-      const runGh = ctx.ghRunner || ((cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', env: mergedEnv, timeout: 12000 }));
+      const runGh = ctx.ghRunner || ((cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', env: mergedEnv, timeout: 12000, cwd: ctx.repoRoot || process.cwd() }));
       const res = runGh('gh', ghArgs);
       if (res && res.status === 0 && res.stdout) {
         const data = typeof res.stdout === 'string' ? JSON.parse(res.stdout) : res.stdout;
@@ -287,6 +326,7 @@ export function prefetchIssueSource(issueId, {
   env = null,
   ghRunner = null,
   httpFetcher = null,
+  repoRoot = null,
 } = {}) {
   const skillInfo = resolveIntakeSkillPath(homeDir);
   const fetcherFn = typeof issueFetcher === 'function' ? issueFetcher : defaultIssueFetcher;
@@ -297,6 +337,7 @@ export function prefetchIssueSource(issueId, {
     env,
     ghRunner,
     httpFetcher,
+    repoRoot,
   });
   const raw = typeof fetched === 'string' ? fetched : (fetched?.content ?? '');
   const title = (typeof fetched === 'object' && fetched?.title
@@ -324,6 +365,7 @@ export function ingestIntakeSources(repoRoot, changeId, {
   ghRunner = null,
   httpFetcher = null,
   prefetchedIssues = null,
+  allowDeferredIntake = false,
 } = {}) {
   const fileList = Array.isArray(fromFiles) ? fromFiles.filter(Boolean) : [fromFiles].filter(Boolean);
   const issueList = Array.isArray(fromIssues) ? fromIssues.filter(Boolean) : [fromIssues].filter(Boolean);
@@ -402,11 +444,18 @@ export function ingestIntakeSources(repoRoot, changeId, {
           env,
           ghRunner,
           httpFetcher,
+          repoRoot,
         });
       const fetchedRaw = typeof fetched === 'string' ? fetched : (fetched?.content ?? '');
       const status = typeof fetched === 'object' && fetched?.status ? fetched.status : 'fetched';
       const provider = typeof fetched === 'object' && fetched?.provider ? fetched.provider : parseTicketSpec(issueId).provider;
       const title = typeof fetched === 'object' && fetched?.title ? fetched.title : extractMarkdownHeading(fetchedRaw);
+      if (status === 'deferred_to_skill' && !allowDeferredIntake) {
+        fail(`Failed to fetch external issue '${issueId}' (${provider}): intake fell back to a generic placeholder snapshot`, {
+          code: 'INTAKE_FETCH_FAILED',
+          hint: 'Configure GitHub authentication/remote (owner/repo#N or full issue URL), or pass --allow-deferred-intake explicitly.',
+        });
+      }
 
       const fenced = fenceExternalTicketContent(issueId, fetchedRaw);
       const digest = sha256Hex(fenced);
