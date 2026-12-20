@@ -2,6 +2,8 @@ import path from 'node:path';
 import { exists } from './fs.js';
 import { readYaml, parseYaml } from './yaml.js';
 import { git } from './git.js';
+import { fail } from './errors.js';
+import { validatePolicyObject } from './contracts.js';
 
 // Platform-owned strategy file. Loaded from .sdd/policy.yaml (with .sdlc/policy.yaml legacy fallback).
 export const POLICY_REL = '.sdd/policy.yaml';
@@ -42,15 +44,24 @@ function deepMerge(base, over) {
 
 export function loadPolicyFromRef(repoRoot, ref) {
   if (!ref) return loadPolicy(repoRoot);
-  try {
-    for (const rel of [POLICY_REL, LEGACY_POLICY_REL]) {
-      const raw = git(['show', `${ref}:${rel}`], repoRoot, { allowFail: true });
-      if (raw) return deepMerge(DEFAULT_POLICY, parseYaml(raw) ?? {});
+  for (const rel of [POLICY_REL, LEGACY_POLICY_REL]) {
+    const raw = git(['show', `${ref}:${rel}`], repoRoot, { allowFail: true });
+    if (!raw) continue;
+    let parsed;
+    try {
+      parsed = parseYaml(raw) ?? {};
+    } catch (err) {
+      fail(`Invalid policy file ${rel} at ${ref}: ${err.message}`, { code: 'POLICY_INVALID' });
     }
-    return { ...DEFAULT_POLICY };
-  } catch {
-    return { ...DEFAULT_POLICY };
+    const validation = validatePolicyObject(parsed);
+    if (!validation.ok) {
+      fail(`Invalid policy file ${rel} at ${ref}: ${validation.errors.map((e) => `${e.field}: ${e.message}`).join('; ')}`, {
+        code: 'POLICY_INVALID',
+      });
+    }
+    return deepMerge(DEFAULT_POLICY, parsed);
   }
+  return { ...DEFAULT_POLICY };
 }
 
 export function loadPolicy(repoRoot, { baseRef } = {}) {
@@ -58,11 +69,19 @@ export function loadPolicy(repoRoot, { baseRef } = {}) {
   for (const rel of [POLICY_REL, LEGACY_POLICY_REL]) {
     const p = path.join(repoRoot, rel);
     if (!exists(p)) continue;
+    let parsed;
     try {
-      return deepMerge(DEFAULT_POLICY, readYaml(p) ?? {});
-    } catch {
-      return { ...DEFAULT_POLICY };
+      parsed = readYaml(p) ?? {};
+    } catch (err) {
+      fail(`Invalid policy file ${rel}: ${err.message}`, { code: 'POLICY_INVALID' });
     }
+    const validation = validatePolicyObject(parsed);
+    if (!validation.ok) {
+      fail(`Invalid policy file ${rel}: ${validation.errors.map((e) => `${e.field}: ${e.message}`).join('; ')}`, {
+        code: 'POLICY_INVALID',
+      });
+    }
+    return deepMerge(DEFAULT_POLICY, parsed);
   }
   return { ...DEFAULT_POLICY };
 }

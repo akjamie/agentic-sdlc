@@ -23,9 +23,12 @@ export const EVENT_TYPES = new Set([
   'spec_gap',
   'skipped', // M2-M4 placeholder: conditional task skip
   'review.recorded',
+  'phase.recorded',
   'run.paused',
   'run.finished',
 ]);
+
+export const SUPPORTED_LEDGER_VERSION = 1;
 
 function canonicalize(value) {
   if (value === null || typeof value !== 'object') return value;
@@ -104,11 +107,35 @@ export function loadLedger(repoRoot, slug) {
       err.code = 'LEDGER_TAMPERED';
       throw err;
     }
+    validateLedgerEventShape(ev, i + 1);
 
     events.push(ev);
   }
 
   return events;
+}
+
+function validateLedgerEventShape(ev, lineNo) {
+  const bad = (msg) => {
+    const err = new Error(`Invalid ledger event at seq=${ev?.seq ?? lineNo}: ${msg}`);
+    err.code = 'LEDGER_SCHEMA_INVALID';
+    throw err;
+  };
+  if (!ev || typeof ev !== 'object') bad('event must be an object');
+  const version = ev.v ?? 1;
+  if (!Number.isInteger(version) || version < 1 || version > SUPPORTED_LEDGER_VERSION) {
+    bad(`unsupported event schema version '${ev.v}'`);
+  }
+  if (typeof ev.type !== 'string' || !EVENT_TYPES.has(ev.type)) bad(`unknown event type '${ev.type}'`);
+  if (typeof ev.ts !== 'string' || Number.isNaN(Date.parse(ev.ts))) bad('ts must be an ISO timestamp');
+  if (!ev.payload || typeof ev.payload !== 'object' || Array.isArray(ev.payload)) bad('payload must be an object');
+  if (ev.runId !== null && ev.runId !== undefined && typeof ev.runId !== 'string') bad('runId must be string or null');
+  if (ev.type === 'review.recorded') {
+    if (typeof ev.payload.headSha !== 'string' || !ev.payload.headSha) bad('review.recorded requires payload.headSha');
+    if (!['APPROVE', 'REQUEST_CHANGES'].includes(String(ev.payload.verdict || '').toUpperCase())) {
+      bad('review.recorded requires payload.verdict APPROVE|REQUEST_CHANGES');
+    }
+  }
 }
 
 /**
@@ -121,6 +148,17 @@ export function appendEvent(repoRoot, slug, { runId, type, taskId = null, payloa
 
   const p = ledgerPath(repoRoot, slug);
   fs.mkdirSync(path.dirname(p), { recursive: true });
+
+  const candidate = {
+    v: SUPPORTED_LEDGER_VERSION,
+    seq: 0,
+    ts: new Date().toISOString(),
+    runId: runId || null,
+    type,
+    taskId: taskId || null,
+    payload: payload || {},
+  };
+  validateLedgerEventShape(candidate, 1);
 
   const existing = loadLedger(repoRoot, slug);
   const seq = existing.length + 1;
@@ -187,6 +225,7 @@ export function deriveState(events = [], tasksDoc = null) {
       finishedAt: null,
     },
     planHash: null,
+    phase: 'planned',
     review: null,
     tasks,
     eventCount: events.length,
@@ -195,6 +234,7 @@ export function deriveState(events = [], tasksDoc = null) {
   for (const ev of events) {
     const p = ev.payload || {};
     const t = ev.taskId ? tasks[ev.taskId] : null;
+    if (ev.type === 'phase.recorded' && p.phase) state.phase = p.phase;
 
     switch (ev.type) {
       case 'run.started':
@@ -286,6 +326,7 @@ export function deriveState(events = [], tasksDoc = null) {
           sessionId: p.sessionId || null,
           verdict: p.verdict || null,
         };
+        if (state.review.verdict === 'APPROVE') state.phase = 'reviewed';
         break;
       case 'run.paused':
         state.run.status = 'paused';
@@ -294,6 +335,10 @@ export function deriveState(events = [], tasksDoc = null) {
       case 'run.finished':
         state.run.status = p.status || 'finished';
         state.run.finishedAt = ev.ts;
+        if (p.status === 'completed' && state.phase === 'planned') state.phase = 'tasks_completed';
+        break;
+      case 'phase.recorded':
+        if (p.phase) state.phase = p.phase;
         break;
       default:
         break;

@@ -19,6 +19,7 @@ import { parseTasksYaml, parseImpactPaths, renderTasksMdProjection } from '../ru
 import { runTrustedTestInWorktree } from '../run/testing.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from '../run/worktree.js';
 import { assertCleanWorktree } from '../lib/preflight.js';
+import { repairChangeState } from '../lib/contracts.js';
 import { loadLedger, deriveState, appendEvent } from '../run/ledger.js';
 import { computePlanDrift, renderPlanDriftSummary } from '../run/plan-evolution.js';
 import { generateTasksYamlFromSpecs } from '../run/planner.js';
@@ -980,6 +981,10 @@ export async function runV2ApplyPipeline({
     }
 
     if (res.status === 'completed' && !ac.signal.aborted) {
+      const repaired = repairChangeState({ repoRoot, slug });
+      if (repaired.repaired.length > 0 && !opts.json) {
+        log.warn(`[${slug}] deterministic recovery: repaired ${repaired.repaired.join(', ')}`);
+      }
       if (res.integrationBranch) {
         syncChangeMetadataBeforeReview({
           repoRoot,
@@ -1011,6 +1016,17 @@ export async function runV2ApplyPipeline({
         });
         res.review = reviewLoopResult.review;
         res.reviewFixRounds = reviewLoopResult.rounds;
+        if (reviewLoopResult.ok && res.integrationBranch) {
+          try {
+            appendEvent(repoRoot, slug, {
+              runId: res.runId,
+              type: 'phase.recorded',
+              payload: { phase: 'reviewed' },
+            });
+          } catch (checkpointErr) {
+            if (!opts.json && !opts.quiet) log.warn(`[${slug}] phase checkpoint 'reviewed' not recorded: ${checkpointErr.message}`);
+          }
+        }
       } catch (err) {
         if (!pauseOnHarnessQuota({ err, repoRoot, slug, runId: res.runId, opts, res })) throw err;
         reviewLoopResult = { ok: false, rounds: 0, reason: res.pausedReason, review: null };
@@ -1061,6 +1077,15 @@ export async function runV2ApplyPipeline({
       || (runnerMode === 'goal' && !process.env.NODE_TEST_CONTEXT)
     );
     if (shouldAutoPr && res.integrationBranch) {
+      try {
+        appendEvent(repoRoot, slug, {
+          runId: res.runId,
+          type: 'phase.recorded',
+          payload: { phase: 'pr_pending', integrationBranch: res.integrationBranch },
+        });
+      } catch (checkpointErr) {
+        if (!opts.json && !opts.quiet) log.warn(`[${slug}] phase checkpoint 'pr_pending' not recorded: ${checkpointErr.message}`);
+      }
       const prWorkspace = prepareAutoPrWorkspace({
         repoRoot,
         slug,
@@ -1174,6 +1199,21 @@ export async function runV2ApplyPipeline({
         prWorkspace.cleanup();
       }
       res.pr = prResult;
+      if (prResult) {
+        try {
+          appendEvent(repoRoot, slug, {
+            runId: res.runId,
+            type: 'phase.recorded',
+            payload: {
+              phase: 'pr_created',
+              prNumber: prResult.number ?? null,
+              prUrl: prResult.url ?? null,
+            },
+          });
+        } catch (checkpointErr) {
+          if (!opts.json && !opts.quiet) log.warn(`[${slug}] phase checkpoint 'pr_created' not recorded: ${checkpointErr.message}`);
+        }
+      }
     } else if (!opts.json && !opts.quiet) {
       log.info(`  Next: run \`asdlc verify ${slug}\` and \`asdlc pr ${slug}\` (or pass \`--auto-pr\`).`);
     }
@@ -1376,6 +1416,7 @@ export async function executeApply(changeId, opts = {}) {
   if (!isAgentInvocation) {
     assertCleanWorktree(repoRoot, {
       code: 'DIRTY_WORKTREE',
+      ignorePaths: changeMetadataPaths(slug),
       hint: 'Commit or stash local changes (including archive/metadata updates) before running `asdlc go/apply`.',
     });
   }
