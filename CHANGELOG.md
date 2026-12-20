@@ -2,6 +2,11 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.2.2] - 2026-12-20 — Strict TDD Test-Edit Ordering Guidance
+
+### Fixed
+- **Task TDD prompt (`src/run/harness.js`)**: explicitly requires all test changes—including updates to existing tests/fixtures affected by a behavior change—to be included in the RED commit before GREEN, with no test-file commit after GREEN. This prevents `green_modified_test_files` retry loops caused by trailing test-fixture alignment commits.
+
 ## [2.2.1] - 2026-12-20 — Issue-derived Change Slug Fix
 
 ### Fixed
