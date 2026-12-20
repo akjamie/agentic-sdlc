@@ -620,7 +620,9 @@ export function register(program) {
       }
 
       const repoRoot = resolveRepoRoot(opts);
-      preflightStandaloneNew(repoRoot, opts);
+      if (exists(path.join(repoRoot, 'openspec'))) {
+        preflightStandaloneNew(repoRoot, opts);
+      }
       const runtimeOpts = { ...opts, standaloneDrive: true };
       const slug = newChange(requirement, runtimeOpts);
       const effectiveRequirement = requirement || runtimeOpts.resolvedRequirement || slug;
