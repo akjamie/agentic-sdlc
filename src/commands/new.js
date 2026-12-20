@@ -12,7 +12,8 @@ import { Option } from 'commander';
 import { inferInitialLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode } from '../lib/config.js';
 import { resolveLanguage } from '../lib/i18n.js';
-import { ingestIntakeSources, extractIntakeContext, parseTicketSpec, prefetchIssueSource } from '../lib/intake.js';
+import { ingestIntakeSources, extractIntakeContext, parseTicketSpec, prefetchIssueSource, normalizeIssueReference } from '../lib/intake.js';
+import { preflightStandaloneNew } from '../lib/preflight.js';
 import { recordEvent } from '../lib/telemetry.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
 import { triagePullRequest, isBotOrSelfAuthor } from '../lib/triage.js';
@@ -56,8 +57,12 @@ export function newChange(requirement, opts = {}) {
   const repoRoot = requireRepo(opts);
 
   const fromFiles = normalizeMultiOpt(opts.fromFile, opts.file);
-  const fromIssues = normalizeMultiOpt(opts.fromIssue, opts.ticket, opts.issue);
+  const fromIssues = normalizeMultiOpt(opts.fromIssue, opts.ticket, opts.issue)
+    .map((ref) => normalizeIssueReference(ref, { repoRoot }));
+  const allowDeferredIntake = opts.allowDeferredIntake === true
+    || (opts.allowDeferredIntake !== false && isAgentRuntime(opts));
   let prefetchedIssues = null;
+  let prefetchedResult = null;
   let issueTitle = null;
   let issueContent = null;
   if (!String(requirement || '').trim() && fromIssues.length > 0) {
@@ -69,13 +74,21 @@ export function newChange(requirement, opts = {}) {
         env: opts.env,
         ghRunner: opts.ghRunner,
         httpFetcher: opts.httpFetcher,
+        repoRoot,
       });
+      prefetchedResult = prefetched;
       prefetchedIssues = { [fromIssues[0]]: prefetched.fetched };
       if (prefetched.title) issueTitle = prefetched.title;
       if (prefetched.content) issueContent = prefetched.content;
     } catch {
       // Intake ingestion will retry and record a deferred_to_skill marker if still unavailable.
     }
+  }
+  if (!allowDeferredIntake && prefetchedResult?.fetched?.status === 'deferred_to_skill') {
+    fail(`Cannot resolve external issue '${fromIssues[0]}' before scaffolding: intake fell back to a generic placeholder`, {
+      code: 'INTAKE_FETCH_FAILED',
+      hint: 'Ensure GitHub CLI/auth and origin remote are available, or pass --allow-deferred-intake explicitly.',
+    });
   }
   const issueSpec = fromIssues.length > 0 ? parseTicketSpec(fromIssues[0]) : null;
   const issueFallbackId = issueSpec
@@ -151,6 +164,7 @@ export function newChange(requirement, opts = {}) {
         env: opts.env,
         ghRunner: opts.ghRunner,
         httpFetcher: opts.httpFetcher,
+        allowDeferredIntake,
       });
       if (refreshed) {
         log.ok(`refreshed intake sources: ${refreshed.files.length} file(s), ${refreshed.issues.length} issue(s)`);
@@ -181,6 +195,7 @@ export function newChange(requirement, opts = {}) {
     ghRunner: opts.ghRunner,
     httpFetcher: opts.httpFetcher,
     prefetchedIssues,
+    allowDeferredIntake,
   });
   const intakeCtx = extractIntakeContext(intakeIndex);
   const groundedReq = intakeCtx.summaryTerms
@@ -577,6 +592,7 @@ export function register(program) {
     .option('--auto-pr', 'automatically open Spec PR for L2/L3 (Dual-PR) changes after lint passes')
     .option('--no-auto-pr', 'disable automatic Spec PR creation')
     .option('--no-auto-go', 'stop after spec authoring & lint even in goal mode')
+    .option('--allow-deferred-intake', 'allow unresolved external intake snapshots (deferred to skill)')
     .option('--verbose', 'show planner file events, log paths, and detailed progress')
     .option('--quiet', 'only show failures and final results')
     .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')
@@ -604,6 +620,9 @@ export function register(program) {
       }
 
       const repoRoot = resolveRepoRoot(opts);
+      if (exists(path.join(repoRoot, 'openspec'))) {
+        preflightStandaloneNew(repoRoot, opts);
+      }
       const runtimeOpts = { ...opts, standaloneDrive: true };
       const slug = newChange(requirement, runtimeOpts);
       const effectiveRequirement = requirement || runtimeOpts.resolvedRequirement || slug;

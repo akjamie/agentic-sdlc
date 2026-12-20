@@ -18,6 +18,7 @@ import { DEFAULT_TASK_TIMEOUT_MS, DEFAULT_EXECUTOR_VERIFICATION_GRACE_MS } from 
 import { parseTasksYaml, parseImpactPaths, renderTasksMdProjection } from '../run/tasks-schema.js';
 import { runTrustedTestInWorktree } from '../run/testing.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from '../run/worktree.js';
+import { assertCleanWorktree } from '../lib/preflight.js';
 import { loadLedger, deriveState, appendEvent } from '../run/ledger.js';
 import { computePlanDrift, renderPlanDriftSummary } from '../run/plan-evolution.js';
 import { generateTasksYamlFromSpecs } from '../run/planner.js';
@@ -98,6 +99,46 @@ export function syncChangeMetadataBeforeReview({ repoRoot, slug, integrationBran
     git(['worktree', 'remove', '--force', tmpWt], repoRoot, { allowFail: true });
     try { fs.rmSync(tmpWt, { recursive: true, force: true }); } catch { /* ignore cleanup */ }
   }
+}
+
+function copyChangeSddState(repoRoot, targetRepoRoot, slug) {
+  const srcDir = path.join(repoRoot, '.sdd', 'changes', slug);
+  const dstDir = path.join(targetRepoRoot, '.sdd', 'changes', slug);
+  if (!exists(srcDir)) return;
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const name of ['runner-events.jsonl', 'dag-state.json']) {
+    const src = path.join(srcDir, name);
+    if (exists(src)) fs.copyFileSync(src, path.join(dstDir, name));
+  }
+}
+
+/**
+ * Isolated workspace for auto-PR/verify. Never switches the user's dirty checkout.
+ * For non-in-place runs, checks out the integration branch in a short-lived worktree,
+ * copies ignored ledger state (review credential), and cleans up afterwards.
+ */
+export function prepareAutoPrWorkspace({ repoRoot, slug, integrationBranch, inPlace = false }) {
+  if (inPlace) {
+    return { repoRoot, temporary: false, cleanup: () => {} };
+  }
+  const tmpWt = path.join(repoRoot, '.asdlc', 'worktrees', slug, `pr-${process.pid}-${Date.now()}`);
+  const added = git(['worktree', 'add', tmpWt, integrationBranch], repoRoot, { allowFail: true });
+  if (added === null || !exists(tmpWt)) {
+    fail(`Failed to create isolated PR worktree for integration branch '${integrationBranch}'`, {
+      code: 'AUTO_PR_WORKTREE_FAILED',
+      hint: 'Ensure the integration branch is not checked out in another worktree, then re-run `asdlc go <ID>`.',
+    });
+  }
+  copyChangeSddState(repoRoot, tmpWt, slug);
+  return {
+    repoRoot: tmpWt,
+    temporary: true,
+    cleanup: () => {
+      copyChangeSddState(tmpWt, repoRoot, slug);
+      git(['worktree', 'remove', '--force', tmpWt], repoRoot, { allowFail: true });
+      try { fs.rmSync(tmpWt, { recursive: true, force: true }); } catch { /* ignore cleanup */ }
+    },
+  };
 }
 
 function snapshotChangeSddState(repoRoot, slug) {
@@ -757,6 +798,7 @@ export async function runV2ApplyPipeline({
   tasksYamlPath,
   opts = {},
   adapterOverride = null,
+  prCreator = createPR,
 } = {}) {
   if (!headSha(repoRoot)) {
     fail('Git repository has no commits on HEAD (cannot create V2 integration branch/worktrees)', {
@@ -1019,22 +1061,19 @@ export async function runV2ApplyPipeline({
       || (runnerMode === 'goal' && !process.env.NODE_TEST_CONTEXT)
     );
     if (shouldAutoPr && res.integrationBranch) {
-      const curBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
-      if (curBranch !== res.integrationBranch) {
-        git(['checkout', res.integrationBranch], repoRoot, { allowFail: true });
-        const afterCheckout = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
-        if (afterCheckout !== res.integrationBranch) {
-          fail(`Failed to switch to integration branch '${res.integrationBranch}' before auto-PR (current HEAD: '${afterCheckout || 'unknown'}')`, {
-            code: 'AUTO_PR_CHECKOUT_FAILED',
-            hint: `Commit or stash local changes, then run: git checkout ${res.integrationBranch} && asdlc pr ${slug}`,
-          });
-        }
-      }
+      const prWorkspace = prepareAutoPrWorkspace({
+        repoRoot,
+        slug,
+        integrationBranch: res.integrationBranch,
+        inPlace: Boolean(opts.inPlace),
+      });
+      const prRoot = prWorkspace.repoRoot;
+      try {
       const cleanTarget = String(baseBranch || 'main').replace(/^origin\//, '');
-      const prOpts = { mode: opts.mode, org: opts.org, repoRoot };
+      const prOpts = { mode: opts.mode, org: opts.org, repoRoot: prRoot };
       const isVerifyFailure = (err) => String(err?.message || '').includes('implementation verification failed');
       const maxVerifyHealRounds = 2;
-      const attemptPr = () => createPR(slug, cleanTarget, prOpts);
+      const attemptPr = () => prCreator(slug, cleanTarget, prOpts);
       try {
         prResult = await attemptPr();
       } catch (err) {
@@ -1051,13 +1090,13 @@ export async function runV2ApplyPipeline({
           let lastVerifyErr = retryErr;
           for (let healRound = 1; healRound <= maxVerifyHealRounds; healRound += 1) {
             log.warn(`[${slug}] verify gate still failing; invoking ${hCfg.harness} to self-heal in goal mode (round ${healRound}/${maxVerifyHealRounds})...`);
-            const preFixHead = headSha(repoRoot);
+            const preFixHead = headSha(prRoot);
             try {
               await invokeHarness({
                 harness: hCfg.harness,
                 role: 'impl',
                 model: hCfg.implModel,
-                cwd: repoRoot,
+                cwd: prRoot,
                 signal: ac.signal,
                 adapterOverride,
                 prompt: [
@@ -1068,19 +1107,19 @@ export async function runV2ApplyPipeline({
                 ].join('\n'),
               });
             } catch (healErr) {
-              if (pauseOnHarnessQuota({ err: healErr, repoRoot, slug, runId: res.runId, opts, res })) {
+              if (pauseOnHarnessQuota({ err: healErr, repoRoot: prRoot, slug, runId: res.runId, opts, res })) {
                 res.reviewError = healErr?.message || res.pausedReason;
                 prResult = null;
                 break;
               }
               throw healErr;
             }
-            const statusOut = (git(['status', '--porcelain'], repoRoot, { allowFail: true }) || '').trim();
+            const statusOut = (git(['status', '--porcelain'], prRoot, { allowFail: true }) || '').trim();
             if (statusOut) {
-              stageImplementationChanges(repoRoot);
-              git(['commit', '-m', `fix(${slug}): resolve goal-mode verify gate failure (round ${healRound})`], repoRoot, { allowFail: true });
+              stageImplementationChanges(prRoot);
+              git(['commit', '-m', `fix(${slug}): resolve goal-mode verify gate failure (round ${healRound})`], prRoot, { allowFail: true });
             }
-            if (headSha(repoRoot) !== preFixHead) {
+            if (headSha(prRoot) !== preFixHead) {
               const parsedTasks = parseTasksYaml(readText(tasksYamlPath));
               try {
                 reviewLoopResult = await runReviewFixLoop({
@@ -1088,14 +1127,14 @@ export async function runV2ApplyPipeline({
                   implModel: hCfg.implModel,
                   reviewHarness: hCfg.reviewHarness,
                   reviewModel: hCfg.reviewModel,
-                  repoRoot,
+                  repoRoot: prRoot,
                   slug,
                   runId: res.runId,
                   integrationBranch: res.integrationBranch,
                   baseRef: baseBranch,
                   tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
                   signal: ac.signal,
-                  inPlace: Boolean(opts.inPlace),
+                  inPlace: true,
                   implAdapterOverride: adapterOverride,
                   reviewAdapterOverride: adapterOverride,
                   onProgress: opts.json ? null : (ev) => tui.handleReviewProgress(ev),
@@ -1103,7 +1142,7 @@ export async function runV2ApplyPipeline({
                 res.review = reviewLoopResult.review;
                 res.reviewFixRounds = (res.reviewFixRounds || 0) + reviewLoopResult.rounds;
               } catch (reviewErr) {
-                if (pauseOnHarnessQuota({ err: reviewErr, repoRoot, slug, runId: res.runId, opts, res })) {
+                if (pauseOnHarnessQuota({ err: reviewErr, repoRoot: prRoot, slug, runId: res.runId, opts, res })) {
                   res.reviewError = reviewErr?.message || res.pausedReason;
                   prResult = null;
                   break;
@@ -1130,6 +1169,9 @@ export async function runV2ApplyPipeline({
             throw lastVerifyErr;
           }
         }
+      }
+      } finally {
+        prWorkspace.cleanup();
       }
       res.pr = prResult;
     } else if (!opts.json && !opts.quiet) {
@@ -1330,6 +1372,13 @@ export async function executeApply(changeId, opts = {}) {
   }
 
   const repoRoot = requireRepo(opts);
+  const isAgentInvocation = Boolean(opts.agent || process.env.ASDLC_AGENT === '1' || process.env.ASDLC_AGENT === 'true');
+  if (!isAgentInvocation) {
+    assertCleanWorktree(repoRoot, {
+      code: 'DIRTY_WORKTREE',
+      hint: 'Commit or stash local changes (including archive/metadata updates) before running `asdlc go/apply`.',
+    });
+  }
   // Validate V2 Impact precondition before applyGuard prints READY FOR IMPLEMENTATION
   if (!hasTasksYaml && (!routing.impact.found || routing.impact.error)) {
     fail(`Invalid ## Impact envelope for '${slug}': ${routing.impact.error || 'missing ```yaml paths block'}`, {
