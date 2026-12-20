@@ -118,7 +118,7 @@ export function doctor(opts = {}) {
     }
   }
 
-  const changeId = opts.changeId || null;
+  const changeId = opts.changeId || opts.change || null;
   if (!isGlobal && repoRoot && changeId && hasProject) {
     const slug = toChangeSlug(changeId);
     if (opts.fix) {

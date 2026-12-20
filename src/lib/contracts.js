@@ -4,6 +4,7 @@ import { readYaml } from './yaml.js';
 import { changeDir, sddChangeDir } from './paths.js';
 import { parseTasksYaml, renderTasksMdProjection, syncNativeTasksMdCheckboxes } from '../run/tasks-schema.js';
 import { loadLedger, deriveState, reconcileWithGit, ledgerPath } from '../run/ledger.js';
+import { git } from './git.js';
 
 const LEVELS = new Set(['L0', 'L1', 'L2', 'L3']);
 const WORKFLOW_MODES = new Set(['single-pr', 'spec-first']);
@@ -247,6 +248,18 @@ export function validateChangeContracts({ repoRoot, slug }) {
           add('review-credential', rv.ok,
             rv.ok ? `bound to ${state.review.headSha.slice(0, 8)}` : rv.errors.map((e) => `${e.field}: ${e.message}`).join('; '),
             rv.code);
+          if (rv.ok) {
+            const headCommit = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+            const intHead = state.run?.integrationBranch
+              ? (git(['rev-parse', state.run.integrationBranch], repoRoot, { allowFail: true }) || '').trim()
+              : null;
+            const matches = state.review.headSha === headCommit || Boolean(intHead && state.review.headSha === intHead);
+            add('review-binding', matches,
+              matches
+                ? `credential matches current head ${String(headCommit || intHead).slice(0, 8)}`
+                : `review credential is stale (reviewed ${state.review.headSha.slice(0, 8)}, current ${String(headCommit || intHead || '').slice(0, 8)})`,
+              matches ? null : 'REVIEW_CREDENTIAL_STALE');
+          }
         }
         const tasksList = Object.values(state.tasks);
         const allDone = tasksList.every((t) => t.status === 'done' || t.status === 'skipped');

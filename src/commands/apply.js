@@ -1024,7 +1024,9 @@ export async function runV2ApplyPipeline({
               type: 'phase.recorded',
               payload: { phase: 'reviewed' },
             });
-          } catch { /* phase checkpoint is advisory if ledger already exists */ }
+          } catch (checkpointErr) {
+            if (!opts.json && !opts.quiet) log.warn(`[${slug}] phase checkpoint 'reviewed' not recorded: ${checkpointErr.message}`);
+          }
         }
       } catch (err) {
         if (!pauseOnHarnessQuota({ err, repoRoot, slug, runId: res.runId, opts, res })) throw err;
@@ -1082,7 +1084,9 @@ export async function runV2ApplyPipeline({
           type: 'phase.recorded',
           payload: { phase: 'pr_pending', integrationBranch: res.integrationBranch },
         });
-      } catch { /* phase checkpoint is advisory */ }
+      } catch (checkpointErr) {
+        if (!opts.json && !opts.quiet) log.warn(`[${slug}] phase checkpoint 'pr_pending' not recorded: ${checkpointErr.message}`);
+      }
       if (!opts.json) tui.setPhase('auto-PR');
       const prWorkspace = prepareAutoPrWorkspace({
         repoRoot,
@@ -1219,7 +1223,9 @@ export async function runV2ApplyPipeline({
               prUrl: prResult.url ?? null,
             },
           });
-        } catch { /* phase checkpoint is advisory */ }
+        } catch (checkpointErr) {
+          if (!opts.json && !opts.quiet) log.warn(`[${slug}] phase checkpoint 'pr_created' not recorded: ${checkpointErr.message}`);
+        }
       }
     } else if (!opts.json && !opts.quiet) {
       log.info(`  Next: run \`asdlc verify ${slug}\` and \`asdlc pr ${slug}\` (or pass \`--auto-pr\`).`);
@@ -1423,6 +1429,7 @@ export async function executeApply(changeId, opts = {}) {
   if (!isAgentInvocation) {
     assertCleanWorktree(repoRoot, {
       code: 'DIRTY_WORKTREE',
+      ignorePaths: changeMetadataPaths(slug),
       hint: 'Commit or stash local changes (including archive/metadata updates) before running `asdlc go/apply`.',
     });
   }
