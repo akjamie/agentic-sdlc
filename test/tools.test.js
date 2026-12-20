@@ -185,6 +185,8 @@ test('tools: bundled skills & commands align with --agent, --from-pr, review-rou
   assert.match(read('assets/commands/asdlc-new.md'), /--agent/);
   assert.match(read('assets/skills/asdlc-apply/SKILL.md'), /--agent/);
   assert.match(read('assets/skills/asdlc-apply/SKILL.md'), /--from-pr/);
+  assert.match(read('assets/skills/asdlc-fix/SKILL.md'), /asdlc fix/);
+  assert.match(read('assets/commands/asdlc-fix.md'), /asdlc fix/);
   assert.match(read('assets/skills/asdlc-apply/SKILL.md'), /asdlc:needs-human-arbitration/);
   assert.match(read('assets/commands/asdlc-apply.md'), /--agent/);
   assert.match(read('assets/commands/asdlc-apply.md'), /--from-pr/);

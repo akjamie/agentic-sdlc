@@ -238,7 +238,7 @@ function printTriageThreads(triage, prRef) {
     }
   }
   if (triage.unaddressedCount > 0) {
-    log.info(`  -> After fixing & committing with '(ref: #<threadId>)', resolve via: asdlc apply <ID> --from-pr ${prRef} --resolve-thread <threadId>`);
+    log.info(`  -> After fixing & committing with '(ref: #<threadId>)', resolve via: asdlc fix ${prRef} --resolve-thread <threadId>`);
   }
 }
 
@@ -1323,13 +1323,23 @@ export async function executeApply(changeId, opts = {}) {
       || process.env.CLAUDE_CODE_ENTRYPOINT
       || process.env.CURSOR_AGENT === '1'
     );
-    if (guardExit !== 0 || !opts.fromPr || opts.resolveThread || isIdeAgentEnv || opts.dryRun || opts.json || process.env.NODE_TEST_CONTEXT) {
+    const noFixRequested = opts.noFix === true || opts.fix === false;
+    if (
+      guardExit !== 0
+      || !opts.fromPr
+      || opts.resolveThread
+      || opts.dryRun
+      || opts.json
+      || noFixRequested
+      || (isIdeAgentEnv && opts.fix !== true)
+      || (process.env.NODE_TEST_CONTEXT && opts.fix !== true)
+    ) {
       return guardExit;
     }
     const { prRef, branch, slug: prSlug, repoRoot: prRepoRoot, forge, triage, fixTargets = [], prHeadBranch = null, prHeadOid = null } = triageOut;
     if (!prRef || !prRepoRoot) return guardExit;
     const requestedRunnerMode = resolveRunnerMode({ cliMode: opts.runnerMode, repoRoot: prRepoRoot, baseRef: branch });
-    if (requestedRunnerMode !== 'goal') {
+    if (requestedRunnerMode !== 'goal' && opts.fix !== true) {
       return guardExit;
     }
     if (fixTargets.length === 0) {
@@ -1341,7 +1351,7 @@ export async function executeApply(changeId, opts = {}) {
     if (prHeadBranch && startBranch !== prHeadBranch) {
       fail(`[PR #${prRef}] Cannot auto-fix review comments from branch '${startBranch || 'detached'}': PR head branch is '${prHeadBranch}'`, {
         code: 'PR_FIX_WRONG_BRANCH',
-        hint: `Run \`git checkout ${prHeadBranch}\` (or use a worktree checked out at the PR head) and re-run \`asdlc go <ID> --from-pr ${prRef}\`.`,
+        hint: `Run \`git checkout ${prHeadBranch}\` (or use a worktree checked out at the PR head) and re-run \`asdlc fix ${prRef}\`.`,
       });
     }
     if (prHeadOid) {
@@ -1349,7 +1359,7 @@ export async function executeApply(changeId, opts = {}) {
       if (headMatches === null) {
         fail(`[PR #${prRef}] Local HEAD ${String(startHead).slice(0, 8)} does not include remote PR head ${String(prHeadOid).slice(0, 8)}`, {
           code: 'PR_FIX_HEAD_MISMATCH',
-          hint: `Checkout the PR head branch '${prHeadBranch || '<pr-head>'}' and sync it with origin before running --from-pr.`,
+          hint: `Checkout the PR head branch '${prHeadBranch || '<pr-head>'}' and sync it with origin before running \`asdlc fix ${prRef}\`.`,
         });
       }
     }
@@ -1357,7 +1367,7 @@ export async function executeApply(changeId, opts = {}) {
     if (dirtyBefore) {
       fail(`[PR #${prRef}] Cannot auto-fix review comments: working tree has uncommitted changes:\n${dirtyBefore}`, {
         code: 'PR_FIX_DIRTY_WORKTREE',
-        hint: 'Commit or stash local changes before running `asdlc apply <ID> --from-pr ...`.',
+        hint: `Commit or stash local changes before running \`asdlc fix ${prRef}\`.`,
       });
     }
     const hCfg = resolveHarnessConfig({
@@ -1610,6 +1620,8 @@ export function register(program) {
     .option('--json', 'output triage or resolution plan as structured JSON')
     .option('--auto-pr', 'explicitly delegate authority to automatically open Implementation PR after verification passes')
     .option('--no-auto-pr', 'disable automatic Implementation PR creation (default)')
+    .option('--fix', 'force the PR review auto-fix loop even in agent/read-only contexts')
+    .option('--no-fix', 'triage/print PR review findings only; do not run the auto-fix loop')
     .option('--verbose', 'show per-task file events, log paths, ACs, and detailed timings')
     .option('--quiet', 'only show failures, pauses, and the final summary')
     .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')

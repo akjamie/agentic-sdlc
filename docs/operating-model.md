@@ -26,7 +26,7 @@ flowchart TB
         D_NEW["Stage 1-2: Intake & Clarification (asdlc new + explore.md + Grill-Me)"]
         D_TDD["Stage 5: Guarded TDD Loop (asdlc apply: Red -> Green -> Evidence)"]
         D_PRE["Stage 3/6: Local Pre-Flight Gates (asdlc lint / test / verify: 19 Gates)"]
-        D_TRIAGE["Autonomous PR Feedback Triage (asdlc apply --from-pr: 4-Way Classifier)"]
+        D_TRIAGE["Autonomous PR Feedback Triage (asdlc fix <PR>: 4-Way Classifier; auto-detects Spec/Impl)"]
         D_NEW --> D_TDD
         D_TDD --> D_PRE
         D_PRE --> D_TRIAGE
@@ -130,7 +130,7 @@ sequenceDiagram
     
     loop Up to 3 Rounds of Autonomous Convergence (Human-on-the-Loop)
         Git->>Dev: Developer prompts Author Agent to fix comments on PR
-        Dev->>Dev: asdlc apply --from-pr (4-Way Triage - Patch / TDD Fix / Reply / Escalate Conflict)
+        Dev->>Dev: asdlc fix <PR> (4-Way Triage - Patch / TDD Fix / Reply / Escalate Conflict)
         Dev->>Git: Pushes commit fix(review) with thread trailer ref
         Bot->>Git: Rounds 2 and 3 inspect incremental diff only and post Re-Review Accounting table
     end
@@ -154,7 +154,7 @@ Developers run `asdlc` locally inside their IDE (Claude Code, Cursor, Antigravit
 | **2. Open Spec PR**<br>*(L2/L3 only)* | `/asdlc:pr` or `asdlc pr <ID>` | Runs `asdlc lint` pre-flight (11 BDD/AC gates). On pass, pushes branch, creates Spec PR, and attaches `asdlc:spec-review`. |
 | **3. TDD Execution** | `/asdlc:apply <ID>` | **L0/L1** unlocks immediately; **L2/L3** verifies `approvedSha` on `main` first. Executes Red-Green-Refactor loop per `tasks.md` with captured test logs. |
 | **4. Open Impl PR** | `/asdlc:pr` or `asdlc pr <ID>` | Runs `asdlc verify <ID>` pre-flight (**19 gates**: including `anti-test-weakening` and `spec-tamper`). Smart-stages safe files, opens PR, and attaches `asdlc:impl-review`. |
-| **5. Fix PR Comments** | Prompt agent:<br>**`"fix comments on PR #44"`** | Invokes `asdlc apply <ID> --from-pr 44`. Fetches unresolved threads via GraphQL, applies 4-way semantic triage, commits fixes with `(ref: #PRRT_...)` trailers, and replies. |
+| **5. Fix PR Comments** | Prompt agent:<br>**`"fix comments on PR #44"`** | Invokes `asdlc fix 44` (auto-detects Spec vs Implementation PR and change ID; legacy: `asdlc apply <ID> --from-pr 44`). Fetches unresolved threads via GraphQL, applies 4-way semantic triage, commits fixes with `(ref: #PRRT_...)` trailers, and replies. |
 
 ---
 
@@ -253,7 +253,7 @@ Why does this workflow succeed even when corporate Jenkins nodes prohibit instal
 
 ## 🛠️ 5. Four-Way Semantic PR Triage Protocol (How the Author Agent Fixes Comments)
 
-When a developer prompts `"fix comments on PR #<N>"` (invoking `asdlc apply <ID> --from-pr <N>`), the Triage Engine ([`src/lib/triage.js`](../src/lib/triage.js)) deterministically classifies every unaddressed human or bot thread into four categories:
+When a developer prompts `"fix comments on PR #<N>"` (invoking `asdlc fix <N>`, or legacy `asdlc apply <ID> --from-pr <N>`), the Triage Engine ([`src/lib/triage.js`](../src/lib/triage.js)) deterministically classifies every unaddressed human or bot thread into four categories:
 
 | Category | Detection Signal | Autonomous Author Agent Action | Mutates Code? | Auto-Resolves Thread? |
 | :---: | :--- | :--- | :---: | :---: |

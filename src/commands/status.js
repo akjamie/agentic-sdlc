@@ -17,6 +17,27 @@ import { loadLedger, deriveState, computeReadySet } from '../run/ledger.js';
 import { computePlanDrift } from '../run/plan-evolution.js';
 import { computeRunnerMetrics, renderRunnerMetricsDashboard } from '../run/metrics.js';
 
+// Extract recorded PR metadata so status always prints the exact review-fix
+// command (recognition over recall) without requiring a remote fetch.
+function readPrHint(metaText) {
+  const pick = (key) => {
+    const m = metaText.match(new RegExp(`^\\s*${key}:\\s*['"]?([^\\s'"]*)['"]?\\s*$`, 'm'));
+    return m && m[1] ? m[1] : null;
+  };
+  const url = pick('prUrl');
+  const numRaw = pick('prNumber');
+  const urlMatch = String(url || '').match(/\/(?:pull|merge_requests)\/(\d+)(?:$|[/?#])/i);
+  const number = numRaw && /^\d+$/.test(numRaw) ? Number(numRaw) : (urlMatch ? Number(urlMatch[1]) : null);
+  const type = (pick('lastPrType') || '').toLowerCase() || null;
+  if (!url && !number) return null;
+  return {
+    url,
+    number,
+    type,
+    fixCommand: number ? `asdlc fix ${number}` : null,
+  };
+}
+
 // "Where am I?" for a change - a read-only view of the 7 stages from the working
 // tree + git. Useful for humans and for an agent deciding the next command.
 export function statusChange(changeId, opts = {}) {
@@ -52,6 +73,7 @@ export function statusChange(changeId, opts = {}) {
 
   const metaPath = path.join(cdir, '.openspec.yaml');
   let metaText = exists(metaPath) ? readText(metaPath) : '';
+  const pr = readPrHint(metaText);
 
   const topology = resolveTopology({ repoRoot, slug, baseRef: branch, cliMode: opts.mode });
   const isSinglePr = topology.isSinglePr;
@@ -104,6 +126,7 @@ export function statusChange(changeId, opts = {}) {
       payload.mode = 'single-pr';
       payload.approvalTrack = 'colocated';
     }
+    if (pr) payload.pr = pr;
     const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
     if (exists(tasksYamlPath)) {
       const parsed = parseTasksYaml(readText(tasksYamlPath));
@@ -142,6 +165,10 @@ export function statusChange(changeId, opts = {}) {
   for (const [name, ok] of stage) {
     const mark = ok === '~' ? '~' : (ok ? 'x' : ' ');
     log.plain(`  [${mark}] ${name}`);
+  }
+  if (pr) {
+    log.plain(`PR: ${pr.url || `#${pr.number}`}${pr.type ? ` (${pr.type})` : ''}`);
+    if (pr.fixCommand) log.plain(`  review feedback: ${pr.fixCommand}`);
   }
   const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
   if (exists(tasksYamlPath)) {

@@ -559,7 +559,7 @@ export async function syncSpecFromPr(changeId, opts = {}) {
     fail(`cannot sync '${slug}': spec is already approved (locked for implementation)`, {
       code: 'SPEC_ALREADY_APPROVED',
       exitCode: 1,
-      hint: 'Use `asdlc apply --from-pr` for implementation fixes or start a new change.',
+      hint: 'Use `asdlc fix <PR>` for implementation PR fixes or start a new change.',
     });
   }
 
@@ -568,7 +568,7 @@ export async function syncSpecFromPr(changeId, opts = {}) {
 
   let fetched;
   try {
-    fetched = await forge.fetchThreads({ pr: prRef });
+    fetched = opts.prContext || await forge.fetchThreads({ pr: prRef });
   } catch (err) {
     if (err instanceof AsdlcError && err.code === 'PR_FETCH_FAILED') throw err;
     throw new AsdlcError(`Failed to fetch PR #${prRef}: ${err?.message || err}`, {
@@ -621,7 +621,7 @@ export async function syncSpecFromPr(changeId, opts = {}) {
       code: 'NO_HUMAN_REPLY',
       exitCode: 3,
       detail: pendingList || undefined,
-      hint: `Wait for a human reply on PR #${prRef}, then re-run \`asdlc new ${slug} --from-pr ${prRef}\`.`,
+      hint: `Wait for a human reply on PR #${prRef}, then re-run \`asdlc fix ${prRef}\`.`,
     });
   }
 
@@ -672,7 +672,7 @@ export async function syncSpecFromPr(changeId, opts = {}) {
     if (dirtyBefore) {
       fail(`Cannot auto-fix spec review comments: working tree has uncommitted changes:\n${dirtyBefore}`, {
         code: 'SPEC_FIX_DIRTY_WORKTREE',
-        hint: 'Commit or stash local changes before running `asdlc new <ID> --from-pr <PR>`.',
+        hint: `Commit or stash local changes before running \`asdlc fix ${prRef}\`.`,
       });
     }
     const curBranch = currentBranchName(repoRoot);

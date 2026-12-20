@@ -16,7 +16,7 @@ This guide covers the local DAG Runner (`asdlc apply` / `asdlc go`) and standalo
 | **Integration Test Failure** | Reverts merge & pauses (`integration_test_failed`) | **Recursive Self-Improve**: reverts merge, auto-requeues with failure context, and self-heals within `maxIterations` (plus 1 final-integration self-heal round) |
 | **Pre-PR Verify Failure** | Fails closed immediately | Retries once, then up to 2 bounded self-heal + re-review rounds before retrying PR; quota pauses immediately and exhausted self-heal rounds fail closed |
 | **PR Creation & Missing Remote** | Manual `asdlc pr` (or `--auto-pr`) | Automatic PR creation (`--no-auto-pr` to disable); auto-creates private GitHub repo via `gh` (`--org` supported) if `origin` is missing |
-| **PR Comment Loop (`--from-pr`)** | Prints triage list for IDE Agent / human | Auto-fixes `actionable` / `suggestion` / AI review comments, re-verifies, pushes & resolves threads |
+| **PR Comment Loop (`asdlc fix <PR>` / `--from-pr`)** | Prints triage list for IDE Agent / human | Auto-fixes `actionable` / `suggestion` / AI review comments, re-verifies, pushes & resolves threads |
 
 ### Goal-Mode Auto-Fix Contract (Bounded)
 
@@ -126,7 +126,8 @@ tasks:
    ```bash
    asdlc go <ID> --in-place                     # Goal-mode shortcut in repo root
    asdlc apply <ID> --concurrency 2 --runner-mode guided
-   asdlc go <ID> --from-pr 1                    # Hands-off fix loop for PR review comments
+   asdlc fix <PR>                               # Unified PR review fix (auto-detects Spec/Impl)
+   asdlc go <ID> --from-pr <PR>                 # Legacy hands-off fix loop for Implementation PR comments
    ```
    `asdlc apply` / `asdlc go` validates `runner.mode` against the change's effective risk level, confidence, and `mandatory_human_review` (and preserves Single-PR topology if a change escalated `L1 -> L2` during implementation with `escalatedInImpl: true`).
   Liveness uses `runner.stall_timeout_ms` (default `300000` = 5m with no harness event/output or worktree file change) as the inactivity watchdog; `runner.task_timeout_ms` / `task.timeoutMs` (default `900000`) remains the hard cumulative ceiling even while heartbeats continue.

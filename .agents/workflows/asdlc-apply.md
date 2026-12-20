@@ -13,6 +13,8 @@ Launch task-level Test-Driven Development (TDD) loop from `tasks.md`.
 asdlc apply <CHANGE_ID> --agent [--from-pr <pr>] [--auto-pr] [--target-branch <branch>]
 ```
 
+> For PR review comments prefer the unified `asdlc fix <PR> --agent` (auto-detects Spec vs Implementation PR and change ID). `--from-pr` remains supported for Implementation PR fixes.
+
 ## Behavior
 
 1. **Approval Guard**: Enforces that the spec has been approved and `approvedSha` is locked (or L0/L1 single-PR mode).

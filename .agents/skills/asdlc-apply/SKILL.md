@@ -184,13 +184,14 @@ Once all tasks in `tasks.md` are marked complete with captured evidence and loca
 
 ---
 
-## Workflow B: Autonomous PR Review Feedback Loop (`--from-pr`)
+## Workflow B: Autonomous PR Review Feedback Loop (`asdlc fix <PR>` / `--from-pr`)
 
-When the user asks to fix PR review comments (e.g., `"fix comments on PR #44"` or `/asdlc:apply <CHANGE_ID> --from-pr 44`), execute the 4-way semantic triage protocol:
+When the user asks to fix PR review comments (e.g., `"fix comments on PR #44"` or `/asdlc-fix 44`), prefer the unified `asdlc fix 44 --agent` (auto-detects Spec vs Implementation PR and change ID). Legacy direct form: `/asdlc:apply <CHANGE_ID> --from-pr 44`. Execute the 4-way semantic triage protocol:
 
 1. **Fetch & Triage Unresolved Threads**:
    ```powershell
-   asdlc apply <CHANGE_ID> --from-pr #<PR_NUMBER> --agent
+   asdlc fix <PR_NUMBER> --agent
+   # legacy: asdlc apply <CHANGE_ID> --from-pr #<PR_NUMBER> --agent
    ```
    This fetches GraphQL `reviewThreads`, PR comments, and `reviewDecision`, and computes the current round (`Round <N> of 3`) from `<!-- asdlc:review-round:<N> -->` anchors and `(ref: #PRRT_...)` commit trailers.
 2. **Execute Per-Category Actions**:

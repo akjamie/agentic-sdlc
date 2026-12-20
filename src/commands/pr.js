@@ -235,7 +235,7 @@ export function ensureOriginRemote(repoRoot, { targetBranch = 'main', cliOrg = n
 }
 
 function parsePrNumber(prUrl) {
-  const m = String(prUrl || '').match(/\/pull\/(\d+)(?:$|[/?#])/);
+  const m = String(prUrl || '').match(/\/(?:pull|merge_requests)\/(\d+)(?:$|[/?#])/);
   return m ? Number(m[1]) : null;
 }
 
@@ -734,6 +734,10 @@ ${proposalText}
 
   if (prCreated && prUrl) {
     log.ok(`${prTypeName} automatically created: ${prUrl}`);
+    const prNumForHint = parsePrNumber(prUrl);
+    if (prNumForHint && !opts.json && !opts.quiet) {
+      log.info(`  review feedback: asdlc fix ${prNumForHint}`);
+    }
   } else {
     log.info('');
     log.ok(`Branch '${currentBranch}' pushed and ready for ${prTypeName}.`);

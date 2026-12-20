@@ -2,6 +2,24 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.6.0] - 2026-12-20 — Unified `asdlc fix <PR>` for Spec & Impl Review Comments
+
+### Added
+- **`asdlc fix <PR>` — one command for PR review feedback**: accepts `57`, `#57`, or a PR/MR URL; auto-detects Spec vs Implementation PR (labels -> title -> branch -> `.openspec.yaml` -> change state) and resolves the change ID (`.openspec.yaml` `prUrl` -> PR head branch `spec/`, `impl/`, `asdlc/int/<slug>/run-*` -> PR title `spec(<slug>)`/`impl(<slug>)`).
+  - Spec PR -> spec auto-fix flow (`syncSpecFromPr`): standalone terminals amend spec artifacts, lint, commit, push; agent/JSON contexts stay triage-only.
+  - Implementation PR -> impl review-fix flow (`executeApply --from-pr`): goal-mode standalone fix/verify/push/thread-resolve; agent/JSON contexts stay triage-only.
+  - Explicit overrides: `--change <ID>`, `--type spec|impl`, `--dry-run`, `--json`, `--no-fix`, `--fix`, `--resolve-thread`, `--reply`, `--dispute`, `--harness`, `--model`, `--runner-mode`, `--verbose`, `--quiet`.
+  - Merged PRs are refused with stage-aware next steps: merged Spec PR -> `asdlc approve <ID>`; merged Impl PR -> `asdlc archive <ID>`; closed unmerged PRs -> `PR_CLOSED`.
+  - Legacy `asdlc new <ID> --from-pr <PR>` and `asdlc apply <ID> --from-pr <PR>` remain fully supported.
+- **Forge metadata**: GitHub/GitLab adapters now expose PR `title`, `labels`, and `url` in `fetchThreads` for auto-detection.
+- **Discoverability**: `asdlc pr` prints `review feedback: asdlc fix <N>` after creating a PR; `asdlc status <ID>` prints recorded PR URL/type and the exact `asdlc fix <N>` command (human and `--json`); `asdlc --help` lists `asdlc fix <PR>`.
+- **IDE assets**: new `/asdlc-fix` slash command and `asdlc-fix` skill (bundled assets + `.agents` copy) route agents to the unified command.
+- **`--fix` / `--no-fix` on `asdlc apply --from-pr`** for explicit override of the impl review-fix loop.
+
+### Changed
+- Error hints across spec/impl review-fix flows now point to `asdlc fix <PR>`.
+- Documentation updated (`README.md`, `docs/usage.md`, `docs/operating-model.md`, `docs/v2-dag-runner.md`).
+
 ## [2.5.2] - 2026-12-20 — Quiet Git Push in TUI
 
 ### Fixed
