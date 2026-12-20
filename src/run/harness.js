@@ -726,7 +726,15 @@ export function createHarnessExecutor({
     monitor?.unref?.();
 
     let out;
-    const harnessStats = { steps: 0, tools: 0, stepMs: 0, lastStepAt: 0 };
+    const harnessStats = { steps: 0, tools: 0, stepMs: 0, testMs: 0, lastStepAt: 0 };
+    const timedTrustedTest = async (args) => {
+      const t0 = Date.now();
+      try {
+        return await runTrustedTestInWorktree(args);
+      } finally {
+        harnessStats.testMs += Date.now() - t0;
+      }
+    };
     const onStreamEvent = (obj) => {
       if (obj.type === 'step_start') {
         harnessStats.steps += 1;
@@ -884,7 +892,7 @@ export function createHarnessExecutor({
     }
 
     if (commits.length === 0) {
-      const baselineTestRun = await runTrustedTestInWorktree({
+      const baselineTestRun = await timedTrustedTest({
         repoRoot,
         worktreePath,
         baseRef,
@@ -979,7 +987,7 @@ export function createHarnessExecutor({
         if (coOut === null) {
           return { blocked: true, reason: `red_worktree_checkout_failed:${rCommit}` };
         }
-        const redRun = await runTrustedTestInWorktree({
+        const redRun = await timedTrustedTest({
           repoRoot,
           worktreePath,
           baseRef,
@@ -1080,7 +1088,7 @@ export function createHarnessExecutor({
     }
 
     // M2: Runner executes the trusted test command on a clean committed tree and binds digests
-    let testRun = await runTrustedTestInWorktree({
+    let testRun = await timedTrustedTest({
       repoRoot,
       worktreePath,
       baseRef,
@@ -1096,7 +1104,7 @@ export function createHarnessExecutor({
 
     if (!testRun.report.passed && (testRun.report.errorKind === 'assertion' || testRun.exitCode === 1) && !signal?.aborted) {
       // Absorb transient performance/timing jitter before spending an LLM self-heal round
-      testRun = await runTrustedTestInWorktree({
+      testRun = await timedTrustedTest({
         repoRoot,
         worktreePath,
         baseRef,
@@ -1147,7 +1155,7 @@ export function createHarnessExecutor({
           git(['commit', '-m', `fix(${task.id}): self-heal trusted test failure (round ${healRound})`], worktreePath, { allowFail: true });
         }
         greenCommit = git(['rev-parse', 'HEAD'], worktreePath, { allowFail: true })?.trim() || greenCommit;
-        testRun = await runTrustedTestInWorktree({
+        testRun = await timedTrustedTest({
           repoRoot,
           worktreePath,
           baseRef,

@@ -155,6 +155,7 @@ console.log(JSON.stringify({ sessionId: 's2', result: 'done', text: 'done' }));
     assert.ok(res.harnessStats, 'executor must return harnessStats');
     assert.ok(res.harnessStats.steps >= 1);
     assert.ok(res.harnessStats.tools >= 2);
+    assert.ok(typeof res.harnessStats.testMs === 'number');
     assert.ok(progress.some((ev) => ev.type === 'harness_progress' && ev.kind === 'tool'));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
