@@ -144,19 +144,16 @@ The applicable governance path checks spec approval before implementation. In an
 One command for both Spec PRs and Implementation PRs; the PR type and change ID are auto-detected from PR labels/title/branch and `.openspec.yaml`:
 
 ```bash
-asdlc fix 57                  # auto-detect Spec vs Impl PR and change ID
-asdlc fix 57 --dry-run        # triage only, no writes
-asdlc fix 57 --no-fix         # show findings without invoking the harness
-asdlc fix 57 --json           # machine-readable triage JSON
-asdlc fix 57 --change <ID>    # explicit change override
-asdlc fix 57 --type spec      # explicit PR type override
-asdlc fix 57 --resolve-thread <threadId>   # Implementation PR thread resolution
+asdlc fix 57                 # auto-detect Spec vs Impl PR and change ID
+asdlc fix 57 --dry-run       # triage only, no writes
+asdlc fix 57 --json          # machine-readable triage JSON
+asdlc fix 57 --change <ID>   # explicit change override (rarely needed)
 ```
 
 - **Spec PR**: amends `openspec/changes/<ID>/`, runs `asdlc lint <ID>`, commits, and pushes (standalone terminal auto-fixes; agent/JSON contexts print findings).
 - **Implementation PR**: runs 4-way triage; in `goal` mode a standalone terminal fixes, verifies, pushes, and resolves threads; agent/JSON contexts stay triage-only.
 - **Merged/closed PRs are refused**: a merged Spec PR points to `asdlc approve <ID>`, a merged Implementation PR points to `asdlc archive <ID>`.
-- Legacy forms remain supported: `asdlc new <ID> --from-pr <PR>` (spec) and `asdlc apply <ID> --from-pr <PR>` (impl).
+- Legacy forms remain supported and keep advanced controls (`--fix`/`--no-fix`, `--resolve-thread`, `--harness`, `--model`, `--runner-mode`, `--type`): `asdlc new <ID> --from-pr <PR>` (spec) and `asdlc apply <ID> --from-pr <PR>` (impl).
 
 ### 5. Acceptance Tests — `asdlc test <ID>`
 

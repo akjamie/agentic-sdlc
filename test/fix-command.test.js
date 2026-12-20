@@ -391,3 +391,62 @@ test('fix --json: emits one machine-readable JSON object for spec PR triage', as
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('fix: CLI help exposes only the minimal parameter surface', async () => {
+  const { buildCli } = await import('../src/cli.js');
+  const cmd = buildCli().commands.find((c) => c.name() === 'fix');
+  assert.ok(cmd, 'fix command must be registered');
+  const help = cmd.helpInformation();
+  for (const visible of ['--dry-run', '--json', '--change <id>', '--verbose']) {
+    assert.ok(help.includes(visible), `expected visible option in help: ${visible}`);
+  }
+  for (const hiddenOpt of ['--type', '--fix', '--no-fix', '--resolve-thread', '--harness', '--model', '--runner-mode', '--quiet', '--agent', '--repo-root']) {
+    assert.ok(!help.includes(hiddenOpt), `advanced option should be hidden from help: ${hiddenOpt}`);
+  }
+});
+
+test('fix: --no-fix behaves as a dry-run alias (no spec commit, no remote mutations)', async () => {
+  const slug = 'feat-refund';
+  const { repo, cdir, branch, head } = makeSpecRepo(slug);
+  try {
+    const reviewBody = [
+      '<!-- asdlc:review-round:1 -->',
+      '## 🤖 AI Spec Review — `feat-refund`',
+      '> **Verdict**: 🔴 NEEDS_REVISION',
+      '',
+      '1. **[Blocker]** Strict-mode hidden-field detection is a deny-list.',
+    ].join('\n');
+    let markedReady = 0;
+    let labeled = 0;
+    const forge = {
+      fetchThreads: () => ({
+        state: 'OPEN',
+        title: 'spec(feat-refund): Refund flow',
+        labels: ['asdlc:spec-review', 'spec'],
+        baseRefName: 'main',
+        reviewDecision: null,
+        warnings: [],
+        headRefName: branch,
+        headRefOid: head,
+        threads: [],
+        issueComments: [{ id: 'IC_1', author: { login: 'tech-lead' }, body: reviewBody }],
+        reviews: [],
+      }),
+      markReady: () => { markedReady += 1; },
+      addLabel: () => { labeled += 1; },
+    };
+
+    const { stdout } = await captureStd(async () => {
+      const code = await fixPr('7', { repoRoot: repo, forge, fix: false });
+      assert.equal(code, 0);
+    });
+    assert.match(stdout, /Found 1 human reply\/review item\(s\)/);
+    assert.match(stdout, /Amend openspec\/changes\/feat-refund/);
+    assert.equal(git(['log', '-1', '--format=%s'], repo), 'seed spec');
+    assert.doesNotMatch(fs.readFileSync(path.join(cdir, 'specs', 'refund', 'spec.md'), 'utf8'), /fixed-via-asdlc-fix/);
+    assert.equal(markedReady, 0);
+    assert.equal(labeled, 0);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

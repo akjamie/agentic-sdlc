@@ -2,6 +2,12 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.6.1] - 2026-12-20 — Slim `asdlc fix` Parameter Surface
+
+### Changed
+- **Lean `asdlc fix` surface**: visible options are now only `--dry-run`, `--json`, `--change <ID>`, and `--verbose`. Advanced escape hatches (`--type`, `--fix`/`--no-fix`, `--resolve-thread`/`--commit`/`--reply`/`--dispute`, `--harness`, `--model`, `--runner-mode`, `--agent`, `--repo-root`) remain accepted but hidden from help; `--no-fix` now behaves as an alias of `--dry-run`. Legacy `new/apply --from-pr` commands keep their full flag set.
+- Documentation and `/asdlc-fix` skill/command updated to the minimal command surface.
+
 ## [2.6.0] - 2026-12-20 — Unified `asdlc fix <PR>` for Spec & Impl Review Comments
 
 ### Added

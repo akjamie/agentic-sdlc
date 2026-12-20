@@ -16,10 +16,9 @@ asdlc fix <PR> --agent
 ```
 
 - `<PR>` accepts a number (`57`), `#57`, or a PR URL.
-- `--change <ID>` overrides change-ID auto-resolution (from `.openspec.yaml` `prUrl`, PR head branch, or PR title).
-- `--type spec|impl` overrides PR-type auto-detection (from labels, title, branch, or change state).
-- `--dry-run` / `--no-fix` / `--json` keep the run read-only and print triage findings or structured JSON.
-- `--resolve-thread <threadId>` with `--commit`, `--reply`, `--dispute` resolves an Implementation PR thread after fixes are committed.
+- `--dry-run` / `--json` keep the run read-only and print triage findings or structured JSON.
+- `--change <ID>` overrides change-ID auto-resolution (rarely needed; resolved from `.openspec.yaml` `prUrl`, PR head branch, or PR title).
+- Advanced controls (`--resolve-thread`, `--harness`, `--model`, `--runner-mode`, `--type`) remain available on the legacy `asdlc apply <ID> --from-pr <PR>` / `asdlc new <ID> --from-pr <PR>` commands.
 
 ---
 

@@ -289,6 +289,7 @@ export async function fixPr(prInput, opts = {}) {
     log.step(`[PR #${prRef}] ${kind} PR -> change '${slug}'${sources.length ? ` (${sources.join(', ')})` : ''}`);
   }
 
+  const previewOnly = Boolean(opts.dryRun || opts.fix === false || opts.noFix);
   const prContext = {
     ...fetched,
     reviewThreads: fetched.reviewThreads || fetched.threads || [],
@@ -298,37 +299,47 @@ export async function fixPr(prInput, opts = {}) {
 
   if (type === 'spec') {
     const specOpts = { ...opts, repoRoot, fromPr: prRef, forge, prContext };
-    if (opts.dryRun) specOpts.fix = false;
+    if (previewOnly) {
+      specOpts.dryRun = true;
+      specOpts.fix = false;
+    }
     return await syncSpecFromPr(slug, specOpts);
   }
 
   const implOpts = { ...opts, repoRoot, fromPr: prRef, forge, prContext };
-  if (opts.dryRun) implOpts.fix = false;
-  if (implOpts.fix === false) implOpts.noFix = true;
+  if (previewOnly) {
+    implOpts.dryRun = true;
+    implOpts.fix = false;
+    implOpts.noFix = true;
+  }
   return await executeApply(slug, implOpts);
 }
 
 export function register(program) {
+  const hidden = (flags, description) => new Option(flags, description).hideHelp();
   program
     .command('fix <pr>')
     .description('address review comments on any open PR (auto-detects Spec vs Implementation PR and change ID)')
-    .option('--change <id>', 'explicit change ID (default: auto-resolved from PR metadata/title/branch)')
-    .option('--type <type>', 'override PR type detection: spec | impl')
-    .option('--fix', 'force harness auto-fix even in agent/read-only contexts')
-    .option('--no-fix', 'triage/print findings only; do not modify files or invoke the harness')
-    .option('--dry-run', 'triage only; no remote mutations, commits, or harness calls')
+    .option('--dry-run', 'triage/print findings only; no file changes, harness, or remote mutations')
     .option('--json', 'output machine-readable triage JSON')
-    .option('--resolve-thread <threadId>', 'reply and resolve an Implementation PR review thread')
-    .option('--commit <sha>', 'commit SHA to cite when resolving a review thread')
-    .option('--reply <text>', 'reply summary when resolving a review thread')
-    .option('--dispute <reason>', 'mark thread as spec-conflict (forbids auto-resolve and attaches human arbitration label)')
-    .option('--harness <name>', 'harness adapter for auto-fix (default: opencode)')
-    .option('--model <model>', 'override harness model')
-    .option('--runner-mode <mode>', 'runner mode context for Implementation PR fix (guided | goal)')
+    .option('--change <id>', 'explicit change ID (default: auto-resolved from the PR)')
     .option('--verbose', 'expand detailed output')
-    .option('--quiet', 'suppress non-essential output')
-    .addOption(new Option('--agent', 'internal agent runtime marker').hideHelp())
-    .option('--repo-root <path>')
+    // Advanced/escape-hatch controls stay available but hidden so the common
+    // surface remains one command + preview/JSON. Prefer legacy `new/apply --from-pr`
+    // flags when you need explicit harness/thread-resolution control.
+    .addOption(hidden('--type <type>', 'override PR type detection: spec | impl'))
+    .addOption(hidden('--fix', 'force harness auto-fix even in agent/read-only contexts'))
+    .addOption(hidden('--no-fix', 'alias for --dry-run: triage/print findings only'))
+    .addOption(hidden('--resolve-thread <threadId>', 'reply and resolve an Implementation PR review thread'))
+    .addOption(hidden('--commit <sha>', 'commit SHA to cite when resolving a review thread'))
+    .addOption(hidden('--reply <text>', 'reply summary when resolving a review thread'))
+    .addOption(hidden('--dispute <reason>', 'mark thread as spec-conflict (forbids auto-resolve and attaches human arbitration label)'))
+    .addOption(hidden('--harness <name>', 'harness adapter for auto-fix (default: opencode)'))
+    .addOption(hidden('--model <model>', 'override harness model'))
+    .addOption(hidden('--runner-mode <mode>', 'runner mode context for Implementation PR fix (guided | goal)'))
+    .addOption(hidden('--quiet', 'suppress non-essential output'))
+    .addOption(hidden('--agent', 'internal agent runtime marker'))
+    .addOption(hidden('--repo-root <path>', 'repository root'))
     .action(async (pr, opts) => {
       process.exitCode = await fixPr(pr, opts);
     });
