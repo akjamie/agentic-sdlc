@@ -215,11 +215,13 @@ test('Phase1 E2E: auto-PR runs in isolated worktree from dirty user checkout and
     let seenPrRoot = null;
     let seenBranch = null;
     let seenLedger = false;
+    let seenTasksYaml = false;
     const prCreator = async (prSlug, target, prOpts) => {
       seenPrRoot = prOpts.repoRoot;
       assert.notEqual(path.resolve(seenPrRoot), path.resolve(repo));
       seenBranch = gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], seenPrRoot);
       seenLedger = fs.existsSync(path.join(seenPrRoot, '.sdd', 'changes', prSlug, 'runner-events.jsonl'));
+      seenTasksYaml = fs.existsSync(path.join(seenPrRoot, '.sdd', 'changes', prSlug, 'tasks.yaml'));
       return { slug: prSlug, type: 'impl', number: 77, url: 'https://github.com/acme/demo/pull/77' };
     };
 
@@ -235,6 +237,7 @@ test('Phase1 E2E: auto-PR runs in isolated worktree from dirty user checkout and
     assert.equal(out.exitCode, 0, JSON.stringify({ reason: out.res?.pausedReason, review: out.reviewLoopResult?.review?.verdict }));
     assert.equal(out.res.pr.number, 77);
     assert.equal(seenLedger, true);
+    assert.equal(seenTasksYaml, true, 'PR workspace must carry compiled tasks.yaml for verify evidence-binding');
     assert.match(seenBranch, /^asdlc\/int\//);
     assert.equal(fs.existsSync(seenPrRoot), false, 'temporary PR workspace must be removed');
     assert.equal(gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], repo), 'stale-branch');

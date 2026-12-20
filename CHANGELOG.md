@@ -2,6 +2,11 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.2.4] - 2026-12-20 — Auto-PR Verify Evidence Copy Fix
+
+### Fixed
+- **Auto-PR isolated workspace (`src/commands/apply.js`)**: `prepareAutoPrWorkspace` now copies compiled `.sdd/changes/<slug>/tasks.yaml` alongside the ledger into the temporary PR worktree. Previously `asdlc verify` in goal-mode auto-PR failed `evidence-binding` with `runner-events.jsonl exists but tasks.yaml is missing`.
+
 ## [2.2.3] - 2026-12-20 — Dirty-Worktree Metadata Path Parsing Fix
 
 ### Fixed

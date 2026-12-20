@@ -107,7 +107,7 @@ function copyChangeSddState(repoRoot, targetRepoRoot, slug) {
   const dstDir = path.join(targetRepoRoot, '.sdd', 'changes', slug);
   if (!exists(srcDir)) return;
   fs.mkdirSync(dstDir, { recursive: true });
-  for (const name of ['runner-events.jsonl', 'dag-state.json']) {
+  for (const name of ['runner-events.jsonl', 'dag-state.json', 'tasks.yaml']) {
     const src = path.join(srcDir, name);
     if (exists(src)) fs.copyFileSync(src, path.join(dstDir, name));
   }
