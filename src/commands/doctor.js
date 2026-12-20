@@ -11,7 +11,8 @@ import { log, dim } from '../lib/log.js';
 import { detectTools, checkToolHealth, installSkills, installCommands } from '../lib/tools.js';
 import { resolveHarnessConfig } from '../lib/config.js';
 import { probeHarnessSync, probeHarnessRoundTrip } from '../run/harness.js';
-import { jsonOut } from '../lib/cliutil.js';
+import { jsonOut, toChangeSlug } from '../lib/cliutil.js';
+import { validateChangeContracts, repairChangeState } from '../lib/contracts.js';
 
 // Environment + setup health. Exit non-zero only on a critical failure
 // (no OpenSpec project, or the managed schema is not installed / is overridden).
@@ -114,6 +115,21 @@ export function doctor(opts = {}) {
           add(`tool: ${health.name}`, health.status, health.detail);
         }
       }
+    }
+  }
+
+  const changeId = opts.changeId || null;
+  if (!isGlobal && repoRoot && changeId && hasProject) {
+    const slug = toChangeSlug(changeId);
+    if (opts.fix) {
+      const repaired = repairChangeState({ repoRoot, slug });
+      if (repaired.repaired.length > 0) {
+        log.ok(`deterministic recovery repaired: ${repaired.repaired.join(', ')}`);
+      }
+    }
+    const contractReport = validateChangeContracts({ repoRoot, slug });
+    for (const c of contractReport.checks) {
+      add(`change:${c.name}`, c.status, c.detail);
     }
   }
 
@@ -249,14 +265,16 @@ export async function doctorHarnessProbe(name, opts = {}) {
 
 export function register(program) {
   program
-    .command('doctor')
-    .description('check the environment + repo setup health (with optional --fix)')
+    .command('doctor [changeId]')
+    .description('check the environment + repo setup health (with optional --fix / change diagnostics)')
     .option('-g, --global', 'check global toolchain and agent skills only (for CI/headless environments)')
+    .option('--change <id>', 'validate change contracts and optionally repair deterministic drift')
     .option('--fix', 'automatically remediate fixable environment and configuration drift')
     .option('--probe-harness [name]', 'run a non-interactive harness contract round-trip probe (JSON output, session-ID parsing, timeout handling)')
     .option('--json', 'output machine-readable JSON')
     .option('--repo-root <path>')
-    .action(async (opts) => {
+    .action(async (changeId, opts) => {
+      if (changeId) opts.changeId = changeId;
       if (opts.probeHarness !== undefined && opts.probeHarness !== false) {
         process.exitCode = await doctorHarnessProbe(opts.probeHarness === true ? null : opts.probeHarness, opts);
         return;
