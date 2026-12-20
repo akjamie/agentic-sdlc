@@ -2,6 +2,19 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.3.0] - 2026-12-20 — Auto-Merge Matrix, Goal/Auto Defaults & Truthful Mode Semantics
+
+### Added
+- **Auto-merge eligibility matrix (`src/commands/pr.js`, `test/auto-merge.test.js`)**:
+  - Only `workflow.mode=auto` + `runner.mode=goal` + L0/L1 + AI-only approval + non-escalated + non-low-confidence can enable GitHub auto-merge.
+  - `auto+guided`, `supervised+goal`, `spec-first+goal`, spec PRs, L2/L3, escalated, low-confidence, and human-review-required changes never auto-merge.
+  - When eligible, `asdlc pr` runs `gh pr merge <N> --auto --merge|--squash|--rebase` (relies on GitHub required checks/merge queue; no force merge).
+  - New flags: `asdlc pr --runner-mode`, `--auto-merge`, `--no-auto-merge`, `--merge-method`.
+- **Runner mode metadata (`src/commands/apply.js`)**: apply records effective `runnerMode` in `.openspec.yaml` so later `asdlc pr` calls preserve the auto+goal-only auto-merge boundary.
+
+### Changed
+- **Built-in defaults**: `runner.mode` now defaults to `goal`; `workflow.mode` now defaults to `auto`; `deriveGovernance()` defaults to `auto`. Explicit `guided` / `supervised` / `spec-first` modes and repo policy floors still override.
+
 ## [2.2.9] - 2026-12-20 — Self-Explanatory `sourceBranch` / `targetBranch` Naming
 
 ### Changed

@@ -900,6 +900,20 @@ export async function runV2ApplyPipeline({
     confidence,
     mandatoryHumanReview,
   });
+  // Record the effective runner mode so later `asdlc pr` calls can enforce
+  // the auto+goal-only auto-merge matrix (auto+guided stays human merge).
+  const changeMetaPath = path.join(changeDir(repoRoot, slug), '.openspec.yaml');
+  if (exists(changeMetaPath)) {
+    try {
+      let metaText = readText(changeMetaPath);
+      const upsert = (text, key, val) => {
+        const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
+        return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
+      };
+      metaText = upsert(metaText, 'runnerMode', runnerMode);
+      writeText(changeMetaPath, metaText);
+    } catch { /* metadata update is advisory */ }
+  }
   const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
   const integrationEvery = pol?.runner?.integration_every ?? 1;
   const testSlots = pol?.runner?.test_slots ?? 1;
@@ -1130,7 +1144,7 @@ export async function runV2ApplyPipeline({
       const prRoot = prWorkspace.repoRoot;
       try {
       const cleanTarget = String(baseBranch || 'main').replace(/^origin\//, '');
-      const prOpts = { mode: opts.mode, org: opts.org, repoRoot: prRoot };
+      const prOpts = { mode: opts.mode, org: opts.org, repoRoot: prRoot, runnerMode };
       const isVerifyFailure = (err) => String(err?.message || '').includes('implementation verification failed');
       const maxVerifyHealRounds = 2;
       if (!opts.json) tui.setPhase('verify + PR');

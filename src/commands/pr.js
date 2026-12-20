@@ -13,7 +13,7 @@ import { log } from '../lib/log.js';
 import { assess, renderLabels, renderPRComment } from '../assess/index.js';
 import { readEffectiveLevel, resolveTopology } from '../lib/level.js';
 import { resolveLanguage } from '../lib/i18n.js';
-import { resolveGitOrg } from '../lib/config.js';
+import { resolveGitOrg, resolveRunnerMode } from '../lib/config.js';
 
 const SAFE_ENV_TEMPLATE_RE = /(^|\/)\.env\.(example|sample|template|defaults|schema)$/i;
 const SENSITIVE_OR_DUMP_PATTERNS = [
@@ -225,6 +225,60 @@ export function ensureOriginRemote(repoRoot, { targetBranch = 'main', cliOrg = n
   } catch (err) {
     log.warn(`auto-create remote repo '${targetSlug}' skipped: ${err?.message || err}`);
     return { created: false, remoteUrl: null, targetSlug, error: err?.message || String(err) };
+  }
+}
+
+function parsePrNumber(prUrl) {
+  const m = String(prUrl || '').match(/\/pull\/(\d+)(?:$|[/?#])/);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * Pure auto-merge eligibility matrix. Only auto + goal + L0/L1 with AI-only
+ * approval and no escalation may auto-merge. All other modes are untouched.
+ */
+export function decideAutoMerge({
+  assessment,
+  workflowMode,
+  runnerMode,
+  isSpec = false,
+  prCreated = false,
+  prUrl = null,
+  escalatedInImpl = false,
+  autoMerge = undefined,
+} = {}) {
+  if (autoMerge === false) return { eligible: false, reason: 'disabled_by_flag' };
+  if (isSpec) return { eligible: false, reason: 'spec_pr' };
+  if (!prCreated || !prUrl) return { eligible: false, reason: 'pr_not_created' };
+  if (workflowMode !== 'auto') return { eligible: false, reason: `workflow_${workflowMode || 'unknown'}` };
+  if (runnerMode !== 'goal') return { eligible: false, reason: `runner_${runnerMode || 'unknown'}` };
+  if (escalatedInImpl) return { eligible: false, reason: 'escalated_in_impl' };
+  if ((assessment?.reason_codes || []).includes('ESCALATED_IN_IMPL')) {
+    return { eligible: false, reason: 'escalated_in_impl' };
+  }
+  const gov = assessment?.governance || {};
+  if (gov.auto_approval !== 'enabled') return { eligible: false, reason: 'auto_approval_disabled' };
+  if (gov.implementation_review !== 'ai') return { eligible: false, reason: 'human_review_required' };
+  const level = assessment?.risk?.level || null;
+  if (level !== 'L0' && level !== 'L1') return { eligible: false, reason: `risk_${level || 'unknown'}` };
+  if (assessment?.risk?.confidence === 'low') return { eligible: false, reason: 'low_confidence' };
+  return { eligible: true, reason: 'eligible' };
+}
+
+function enableGitHubAutoMerge(repoRoot, prUrl, method = 'merge') {
+  const prNum = parsePrNumber(prUrl);
+  if (!prNum) return { enabled: false, error: 'PR number not found in URL' };
+  const mergeFlag = method === 'squash' ? '--squash' : method === 'rebase' ? '--rebase' : '--merge';
+  try {
+    execFileSync('gh', ['pr', 'merge', String(prNum), '--auto', mergeFlag], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { enabled: true, prNumber: prNum };
+  } catch (err) {
+    const detail = String(err?.stderr || err?.stdout || err?.message || '').trim().slice(0, 300);
+    return { enabled: false, prNumber: prNum, error: detail || 'gh pr merge --auto failed' };
   }
 }
 
@@ -666,6 +720,49 @@ ${proposalText}
     }
   }
 
+  // Auto-merge gate: only auto + goal + L0/L1 with AI-only approval may enable
+  // GitHub auto-merge. Every other mode/combination is left untouched.
+  const metaTextForMerge = exists(metaPath) ? readText(metaPath) : '';
+  const metaRunnerMatch = metaTextForMerge.match(/^\s*runnerMode:\s*['"]?([^\s'"]+)['"]?\s*$/m);
+  const escalatedInImpl = /^\s*escalatedInImpl:\s*['"]?true['"]?\s*$/mi.test(metaTextForMerge)
+    || (assessment.reason_codes || []).includes('ESCALATED_IN_IMPL');
+  const runnerMode = opts.runnerMode
+    || (metaRunnerMatch ? metaRunnerMatch[1] : null)
+    || resolveRunnerMode({
+      repoRoot,
+      baseRef: targetBranch,
+      riskLevel: assessment.risk?.level || null,
+      confidence: assessment.risk?.confidence || null,
+      mandatoryHumanReview: assessment.governance?.implementation_review === 'ai+human',
+    });
+  const autoMergeDecision = decideAutoMerge({
+    assessment,
+    workflowMode: resolvedMode,
+    runnerMode,
+    isSpec,
+    prCreated,
+    prUrl,
+    escalatedInImpl,
+    autoMerge: opts.autoMerge,
+  });
+  let autoMerge = { ...autoMergeDecision, enabled: false };
+  if (autoMergeDecision.eligible) {
+    if (remoteInfo?.isGitHub) {
+      const res = enableGitHubAutoMerge(repoRoot, prUrl, opts.mergeMethod || 'merge');
+      autoMerge = { ...autoMergeDecision, ...res };
+      if (res.enabled) {
+        log.ok(`PR #${res.prNumber} auto-merge enabled (auto + goal + ${assessment.risk?.level || 'L0/L1'}).`);
+      } else {
+        log.warn(`PR #${prUrl} auto-merge not enabled: ${res.error}`);
+      }
+    } else {
+      autoMerge = { ...autoMergeDecision, enabled: false, reason: 'platform_unsupported' };
+      log.info(`Auto-merge skipped: platform '${remoteInfo?.isGitHub ? 'github' : 'non-github'}' is not supported by this gate.`);
+    }
+  } else if (resolvedMode === 'auto' && runnerMode !== 'goal') {
+    log.info(`Auto-merge skipped: runner mode is '${runnerMode}' (guided keeps human merge).`);
+  }
+
   // Persist targetBranch and prUrl to .openspec.yaml for full traceability
   if (exists(metaPath)) {
     let metaTextUpdated = readText(metaPath);
@@ -679,7 +776,7 @@ ${proposalText}
     writeText(metaPath, metaTextUpdated);
   }
 
-  return { slug, type: prType, title, targetBranch, prUrl, labels: [labelPrefix, secondaryLabel] };
+  return { slug, type: prType, title, targetBranch, prUrl, labels: [labelPrefix, secondaryLabel], autoMerge };
 }
 
 // Backwards-compatible export
@@ -697,6 +794,10 @@ export function register(program) {
     .description('automatically open a Spec or Implementation PR: auto-detects stage, pre-flight checks, pushes branch, and attaches labels for CI AI review')
     .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
     .option('--target-branch <branch>', 'PR target branch (merge target; overrides positional target)')
+    .option('--runner-mode <mode>', 'runner mode context for auto-merge eligibility (guided | goal)')
+    .option('--auto-merge', 'enable auto-merge when governance matrix allows (auto + goal + L0/L1)')
+    .option('--no-auto-merge', 'disable auto-merge even when eligible')
+    .option('--merge-method <method>', 'auto-merge method: merge (default) | squash | rebase', 'merge')
     .option('--lang <lang>', 'PR summary language: en (default) | zh-CN')
     .option('--draft', 'open a Draft Spec PR (asdlc:needs-grill) when clarifications.md still has [OPEN] items')
     .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')

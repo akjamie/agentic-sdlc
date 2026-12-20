@@ -4,7 +4,7 @@ import { fail } from '../lib/errors.js';
  * Derives Governance output parameters based on Level and findings (Specification §2.4 & §6.1)
  * Supports 3 workflow modes: 'supervised' (default), 'spec-first', 'auto'.
  */
-export function deriveGovernance({ level, confidence, mandatory_human_review = false, mode = 'supervised' } = {}) {
+export function deriveGovernance({ level, confidence, mandatory_human_review = false, mode = 'auto' } = {}) {
   let workflow_mode = 'single-pr';
   let spec_approval = 'not-applicable';
   let implementation_review = 'ai+human';

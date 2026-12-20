@@ -92,11 +92,12 @@ test('Simulation 1: Multi-language API modifications (Spring Boot, FastAPI, Go, 
 });
 
 test('Simulation 2: CI Workflows & GitHooks are routine L1 Tooling (Single PR, no Spec-first blocking)', () => {
-  // 1. CI workflow file modification
+  // 1. CI workflow file modification (explicit supervised mode)
   const ciRec = assess({
     stage: 'impl',
     changeId: 'update-ci',
     changedFiles: ['.github/workflows/ci.yml', '.githooks/pre-commit'],
+    mode: 'supervised',
     persist: false
   });
   assert.equal(ciRec.risk.level, 'L1');
@@ -268,11 +269,12 @@ test('Simulation 6: In-Place Escalation after apply maintains single PR, revokes
 });
 
 test('Simulation 7: AI Semantic Classifier classifies test changes as L0 with zero friction', () => {
-  // Pure test requirement
+  // Pure test requirement (explicit supervised mode)
   const a1 = assess({
     stage: 'new',
     changeId: 'unit-tests',
     requirement: 'add unit test suite for payment calculation',
+    mode: 'supervised',
     persist: false
   });
   assert.equal(a1.risk.level, 'L0');
@@ -338,11 +340,12 @@ test('Simulation 9: Hidden --level option from CLI help', () => {
 });
 
 test('Simulation 10: PR Comment renders high-visibility Level and Action highlight banners', () => {
-  // L1 supervised change (default)
+  // L1 supervised change (explicit supervised mode)
   const l1Rec = assess({
     stage: 'new',
     changeId: 'helper-refactor',
     requirement: 'refactor internal math helper',
+    mode: 'supervised',
     persist: false
   });
   const l1Comment = renderPRComment(l1Rec, { language: 'zh-CN' });
