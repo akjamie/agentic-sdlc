@@ -64,6 +64,75 @@ APPROVE
   }
 }
 
+/**
+ * Approve is a target-branch governance action. Refresh the remote target,
+ * switch clean checkouts to it, and fast-forward it so merged Spec PR evidence
+ * is never missed because the local remote-tracking ref is stale.
+ */
+export function syncTargetBranchForApprove(repoRoot, branch, opts = {}, requirePaths = []) {
+  const base = String(branch || resolveDefaultBranch(repoRoot)).replace(/^origin\//, '');
+  const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+  if (remoteUrl && opts.fetch !== false) {
+    git(['fetch', '--quiet', '--no-tags', 'origin', base], repoRoot, { allowFail: true });
+  }
+  const hasOriginBase = git(['rev-parse', '--verify', `origin/${base}`], repoRoot, { allowFail: true }) !== null;
+  const targetRef = hasOriginBase ? `origin/${base}` : base;
+  // Do not switch branches if the target has no merged-spec evidence yet; the
+  // caller must fail closed without mutating the user's checkout.
+  if (Array.isArray(requirePaths) && requirePaths.length > 0) {
+    const mergedOnTarget = lastCommitTouching(repoRoot, targetRef, requirePaths);
+    if (!mergedOnTarget) return base;
+  }
+  const cur = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+  if (cur !== base) {
+    const dirty = (git(['status', '--porcelain', '-uall'], repoRoot, { allowFail: true }) || '').trim();
+    if (dirty) {
+      fail(`Cannot approve from branch '${cur || 'detached'}': target branch is '${base}' and working tree has uncommitted changes:\n${dirty}`, {
+        code: 'APPROVE_DIRTY_WORKTREE',
+        hint: `Commit or stash changes, then run: git checkout ${base} && git pull --ff-only && asdlc approve ...`,
+      });
+    }
+    const existsLocal = git(['rev-parse', '--verify', `refs/heads/${base}`], repoRoot, { allowFail: true }) !== null;
+    const co = existsLocal
+      ? git(['checkout', base], repoRoot, { allowFail: true })
+      : (hasOriginBase ? git(['checkout', '-b', base, '--track', `origin/${base}`], repoRoot, { allowFail: true }) : null);
+    if (co === null) {
+      fail(`Cannot switch to target branch '${base}' for approval`, {
+        code: 'APPROVE_CHECKOUT_FAILED',
+        hint: `Run \`git checkout ${base}\` manually, then re-run \`asdlc approve\`.`,
+      });
+    }
+    if (opts.verbose && !opts.json && !opts.quiet) {
+      log.info(`approve: switched to target branch '${base}' from '${cur || 'detached'}'`);
+    }
+  }
+  if (hasOriginBase) {
+    const counts = (git(['rev-list', '--left-right', '--count', `${base}...origin/${base}`], repoRoot, { allowFail: true }) || '').trim();
+    const [aheadRaw, behindRaw] = counts.split(/\s+/);
+    const ahead = Number(aheadRaw) || 0;
+    const behind = Number(behindRaw) || 0;
+    if (behind > 0 && ahead > 0) {
+      fail(`Target branch '${base}' has diverged from 'origin/${base}'`, {
+        code: 'APPROVE_TARGET_DIVERGED',
+        hint: `Reconcile '${base}' with 'origin/${base}' (e.g. git pull --rebase), then re-run \`asdlc approve\`.`,
+      });
+    }
+    if (behind > 0) {
+      const ff = git(['merge', '--ff-only', `origin/${base}`], repoRoot, { allowFail: true });
+      if (ff === null) {
+        fail(`Cannot fast-forward '${base}' to 'origin/${base}' (${behind} commit(s) behind)`, {
+          code: 'APPROVE_TARGET_SYNC_FAILED',
+          hint: `Resolve local '${base}' state, then re-run \`asdlc approve\`.`,
+        });
+      }
+      if (opts.verbose && !opts.json && !opts.quiet) {
+        log.info(`approve: fast-forwarded '${base}' to 'origin/${base}' (${behind} commit(s))`);
+      }
+    }
+  }
+  return base;
+}
+
 // DISCRIMINATOR (v6 7.1): PR type is decided by PATHS ONLY. A merge is an
 // APPROVAL only when it is a spec merge (new change dir, no source); impl/archive/
 // fast/normal merges are ignored so the flow stays distinguishable.
@@ -72,7 +141,7 @@ export function mergeChange(changeId, opts = {}) {
   if (!isGitRepo(repoRoot)) fail('not a git repository; cannot derive merge evidence');
 
   const policy = loadPolicy(repoRoot);
-  const sha = opts.sha ?? headSha(repoRoot);
+  let sha = opts.sha ?? headSha(repoRoot);
   if (!sha) fail('cannot resolve the merge commit (HEAD)');
 
   const slug = changeId ? toChangeSlug(changeId) : detectSlugFromHead(repoRoot);
@@ -125,8 +194,13 @@ export function mergeChange(changeId, opts = {}) {
     }
 
     // Track A (Dual-PR / Spec-First / unlevelled):
-    // Require physical merge evidence on target branch before stamping approval.
+    // Sync the target branch first (fetch + clean checkout + fast-forward) so
+    // approval never fails because origin/<target> is stale after a PR merge.
     const trackALocked = [`openspec/changes/${slug}/proposal.md`, `openspec/changes/${slug}/specs`];
+    syncTargetBranchForApprove(repoRoot, branch, opts, trackALocked);
+    sha = opts.sha ?? headSha(repoRoot);
+
+    // Require physical merge evidence on target branch before stamping approval.
     const mergedSha = lastCommitTouching(repoRoot, branch, trackALocked);
     if (!mergedSha) {
       fail(`cannot approve '${slug}': no commit touching ${trackALocked.join(' or ')} is merged into ${branch}. Spec PR must be approved and merged before running asdlc approve.`, {

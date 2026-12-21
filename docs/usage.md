@@ -66,6 +66,7 @@ This one command:
 - `/asdlc-new` — Stage 1/2: Grounding, high-signal grilling interview, settle clarifications, author specs.
 - `/asdlc-lint` — Stage 3: Deterministic BDD & AC quality checks (R0–R8).
 - `/asdlc-pr` — Stage 3.5: Automated Spec/Impl PR generation with governance labels.
+- `/asdlc-fix` — Fix PR review comments on any Spec or Implementation PR (auto-detected).
 - `/asdlc-approve` — Stage 4: Git-anchored `specSha` lock & transition to `READY_FOR_IMPL`.
 - `/asdlc-apply` — Stage 5: Guarded task-level TDD implementation loop.
 - `/asdlc-test` — Stage 5.5: Execute AC test runners mapped to requirements.
@@ -132,11 +133,27 @@ asdlc approve TECH-1234
 
 ```bash
 asdlc apply TECH-1234
-# or triage review comments & threads from an open GitHub PR:
-asdlc apply TECH-1234 --from-pr #42
+# or fix review comments on any open Spec or Implementation PR:
+asdlc fix 42
 ```
 
 The applicable governance path checks spec approval before implementation. In an IDE workflow, the installed `/asdlc-apply` skill guides task-level TDD and convergence. When a local DAG plan is available, `asdlc apply` can run it with the configured `guided` or `goal` runner mode; see the [DAG runner guide](v2-dag-runner.md).
+
+### 4.5 Fix PR review comments — `asdlc fix <PR>`
+
+One command for both Spec PRs and Implementation PRs; the PR type and change ID are auto-detected from PR labels/title/branch and `.openspec.yaml`:
+
+```bash
+asdlc fix 57                 # auto-detect Spec vs Impl PR and change ID
+asdlc fix 57 --dry-run       # triage only, no writes
+asdlc fix 57 --json          # machine-readable triage JSON
+asdlc fix 57 --change <ID>   # explicit change override (rarely needed)
+```
+
+- **Spec PR**: amends `openspec/changes/<ID>/`, runs `asdlc lint <ID>`, commits, and pushes (standalone terminal auto-fixes; agent/JSON contexts print findings).
+- **Implementation PR**: runs 4-way triage; in `goal` mode a standalone terminal fixes, verifies, pushes, and resolves threads; agent/JSON contexts stay triage-only.
+- **Merged/closed PRs are refused**: a merged Spec PR points to `asdlc approve <ID>`, a merged Implementation PR points to `asdlc archive <ID>`.
+- Legacy forms remain supported and keep advanced controls (`--fix`/`--no-fix`, `--resolve-thread`, `--harness`, `--model`, `--runner-mode`, `--type`): `asdlc new <ID> --from-pr <PR>` (spec) and `asdlc apply <ID> --from-pr <PR>` (impl).
 
 ### 5. Acceptance Tests — `asdlc test <ID>`
 

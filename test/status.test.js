@@ -125,3 +125,25 @@ test('asdlc status <changeId>: shows single change lifecycle and supports --json
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('asdlc status <changeId>: prints recorded PR and exact review-fix command', () => {
+  const repo = setupTestRepo();
+  try {
+    const cdir = path.join(repo, 'openspec', 'changes', 'pr-hint');
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'level: "L2"\nstatus: "ready_for_impl"\nprUrl: "https://github.com/org/repo/pull/57"\nlastPrType: "impl"\n');
+    fs.writeFileSync(path.join(cdir, 'explore.md'), '# Explore\n');
+
+    const out = execFileSync(process.execPath, [bin, 'status', 'pr-hint', '--repo-root', repo], { encoding: 'utf8' });
+    assert.match(out, /PR: https:\/\/github\.com\/org\/repo\/pull\/57 \(impl\)/);
+    assert.match(out, /review feedback: asdlc fix 57/);
+
+    const jsonOut = execFileSync(process.execPath, [bin, 'status', 'pr-hint', '--repo-root', repo, '--json'], { encoding: 'utf8' });
+    const json = JSON.parse(jsonOut);
+    assert.equal(json.pr.number, 57);
+    assert.equal(json.pr.type, 'impl');
+    assert.equal(json.pr.fixCommand, 'asdlc fix 57');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

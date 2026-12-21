@@ -9,10 +9,10 @@ export const GLOBAL_CONFIG_DIR = path.join(os.homedir(), '.asdlc');
 export const GLOBAL_CONFIG_FILE = path.join(GLOBAL_CONFIG_DIR, 'config.yaml');
 
 export const VALID_WORKFLOW_MODES = ['supervised', 'spec-first', 'auto'];
-export const DEFAULT_WORKFLOW_MODE = 'supervised';
+export const DEFAULT_WORKFLOW_MODE = 'auto';
 
 export const VALID_RUNNER_MODES = ['goal', 'guided'];
-export const DEFAULT_RUNNER_MODE = 'guided';
+export const DEFAULT_RUNNER_MODE = 'goal';
 export const VALID_HARNESSES = ['agy', 'claude', 'codex', 'opencode'];
 export const DEFAULT_HARNESS = 'opencode';
 

@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { exists, readText, writeText } from '../lib/fs.js';
 import { changeDir } from '../lib/paths.js';
 import { requireRepo, toChangeSlug } from '../lib/cliutil.js';
-import { git, isGitRepo, changeOnRef, lastCommitTouching, safeCommit, resolveDefaultBranch } from '../lib/git.js';
+import { git, gitPush, isGitRepo, changeOnRef, lastCommitTouching, safeCommit, resolveDefaultBranch } from '../lib/git.js';
 import { loadPolicy, matchesAny } from '../lib/policy.js';
 import { runLint } from './lint.js';
 import { runVerify } from './verify.js';
@@ -13,7 +13,8 @@ import { log } from '../lib/log.js';
 import { assess, renderLabels, renderPRComment } from '../assess/index.js';
 import { readEffectiveLevel, resolveTopology } from '../lib/level.js';
 import { resolveLanguage } from '../lib/i18n.js';
-import { resolveGitOrg } from '../lib/config.js';
+import { resolveGitOrg, resolveRunnerMode } from '../lib/config.js';
+import { printGateReport } from '../lib/tui.js';
 
 const SAFE_ENV_TEMPLATE_RE = /(^|\/)\.env\.(example|sample|template|defaults|schema)$/i;
 const SENSITIVE_OR_DUMP_PATTERNS = [
@@ -210,12 +211,17 @@ export function ensureOriginRemote(repoRoot, { targetBranch = 'main', cliOrg = n
   try {
     execFn('gh', ['repo', 'create', targetSlug, '--private', '--source=.', '--remote=origin'], {
       cwd: repoRoot,
-      stdio: 'inherit',
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
     const base = String(targetBranch || 'main').replace(/^origin\//, '');
     const hasBase = git(['rev-parse', '--verify', base], repoRoot, { allowFail: true }) !== null;
     if (hasBase) {
-      execFn('git', ['push', '-u', 'origin', base], { cwd: repoRoot, stdio: 'inherit' });
+      execFn('git', ['push', '-u', 'origin', base], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
     }
     const createdUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
     if (createdUrl) {
@@ -225,6 +231,60 @@ export function ensureOriginRemote(repoRoot, { targetBranch = 'main', cliOrg = n
   } catch (err) {
     log.warn(`auto-create remote repo '${targetSlug}' skipped: ${err?.message || err}`);
     return { created: false, remoteUrl: null, targetSlug, error: err?.message || String(err) };
+  }
+}
+
+function parsePrNumber(prUrl) {
+  const m = String(prUrl || '').match(/\/(?:pull|merge_requests)\/(\d+)(?:$|[/?#])/);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * Pure auto-merge eligibility matrix. Only auto + goal + L0/L1 with AI-only
+ * approval and no escalation may auto-merge. All other modes are untouched.
+ */
+export function decideAutoMerge({
+  assessment,
+  workflowMode,
+  runnerMode,
+  isSpec = false,
+  prCreated = false,
+  prUrl = null,
+  escalatedInImpl = false,
+  autoMerge = undefined,
+} = {}) {
+  if (autoMerge === false) return { eligible: false, reason: 'disabled_by_flag' };
+  if (isSpec) return { eligible: false, reason: 'spec_pr' };
+  if (!prCreated || !prUrl) return { eligible: false, reason: 'pr_not_created' };
+  if (workflowMode !== 'auto') return { eligible: false, reason: `workflow_${workflowMode || 'unknown'}` };
+  if (runnerMode !== 'goal') return { eligible: false, reason: `runner_${runnerMode || 'unknown'}` };
+  if (escalatedInImpl) return { eligible: false, reason: 'escalated_in_impl' };
+  if ((assessment?.reason_codes || []).includes('ESCALATED_IN_IMPL')) {
+    return { eligible: false, reason: 'escalated_in_impl' };
+  }
+  const gov = assessment?.governance || {};
+  if (gov.auto_approval !== 'enabled') return { eligible: false, reason: 'auto_approval_disabled' };
+  if (gov.implementation_review !== 'ai') return { eligible: false, reason: 'human_review_required' };
+  const level = assessment?.risk?.level || null;
+  if (level !== 'L0' && level !== 'L1') return { eligible: false, reason: `risk_${level || 'unknown'}` };
+  if (assessment?.risk?.confidence === 'low') return { eligible: false, reason: 'low_confidence' };
+  return { eligible: true, reason: 'eligible' };
+}
+
+function enableGitHubAutoMerge(repoRoot, prUrl, method = 'merge') {
+  const prNum = parsePrNumber(prUrl);
+  if (!prNum) return { enabled: false, error: 'PR number not found in URL' };
+  const mergeFlag = method === 'squash' ? '--squash' : method === 'rebase' ? '--rebase' : '--merge';
+  try {
+    execFileSync('gh', ['pr', 'merge', String(prNum), '--auto', mergeFlag], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { enabled: true, prNumber: prNum };
+  } catch (err) {
+    const detail = String(err?.stderr || err?.stdout || err?.message || '').trim().slice(0, 300);
+    return { enabled: false, prNumber: prNum, error: detail || 'gh pr merge --auto failed' };
   }
 }
 
@@ -325,16 +385,32 @@ export async function createPR(changeId, targetBranch, opts = {}) {
   const diffFiles = (git(['diff', '--name-only', `${targetBranch}...HEAD`], repoRoot, { allowFail: true }) ?? '')
     .split(/\r?\n/).filter(Boolean);
 
-  // 2. Pre-flight self-check (evaluates committed HEAD vs targetBranch)
+  // 2. Pre-flight self-check (evaluates committed HEAD vs targetBranch).
+  // Gate output stays inside the PR TUI: one concise line on success; compact
+  // failed-check report on failure; --verbose expands the full check list.
   if (isSpec) {
     log.step(`running spec lint pre-flight for ${slug}...`);
-    const lintExit = runLint(slug, { repoRoot, json: true, allowOpenClarifications: isDraftSpec });
+    const lintResults = [];
+    const lintExit = runLint(slug, {
+      repoRoot,
+      json: true,
+      quiet: true,
+      allowOpenClarifications: isDraftSpec,
+      outResults: lintResults,
+    });
     if (lintExit !== 0) {
+      if (lintResults.length > 0) {
+        printGateReport({ title: 'lint', results: lintResults, verbose: Boolean(opts.verbose) });
+      }
       fail(`spec lint failed; fix all blocking findings before opening the Spec PR (run \`asdlc lint ${slug}\`)`);
     }
-    log.ok(isDraftSpec ? 'spec lint passed (draft mode: [OPEN] questions deferred to PR)' : 'spec lint passed (0 blockers)');
+    if (opts.verbose && lintResults.length > 0) {
+      printGateReport({ title: 'lint', results: lintResults, verbose: true });
+    }
+    log.ok(isDraftSpec ? 'spec lint pre-flight passed (draft mode: [OPEN] questions deferred to PR)' : 'spec lint pre-flight passed');
   } else {
     log.step(`running implementation verify pre-flight for ${slug}...`);
+    const verifyResults = [];
     const verifyExit = runVerify(slug, {
       repoRoot,
       base: targetBranch,
@@ -342,11 +418,20 @@ export async function createPR(changeId, targetBranch, opts = {}) {
       openingPr: true,
       mode: resolvedMode,
       ...opts,
+      json: true,
+      quiet: true,
+      outResults: verifyResults,
     });
     if (verifyExit !== 0) {
+      if (verifyResults.length > 0) {
+        printGateReport({ title: 'verify', results: verifyResults, verbose: Boolean(opts.verbose) });
+      }
       fail(`implementation verification failed; all verification gates must pass before opening the Implementation PR (run \`asdlc verify ${slug}\`)`);
     }
-    log.ok('implementation verify passed (all verification gates passed)');
+    if (opts.verbose && verifyResults.length > 0) {
+      printGateReport({ title: 'verify', results: verifyResults, verbose: true });
+    }
+    log.ok('implementation verify pre-flight passed');
   }
 
   // 3. Extract Title and Description from proposal.md
@@ -376,18 +461,20 @@ export async function createPR(changeId, targetBranch, opts = {}) {
   if (remoteUrl) {
     log.step(`pushing branch '${currentBranch}' to origin...`);
     const pushArgs = ['-c', 'http.postBuffer=524288000', 'push', '-u', 'origin', currentBranch];
-    try {
-      execFileSync('git', pushArgs, { cwd: repoRoot, stdio: 'inherit' });
-      log.ok(`pushed branch '${currentBranch}' to origin`);
-    } catch (firstErr) {
-      log.warn(`git push failed (${firstErr.message}); retrying once...`);
-      try {
-        execFileSync('git', pushArgs, { cwd: repoRoot, stdio: 'inherit' });
-        log.ok(`pushed branch '${currentBranch}' to origin`);
-      } catch (err) {
-        fail(`git push to origin failed: ${err.message}`);
+    let push = gitPush(pushArgs, repoRoot);
+    if (!push.ok) {
+      log.warn(`git push failed (${push.detail}); retrying once...`);
+      push = gitPush(pushArgs, repoRoot);
+    }
+    if (!push.ok) {
+      fail(`git push to origin failed: ${push.detail}`);
+    }
+    if (opts.verbose && !opts.quiet && !opts.json && push.output) {
+      for (const line of push.output.split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean)) {
+        log.info(`  ${line}`);
       }
     }
+    log.ok(`pushed branch '${currentBranch}' to origin`);
   } else {
     log.warn('git push skipped: no origin remote configured');
   }
@@ -647,6 +734,10 @@ ${proposalText}
 
   if (prCreated && prUrl) {
     log.ok(`${prTypeName} automatically created: ${prUrl}`);
+    const prNumForHint = parsePrNumber(prUrl);
+    if (prNumForHint && !opts.json && !opts.quiet) {
+      log.info(`  review feedback: asdlc fix ${prNumForHint}`);
+    }
   } else {
     log.info('');
     log.ok(`Branch '${currentBranch}' pushed and ready for ${prTypeName}.`);
@@ -666,9 +757,12 @@ ${proposalText}
     }
   }
 
-  // Persist targetBranch and prUrl to .openspec.yaml for full traceability
+  // Persist targetBranch/prUrl to .openspec.yaml for full traceability, then
+  // commit (and push when a remote exists) so `asdlc pr` never leaves the
+  // caller's checkout dirty with metadata noise.
   if (exists(metaPath)) {
-    let metaTextUpdated = readText(metaPath);
+    const originalMeta = readText(metaPath);
+    let metaTextUpdated = originalMeta;
     const upsertKey = (text, key, val) => {
       const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
       return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
@@ -676,10 +770,73 @@ ${proposalText}
     metaTextUpdated = upsertKey(metaTextUpdated, 'targetBranch', targetBranch);
     metaTextUpdated = upsertKey(metaTextUpdated, 'lastPrType', prType);
     if (prUrl) metaTextUpdated = upsertKey(metaTextUpdated, 'prUrl', prUrl);
-    writeText(metaPath, metaTextUpdated);
+    if (metaTextUpdated !== originalMeta) {
+      writeText(metaPath, metaTextUpdated);
+      if (!opts.dryRun) {
+        try {
+          git(['add', '--', `openspec/changes/${slug}/.openspec.yaml`], repoRoot, { allowFail: true });
+          const stagedMeta = git(['diff', '--cached', '--name-only', '--', `openspec/changes/${slug}/.openspec.yaml`], repoRoot, { allowFail: true });
+          if (stagedMeta && stagedMeta.trim()) {
+            safeCommit(repoRoot, `chore(${slug}): record PR metadata`);
+            if (remoteUrl) {
+              try {
+                execFileSync('git', ['push', 'origin', currentBranch], { cwd: repoRoot, stdio: 'ignore' });
+              } catch (pushErr) {
+                log.warn(`PR metadata commit is local but push failed: ${pushErr.message}`);
+              }
+            }
+          }
+        } catch (metaErr) {
+          log.warn(`could not commit PR metadata: ${metaErr.message}`);
+        }
+      }
+    }
   }
 
-  return { slug, type: prType, title, targetBranch, prUrl, labels: [labelPrefix, secondaryLabel] };
+  // Auto-merge gate: only auto + goal + L0/L1 with AI-only approval may enable
+  // GitHub auto-merge. Every other mode/combination is left untouched.
+  const metaTextForMerge = exists(metaPath) ? readText(metaPath) : '';
+  const metaRunnerMatch = metaTextForMerge.match(/^\s*runnerMode:\s*['"]?([^\s'"]+)['"]?\s*$/m);
+  const escalatedInImpl = /^\s*escalatedInImpl:\s*['"]?true['"]?\s*$/mi.test(metaTextForMerge)
+    || (assessment.reason_codes || []).includes('ESCALATED_IN_IMPL');
+  const runnerMode = opts.runnerMode
+    || (metaRunnerMatch ? metaRunnerMatch[1] : null)
+    || resolveRunnerMode({
+      repoRoot,
+      baseRef: targetBranch,
+      riskLevel: assessment.risk?.level || null,
+      confidence: assessment.risk?.confidence || null,
+      mandatoryHumanReview: assessment.governance?.implementation_review === 'ai+human',
+    });
+  const autoMergeDecision = decideAutoMerge({
+    assessment,
+    workflowMode: resolvedMode,
+    runnerMode,
+    isSpec,
+    prCreated,
+    prUrl,
+    escalatedInImpl,
+    autoMerge: opts.autoMerge,
+  });
+  let autoMerge = { ...autoMergeDecision, enabled: false };
+  if (autoMergeDecision.eligible) {
+    if (remoteInfo?.isGitHub) {
+      const res = enableGitHubAutoMerge(repoRoot, prUrl, opts.mergeMethod || 'merge');
+      autoMerge = { ...autoMergeDecision, ...res };
+      if (res.enabled) {
+        log.ok(`PR #${res.prNumber} auto-merge enabled (auto + goal + ${assessment.risk?.level || 'L0/L1'}).`);
+      } else {
+        log.warn(`PR #${prUrl} auto-merge not enabled: ${res.error}`);
+      }
+    } else {
+      autoMerge = { ...autoMergeDecision, enabled: false, reason: 'platform_unsupported' };
+      log.info(`Auto-merge skipped: platform '${remoteInfo?.isGitHub ? 'github' : 'non-github'}' is not supported by this gate.`);
+    }
+  } else if (resolvedMode === 'auto' && runnerMode !== 'goal') {
+    log.info(`Auto-merge skipped: runner mode is '${runnerMode}' (guided keeps human merge).`);
+  }
+
+  return { slug, type: prType, title, targetBranch, prUrl, labels: [labelPrefix, secondaryLabel], autoMerge };
 }
 
 // Backwards-compatible export
@@ -695,13 +852,20 @@ export function register(program) {
   program
     .command('pr <changeId> [targetBranch]')
     .description('automatically open a Spec or Implementation PR: auto-detects stage, pre-flight checks, pushes branch, and attaches labels for CI AI review')
-    .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--mode <mode>', 'workflow mode: auto (default) | supervised | spec-first')
+    .option('--target-branch <branch>', 'PR target branch (merge target; overrides positional target)')
+    .option('--runner-mode <mode>', 'runner mode context for auto-merge eligibility (guided | goal)')
+    .option('--auto-merge', 'enable auto-merge when governance matrix allows (auto + goal + L0/L1)')
+    .option('--no-auto-merge', 'disable auto-merge even when eligible')
+    .option('--merge-method <method>', 'auto-merge method: merge (default) | squash | rebase', 'merge')
     .option('--lang <lang>', 'PR summary language: en (default) | zh-CN')
     .option('--draft', 'open a Draft Spec PR (asdlc:needs-grill) when clarifications.md still has [OPEN] items')
     .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')
+    .option('--verbose', 'expand pre-flight gates and push transport details')
+    .option('--quiet', 'suppress verbose detail output')
     .option('--repo-root <path>')
     .action(async (changeId, targetBranch, opts) => {
-      await createPR(changeId, targetBranch, opts);
+      await createPR(changeId, opts.targetBranch || targetBranch, opts);
     });
 }
 

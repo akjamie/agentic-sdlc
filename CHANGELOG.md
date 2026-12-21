@@ -2,6 +2,165 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.6.1] - 2026-12-20 — Slim `asdlc fix` Parameter Surface
+
+### Changed
+- **Lean `asdlc fix` surface**: visible options are now only `--dry-run`, `--json`, `--change <ID>`, and `--verbose`. Advanced escape hatches (`--type`, `--fix`/`--no-fix`, `--resolve-thread`/`--commit`/`--reply`/`--dispute`, `--harness`, `--model`, `--runner-mode`, `--agent`, `--repo-root`) remain accepted but hidden from help; `--no-fix` now behaves as an alias of `--dry-run`. Legacy `new/apply --from-pr` commands keep their full flag set.
+- Documentation and `/asdlc-fix` skill/command updated to the minimal command surface.
+
+## [2.6.0] - 2026-12-20 — Unified `asdlc fix <PR>` for Spec & Impl Review Comments
+
+### Added
+- **`asdlc fix <PR>` — one command for PR review feedback**: accepts `57`, `#57`, or a PR/MR URL; auto-detects Spec vs Implementation PR (labels -> title -> branch -> `.openspec.yaml` -> change state) and resolves the change ID (`.openspec.yaml` `prUrl` -> PR head branch `spec/`, `impl/`, `asdlc/int/<slug>/run-*` -> PR title `spec(<slug>)`/`impl(<slug>)`).
+  - Spec PR -> spec auto-fix flow (`syncSpecFromPr`): standalone terminals amend spec artifacts, lint, commit, push; agent/JSON contexts stay triage-only.
+  - Implementation PR -> impl review-fix flow (`executeApply --from-pr`): goal-mode standalone fix/verify/push/thread-resolve; agent/JSON contexts stay triage-only.
+  - Explicit overrides: `--change <ID>`, `--type spec|impl`, `--dry-run`, `--json`, `--no-fix`, `--fix`, `--resolve-thread`, `--reply`, `--dispute`, `--harness`, `--model`, `--runner-mode`, `--verbose`, `--quiet`.
+  - Merged PRs are refused with stage-aware next steps: merged Spec PR -> `asdlc approve <ID>`; merged Impl PR -> `asdlc archive <ID>`; closed unmerged PRs -> `PR_CLOSED`.
+  - Legacy `asdlc new <ID> --from-pr <PR>` and `asdlc apply <ID> --from-pr <PR>` remain fully supported.
+- **Forge metadata**: GitHub/GitLab adapters now expose PR `title`, `labels`, and `url` in `fetchThreads` for auto-detection.
+- **Discoverability**: `asdlc pr` prints `review feedback: asdlc fix <N>` after creating a PR; `asdlc status <ID>` prints recorded PR URL/type and the exact `asdlc fix <N>` command (human and `--json`); `asdlc --help` lists `asdlc fix <PR>`.
+- **IDE assets**: new `/asdlc-fix` slash command and `asdlc-fix` skill (bundled assets + `.agents` copy) route agents to the unified command.
+- **`--fix` / `--no-fix` on `asdlc apply --from-pr`** for explicit override of the impl review-fix loop.
+
+### Changed
+- Error hints across spec/impl review-fix flows now point to `asdlc fix <PR>`.
+- Documentation updated (`README.md`, `docs/usage.md`, `docs/operating-model.md`, `docs/v2-dag-runner.md`).
+
+## [2.5.2] - 2026-12-20 — Quiet Git Push in TUI
+
+### Fixed
+- **No raw `git push` dump in TUI**: `asdlc pr` and the `asdlc go` auto-PR / PR-fix flows now capture `git push` stdio instead of inheriting it. Default output keeps only the compact TUI lines (`• pushing branch ...` → `✓ pushed branch ...`); transport progress, ref listings, and GitHub's "Create a pull request" hint no longer leak into the terminal.
+- **Compact push failures**: failed pushes surface a single-line reason (e.g. `fatal: ... does not appear to be a git repository`) with one retry, instead of a multi-line raw git error.
+- **`--verbose` expansion**: `asdlc pr --verbose` / `asdlc go --verbose` expands the captured push transport summary; `asdlc pr` now registers `--verbose` and `--quiet`.
+- `ensureOriginRemote` (`gh repo create` / initial push) also captures output to keep auto-created-remote flows TUI-clean.
+- Added regression test covering default-silent push, `--verbose` expansion, and compact failure output.
+
+## [2.5.1] - 2026-12-20 — Merged-PR Guard & Approval Target Sync
+
+### Fixed
+- **`asdlc new --from-pr` refuses merged/closed PRs**: forge adapters now expose PR `state`, `mergedAt`, `isDraft`, and `baseRefName`; `syncSpecFromPr` fails closed with `PR_ALREADY_MERGED` (hint: fetch/switch target + `asdlc approve`) or `PR_CLOSED`, without invoking the harness, committing, or pushing to a merged PR branch.
+- **`asdlc approve` syncs target branch automatically**: fetches `origin/<target>`, switches a clean checkout to the target branch, and fast-forwards stale local target to the remote merge commit before checking merged-spec evidence. Fails closed with `APPROVE_DIRTY_WORKTREE` / `APPROVE_TARGET_DIVERGED` / `APPROVE_TARGET_SYNC_FAILED`; when the spec is not merged yet it does not switch branches.
+- Added regression tests for merged-PR refusal and stale `origin/main` approval flow.
+
+## [2.5.0] - 2026-12-20 — Spec PR Review Auto-Fix & Preflight TUI Cleanup
+
+### Added
+- **`asdlc new <ID> --from-pr <PR>` now actually fixes actionable spec review findings**:
+  - Standalone terminal runs default to invoking the configured planning harness to amend only `openspec/changes/<ID>/` (`proposal.md`, `specs/**`, `design.md`, `tasks.md`, `clarifications.md`), refresh native `tasks.md`, run quiet lint preflight with bounded self-heal, commit, and push the spec branch.
+  - New flags `--fix` (force harness fix) and `--no-fix` (triage/print only).
+  - Agent-session (`--agent` / AI runtime) and `--json` modes remain read-only: they print actionable findings/structured JSON for the agent/user to amend.
+  - Fails closed on dirty worktree, wrong PR head branch, stale local HEAD, or out-of-scope edits outside the change directory.
+- **Actionable TUI triage**: prints round, actionable finding count, full-enough finding summaries, and next step instead of a single truncated comment line.
+
+### Fixed
+- **No raw lint JSON dump in preflight**: `new --from-pr` (normal and `--json`) captures lint results silently; `--json` emits exactly one machine-readable JSON object; normal output uses compact TUI lines and only expands failed gates.
+- **`apply --from-pr` verification preflight**: captures verify results silently and renders compact TUI/failure gate report instead of duplicating raw gate output.
+- **Planner lint preflight**: respects `--json`/`--quiet` when running lint after spec authoring/repair.
+
+## [2.4.0] - 2026-12-20 — Merged Auto-Archive, Review Reminders & TUI-Consistent Preflight
+
+### Changed
+- **Merged changes auto-archive by default**: `asdlc new` now auto-archives completed changes already merged into the source branch, commits the archive output, and logs the archived slugs + commit SHA. `--no-archive-merged` keeps the fail-closed `PENDING_ARCHIVE` gate; `--archive-merged` remains a compatibility alias.
+- **Unmerged ready-for-review reminder only**: open non-draft PRs (or explicitly `ready_for_review` changes) print a reminder with PR number/URL and are never archived or blocked. Draft / in-progress changes stay quiet; closed-unmerged PRs are called out for manual attention; offline state is marked `state unverified`.
+- **Status portfolio**: shows `Ready for review` reminders and `Archive pending` with auto-archive guidance; `status --json` includes `readyForReview` and `archivePending`.
+- **Preflight TUI**: `asdlc new` preflight now prints one compact TUI line by default (`✓ preflight passed · source origin/main@<sha> ...`), a structured checklist with `--verbose`, and stays silent in `--quiet`/`--json`.
+- **PR pre-flight output**: `asdlc pr` captures lint/verify results and prints one compact pre-flight line on success; failures expand compactly via the shared gate report, and `--verbose` expands all checks. No more duplicate verify report + PR summary lines.
+- **PR metadata stays clean**: `asdlc pr` commits `.openspec.yaml` metadata updates (`targetBranch`, `lastPrType`, `prUrl`) and pushes the branch when a remote exists, instead of leaving dirty metadata in the checkout.
+
+## [2.3.0] - 2026-12-20 — Auto-Merge Matrix, Goal/Auto Defaults & Truthful Mode Semantics
+
+### Added
+- **Auto-merge eligibility matrix (`src/commands/pr.js`, `test/auto-merge.test.js`)**:
+  - Only `workflow.mode=auto` + `runner.mode=goal` + L0/L1 + AI-only approval + non-escalated + non-low-confidence can enable GitHub auto-merge.
+  - `auto+guided`, `supervised+goal`, `spec-first+goal`, spec PRs, L2/L3, escalated, low-confidence, and human-review-required changes never auto-merge.
+  - When eligible, `asdlc pr` runs `gh pr merge <N> --auto --merge|--squash|--rebase` (relies on GitHub required checks/merge queue; no force merge).
+  - New flags: `asdlc pr --runner-mode`, `--auto-merge`, `--no-auto-merge`, `--merge-method`.
+- **Runner mode metadata (`src/commands/apply.js`)**: apply records effective `runnerMode` in `.openspec.yaml` so later `asdlc pr` calls preserve the auto+goal-only auto-merge boundary.
+
+### Changed
+- **Built-in defaults**: `runner.mode` now defaults to `goal`; `workflow.mode` now defaults to `auto`; `deriveGovernance()` defaults to `auto`. Explicit `guided` / `supervised` / `spec-first` modes and repo policy floors still override.
+
+## [2.2.9] - 2026-12-20 — Self-Explanatory `sourceBranch` / `targetBranch` Naming
+
+### Changed
+- **Branch terminology (`src/lib/preflight.js`, `src/commands/new.js`, `src/commands/pr.js`)**: replaced ambiguous `--base`/`base*` metadata with explicit source/target naming:
+  - `asdlc new --source-branch <ref>` (env `ASDLC_SOURCE_BRANCH`, policy `branching.source_branch`; `base_branch`/`ASDLC_BASE_BRANCH` retained as legacy fallback).
+  - `.openspec.yaml` records `sourceBranch`, `sourceRef`, `sourceSha`; PR merge target remains `targetBranch`.
+  - `asdlc pr --target-branch <branch>` added (positional `[targetBranch]` remains compatible) to explicitly specify the PR merge target.
+  - Preflight log/errors now say `source branch` (`SOURCE_BRANCH_AHEAD`, `SOURCE_BRANCH_SYNC_FAILED`).
+
+## [2.2.8] - 2026-12-20 — Explicit Base Contract & Remote-Synced Branching
+
+### Added
+- **Base branch contract (`src/lib/preflight.js`, `src/lib/git.js`, `src/commands/new.js`)**:
+  - `asdlc new --base <ref>` and repo policy `branching.base_branch` (`.sdlc/policy.yaml` / `.sdd/policy.yaml`) + `ASDLC_BASE_BRANCH`.
+  - Remote default branch resolved dynamically from `refs/remotes/origin/HEAD` instead of hardcoding `main`/`master`.
+  - New changes record `baseBranch`, `baseRef`, and `baseSha` in `.openspec.yaml`.
+  - Feature branches (`spec/<slug>`, `impl/<slug>`) are created explicitly from the resolved base branch.
+
+### Fixed
+- **Stale local base prevention**: standalone `new` preflight fetches the base from `origin` when available, fast-forwards a strictly-behind clean base, and fails closed (`BASE_BRANCH_AHEAD` / `BASE_BRANCH_SYNC_FAILED`) instead of silently branching from a stale or diverged local default branch.
+
+## [2.2.7] - 2026-12-20 — PR Comment Fix Branch/Head Safety & Protected Path Restore Guard
+
+### Fixed
+- **Wrong-branch / mid-run branch-switch corruption in `--from-pr` goal mode (`src/commands/apply.js`, forge adapters)**:
+  - Forge `fetchThreads` now returns `headRefName` and `headRefOid` (GitHub GraphQL + GitLab MR).
+  - `asdlc go <ID> --from-pr <N>` verifies the current branch matches the PR head branch and local HEAD includes the remote PR head commit before invoking the fixer (`PR_FIX_WRONG_BRANCH` / `PR_FIX_HEAD_MISMATCH`).
+  - After the fixer runs, asdlc verifies the branch did not change and HEAD still descends from `preFixHead` before restoring `openspec/` (`PR_FIX_BRANCH_CHANGED` / `PR_FIX_HEAD_DIVERGED`).
+- **`restoreProtectedPrFixPaths` fail-closed (`src/commands/apply.js`)**: rejects stale/diverged `preFixHead`, no longer swallows `git rm`/`git checkout` failures, and verifies `openspec/` matches the pre-fix baseline with no leftover untracked files before continuing. Prevents accidental commits deleting active `openspec/changes/<id>` or staging archive output during PR comment fixes.
+
+## [2.2.6] - 2026-12-20 — Truthful Status for Isolated Implementation & PR Pending
+
+### Fixed
+- **`asdlc status <ID>` (`src/commands/status.js`)**: now explicitly prints the implementation integration branch when it differs from the current checkout, review verdict/head SHA, and `PR: pending` when auto-PR/verify has not completed. `status --json` includes `dag.phase` and `dag.review`. This prevents the misleading "Ready to Verify" view when code lives in an isolated integration worktree rather than the current branch.
+
+## [2.2.5] - 2026-12-20 — Archive Debt Gate, Archive Commit & Graph Ordering
+
+### Added
+- **Archive gate before `new` (`src/commands/new.js`, `src/commands/archive.js`)**: `asdlc new` now detects merged, task-complete changes still active on the base branch. Interactive terminals prompt to archive and commit (default `Y`); declining or non-interactive runs fail with `PENDING_ARCHIVE`; `--archive-merged` explicitly archives automatically. Unmerged/open PR changes stay active and are never auto-archived.
+- **Pending archive visibility (`src/commands/status.js`)**: `asdlc status` warns when merged changes are pending archive.
+- **`--archive-merged` option** on `asdlc new`.
+
+### Fixed
+- **Archive output is committed by default (`src/commands/archive.js`)**: `archive <ID>` and `archive --merged` create a `chore(asdlc): archive ...` commit; `--no-commit` remains available for debugging. Single-change archive requires merge completion on the resolved target branch (`ARCHIVE_NOT_MERGED` otherwise); `--merged` defaults to the resolved base branch instead of `HEAD`.
+- **Graph freshness after archive commit**: Graphify refresh runs after the archive commit so `graphify-out/.asdlc_ref` binds to the new HEAD.
+
+## [2.2.4] - 2026-12-20 — Auto-PR Verify Evidence Copy Fix
+
+### Fixed
+- **Auto-PR isolated workspace (`src/commands/apply.js`)**: `prepareAutoPrWorkspace` now copies compiled `.sdd/changes/<slug>/tasks.yaml` alongside the ledger into the temporary PR worktree. Previously `asdlc verify` in goal-mode auto-PR failed `evidence-binding` with `runner-events.jsonl exists but tasks.yaml is missing`.
+
+## [2.2.3] - 2026-12-20 — Dirty-Worktree Metadata Path Parsing Fix
+
+### Fixed
+- **Preflight status parsing (`src/lib/preflight.js`)**: `listWorktreeChanges` now reads raw `git status --porcelain` output instead of the trimmed `git()` helper, preserving the leading status column on the first line. This fixes corrupted paths like `penspec/...` and ensures generated change metadata paths are correctly ignored by `asdlc go/apply` preflight.
+
+## [2.2.2] - 2026-12-20 — Strict TDD Test-Edit Ordering Guidance
+
+### Fixed
+- **Task TDD prompt (`src/run/harness.js`)**: explicitly requires all test changes—including updates to existing tests/fixtures affected by a behavior change—to be included in the RED commit before GREEN, with no test-file commit after GREEN. This prevents `green_modified_test_files` retry loops caused by trailing test-fixture alignment commits.
+
+## [2.2.1] - 2026-12-20 — Issue-derived Change Slug Fix
+
+### Fixed
+- **Meaningless placeholder change IDs (`src/commands/new.js`, `src/lib/cliutil.js`)**: Deferred intake placeholders (`External Issue Reference: ...`) are no longer used as issue titles or content for slug derivation. When explicit deferred intake is allowed (IDE/agent mode), the slug now uses the stable issue reference (e.g. `issue-6`) instead of values like `external-issue-reference-6` or `bundled-fallback`. Strict standalone intake still fails fast with `INTAKE_FETCH_FAILED`.
+
+## [2.2.0] - 2026-12-20 — Workflow Safety, State Contracts & Truthful TUI
+
+### Added
+- **Execution preflight and strict issue intake (`src/lib/preflight.js`, `src/lib/intake.js`, `src/commands/new.js`, #107)**: standalone `asdlc new` now validates repository state and base branch before scaffolding; bare issue references are resolved against the repository `origin` remote; unresolved intake fallbacks are rejected by default with an explicit `--allow-deferred-intake` override.
+- **Resumable isolated auto-PR (`src/commands/apply.js`, #107)**: auto-PR and verification run in an isolated temporary worktree without mutating the user checkout, preserve completed tasks/review state on failure, and expose structured `AUTO_PR_*` recovery errors.
+- **State contracts and deterministic recovery (`src/lib/contracts.js`, `src/lib/policy.js`, `src/run/ledger.js`, `src/commands/doctor.js`, #108)**: schema validation for metadata, policy, intake, review credentials, and change state; fail-closed `POLICY_INVALID`; ledger schema validation and `phase.recorded` checkpoints; `asdlc doctor [changeId]` / `--change` diagnostics with `--fix` for deterministic `tasks.md` drift repair; stale review credential detection.
+- **Truthful TUI and runtime telemetry (`src/lib/tui.js`, `src/run/harness.js`, `src/run/runner.js`, #109)**: event-derived current phase/step/tool progress, compact status without stale pending counts, pause phase/reason summary, streamed harness `step_start`/`tool_use`/`step_finish` progress, and merged `harnessStats` including steps, tools, `stepMs`, and `testMs`.
+- **Harness runtime hardening**: stall heartbeat/watchdog with retryable `HARNESS_STALLED` classification, `opencode --standalone` session isolation, cumulative timeout budget/quota pause handling, and compact `--quiet` / `--verbose` output modes.
+- **Improved change slug & DAG task generation**: issue titles/content derive meaningful English slugs; task generation, scope inference, and concurrency scheduling improvements.
+
+### Fixed
+- **Review and PR reliability**: ignore `APPROVE` summaries during PR comment fixes, guard protected paths, sync change metadata before independent review, parse fenced verdict blocks, pass complete review feedback to fix rounds, and raise git diff buffer limits for large diffs.
+- **Integration and task recovery**: avoid duplicate per-task integration tests, preserve integration failure context/logs, prevent reverting pre-existing base commits on no-op merges, bind baseline test command hashes, and block artifact staging.
+- **Planner robustness**: bound idle stalls, retry transient harness stalls with a fresh session, stop killing long reasoning steps, and clean up child processes on interruption.
+
 ## [2.1.0] - 2026-12-18 — Goal Mode Convergence & Recovery
 
 ### Added

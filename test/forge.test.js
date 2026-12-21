@@ -210,3 +210,66 @@ test('B1 GitLabAdapter: resolves nested group URLs, maps MR discussions, and pas
   const ghPlan = buildThreadResolutionPlan(ghTriage.actionableThreads[0], { commitSha: 'abc1234', summary: 'fix null' });
   assert.deepEqual(glPlan, ghPlan);
 });
+
+test('ForgeAdapter: exposes PR title, labels, and url for unified fix auto-detection', async () => {
+  const gh = createForgeAdapter({
+    platform: 'github',
+    exec: (_cmd, args) => {
+      if (args.includes('graphql')) {
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewDecision: null,
+                  state: 'OPEN',
+                  isDraft: false,
+                  baseRefName: 'main',
+                  headRefName: 'spec/feat-refund',
+                  headRefOid: 'abc',
+                  title: 'spec(feat-refund): Refund',
+                  url: 'https://github.com/o/r/pull/57',
+                  labels: { nodes: [{ name: 'asdlc:spec-review' }, { name: 'spec' }] },
+                  reviewThreads: { nodes: [] },
+                },
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      return { status: 0, stdout: JSON.stringify({ comments: [], reviews: [] }), stderr: '' };
+    },
+  });
+  const ghRes = await gh.fetchThreads({ pr: 57 });
+  assert.equal(ghRes.title, 'spec(feat-refund): Refund');
+  assert.equal(ghRes.url, 'https://github.com/o/r/pull/57');
+  assert.deepEqual(ghRes.labels, ['asdlc:spec-review', 'spec']);
+
+  const gl = createForgeAdapter({
+    platform: 'gitlab',
+    remoteUrl: 'https://gitlab.example.com/g/p.git',
+    exec: (_cmd, args) => {
+      if (args[1]?.includes('/discussions')) return { status: 0, stdout: '[]', stderr: '' };
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          iid: 12,
+          state: 'opened',
+          title: 'impl(feat-refund): Refund',
+          labels: ['asdlc:impl-review', 'impl'],
+          source_branch: 'impl/feat-refund',
+          target_branch: 'main',
+          sha: 'abc',
+          web_url: 'https://gitlab.example.com/g/p/-/merge_requests/12',
+        }),
+        stderr: '',
+      };
+    },
+  });
+  const glRes = await gl.fetchThreads({ pr: 12 });
+  assert.equal(glRes.title, 'impl(feat-refund): Refund');
+  assert.deepEqual(glRes.labels, ['asdlc:impl-review', 'impl']);
+  assert.equal(glRes.url, 'https://gitlab.example.com/g/p/-/merge_requests/12');
+});

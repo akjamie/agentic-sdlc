@@ -105,9 +105,10 @@ The local DAG runner is optional. Existing IDE skill workflows continue to use t
 | `asdlc apply <ID>` | Implement through the applicable IDE or local runner workflow |
 | `asdlc verify <ID>` | Check implementation gates and required review/approval evidence |
 | `asdlc pr <ID>` | Create or update the appropriate spec or implementation PR |
+| `asdlc fix <PR>` | Address review comments on any open PR (Spec or Impl, auto-detected) |
 | `asdlc doctor` | Diagnose toolchain and repository configuration |
 
-`asdlc apply <ID> --from-pr <N>` can bring PR review feedback into the change workflow. In `goal` mode, eligible actionable comments can be fixed, verified, and pushed through the review loop.
+`asdlc fix <PR>` is the single command for PR review feedback: it auto-detects Spec vs Implementation PR and resolves the change ID from PR metadata/title/branch. In `goal` mode standalone terminals fix, verify, and push eligible comments; agent/JSON contexts stay triage-only. The legacy forms `asdlc new <ID> --from-pr <N>` (spec) and `asdlc apply <ID> --from-pr <N>` (impl) remain supported.
 
 ## Documentation
 

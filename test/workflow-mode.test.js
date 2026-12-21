@@ -14,29 +14,29 @@ import { runVerify } from '../src/commands/verify.js';
 import { statusChange } from '../src/commands/status.js';
 import { git } from '../src/lib/git.js';
 
-test('Workflow Mode: deriveGovernance default is supervised across L0-L3', () => {
-  // 1. L0 under default (supervised): Single-PR, ai+human, auto-merge disabled
+test('Workflow Mode: deriveGovernance default is auto across L0-L3', () => {
+  // 1. L0 under default (auto): Single-PR, AI-only review, auto-merge enabled
   const g0 = deriveGovernance({ level: 'L0' });
   assert.equal(g0.workflow_mode, 'single-pr');
   assert.equal(g0.spec_approval, 'not-applicable');
-  assert.equal(g0.implementation_review, 'ai+human');
-  assert.equal(g0.auto_approval, 'disabled');
+  assert.equal(g0.implementation_review, 'ai');
+  assert.equal(g0.auto_approval, 'enabled');
 
-  // 2. L1 under default (supervised): Single-PR, automatic spec, ai+human, auto-merge disabled
+  // 2. L1 under default (auto): Single-PR, automatic spec, AI-only review, auto-merge enabled
   const g1 = deriveGovernance({ level: 'L1' });
   assert.equal(g1.workflow_mode, 'single-pr');
   assert.equal(g1.spec_approval, 'automatic');
-  assert.equal(g1.implementation_review, 'ai+human');
-  assert.equal(g1.auto_approval, 'disabled');
+  assert.equal(g1.implementation_review, 'ai');
+  assert.equal(g1.auto_approval, 'enabled');
 
-  // 3. L2 under default (supervised): spec-first Dual-PR, human spec, ai+human, auto-merge disabled
+  // 3. L2 under default (auto): spec-first Dual-PR, human spec, ai+human, auto-merge disabled
   const g2 = deriveGovernance({ level: 'L2' });
   assert.equal(g2.workflow_mode, 'spec-first');
   assert.equal(g2.spec_approval, 'human');
   assert.equal(g2.implementation_review, 'ai+human');
   assert.equal(g2.auto_approval, 'disabled');
 
-  // 4. L3 under default (supervised): spec-first Dual-PR, human spec, ai+human, auto-merge disabled
+  // 4. L3 under default (auto): spec-first Dual-PR, human spec, ai+human, auto-merge disabled
   const g3 = deriveGovernance({ level: 'L3' });
   assert.equal(g3.workflow_mode, 'spec-first');
   assert.equal(g3.spec_approval, 'human');
@@ -94,9 +94,9 @@ test('Workflow Mode Invariant: single-pr or invalid strings are rejected as conf
 });
 
 test('Precedence & Monotonic Tightening: resolveWorkflowMode enforces security floor and overrides', () => {
-  // Built-in default is supervised (isolated from host ~/.asdlc/config.yaml)
+  // Built-in default is auto (isolated from host ~/.asdlc/config.yaml)
   const dflt = resolveWorkflowMode({ globalConfig: {}, customGlobalPath: path.join(os.tmpdir(), 'nonexistent-asdlc-cfg.yaml') });
-  assert.equal(dflt, 'supervised');
+  assert.equal(dflt, 'auto');
 
   // Global config fallback
   const globalOnly = resolveWorkflowMode({ globalConfig: { workflow_mode: 'auto' } });

@@ -2,8 +2,9 @@ import path from 'node:path';
 import { exists, readText, writeText, walkFiles, listDir } from '../lib/fs.js';
 import { changeDir, openspecDir, CHANGES_DIR, resolveTasksYamlPath } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, jsonOut } from '../lib/cliutil.js';
-import { lastCommitTouching, resolveDefaultBranch } from '../lib/git.js';
+import { lastCommitTouching, resolveDefaultBranch, currentBranch } from '../lib/git.js';
 import { verdictOf } from './lint.js';
+import { findMergedUnarchivedChanges, findReviewReadyChanges, formatReviewReadyReminders } from './archive.js';
 import { countUncheckedTasks } from './verify.js';
 import { parseTaskItems } from '../lib/tdd.js';
 import { log } from '../lib/log.js';
@@ -15,6 +16,27 @@ import { parseTasksYaml } from '../run/tasks-schema.js';
 import { loadLedger, deriveState, computeReadySet } from '../run/ledger.js';
 import { computePlanDrift } from '../run/plan-evolution.js';
 import { computeRunnerMetrics, renderRunnerMetricsDashboard } from '../run/metrics.js';
+
+// Extract recorded PR metadata so status always prints the exact review-fix
+// command (recognition over recall) without requiring a remote fetch.
+function readPrHint(metaText) {
+  const pick = (key) => {
+    const m = metaText.match(new RegExp(`^\\s*${key}:\\s*['"]?([^\\s'"]*)['"]?\\s*$`, 'm'));
+    return m && m[1] ? m[1] : null;
+  };
+  const url = pick('prUrl');
+  const numRaw = pick('prNumber');
+  const urlMatch = String(url || '').match(/\/(?:pull|merge_requests)\/(\d+)(?:$|[/?#])/i);
+  const number = numRaw && /^\d+$/.test(numRaw) ? Number(numRaw) : (urlMatch ? Number(urlMatch[1]) : null);
+  const type = (pick('lastPrType') || '').toLowerCase() || null;
+  if (!url && !number) return null;
+  return {
+    url,
+    number,
+    type,
+    fixCommand: number ? `asdlc fix ${number}` : null,
+  };
+}
 
 // "Where am I?" for a change - a read-only view of the 7 stages from the working
 // tree + git. Useful for humans and for an agent deciding the next command.
@@ -51,6 +73,7 @@ export function statusChange(changeId, opts = {}) {
 
   const metaPath = path.join(cdir, '.openspec.yaml');
   let metaText = exists(metaPath) ? readText(metaPath) : '';
+  const pr = readPrHint(metaText);
 
   const topology = resolveTopology({ repoRoot, slug, baseRef: branch, cliMode: opts.mode });
   const isSinglePr = topology.isSinglePr;
@@ -103,6 +126,7 @@ export function statusChange(changeId, opts = {}) {
       payload.mode = 'single-pr';
       payload.approvalTrack = 'colocated';
     }
+    if (pr) payload.pr = pr;
     const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
     if (exists(tasksYamlPath)) {
       const parsed = parseTasksYaml(readText(tasksYamlPath));
@@ -113,6 +137,8 @@ export function statusChange(changeId, opts = {}) {
           const { ready, downstreamBlocked } = computeReadySet(dagState, parsed.doc);
           payload.dag = {
             run: dagState.run,
+            phase: dagState.phase || null,
+            review: dagState.review || null,
             planHash: dagState.planHash,
             ready,
             downstreamBlocked,
@@ -140,6 +166,10 @@ export function statusChange(changeId, opts = {}) {
     const mark = ok === '~' ? '~' : (ok ? 'x' : ' ');
     log.plain(`  [${mark}] ${name}`);
   }
+  if (pr) {
+    log.plain(`PR: ${pr.url || `#${pr.number}`}${pr.type ? ` (${pr.type})` : ''}`);
+    if (pr.fixCommand) log.plain(`  review feedback: ${pr.fixCommand}`);
+  }
   const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
   if (exists(tasksYamlPath)) {
     const parsed = parseTasksYaml(readText(tasksYamlPath));
@@ -152,6 +182,20 @@ export function statusChange(changeId, opts = {}) {
           verbose: Boolean(opts.verbose),
         })) {
           log.plain(line);
+        }
+        const intBranch = dagState?.run?.integrationBranch || null;
+        const curBranch = (currentBranch(repoRoot) ?? '').trim();
+        if (intBranch) {
+          const where = curBranch && curBranch !== intBranch
+            ? `isolated integration branch (current checkout: ${curBranch || 'detached'})`
+            : 'current checkout';
+          log.plain(`Implementation: ${intBranch} — ${where}`);
+        }
+        if (dagState?.review) {
+          log.plain(`Review: ${dagState.review.verdict || 'recorded'} @ ${String(dagState.review.headSha || '').slice(0, 8) || 'unknown'}`);
+        }
+        if (dagState?.phase === 'pr_pending') {
+          log.plain('PR: pending (finish auto-PR via `asdlc go <ID> --auto-pr`, or run `asdlc pr <ID>` from the integration branch)');
         }
       } catch { /* ignore ledger read errors in human status */ }
     }
@@ -271,10 +315,22 @@ export function statusPortfolio(opts = {}) {
     return 0;
   }
 
+  const targetRef = resolveDefaultBranch(repoRoot);
+  let pendingArchive = [];
+  let readyForReview = [];
+  try {
+    pendingArchive = findMergedUnarchivedChanges(repoRoot, { targetBranch: targetRef });
+  } catch { /* advisory only */ }
+  try {
+    readyForReview = findReviewReadyChanges(repoRoot, { targetBranch: targetRef });
+  } catch { /* advisory only */ }
+
   if (opts.json) {
     jsonOut({
       total: active.length,
-      active
+      active,
+      readyForReview,
+      archivePending: pendingArchive,
     });
     return 0;
   }
@@ -293,6 +349,16 @@ export function statusPortfolio(opts = {}) {
 
   for (const a of active) {
     log.plain(`  ${pad(a.slug, colSlug)}  ${pad(a.level, colLevel)}  ${pad(a.stage, colStage)}  ${a.next}`);
+  }
+  if (readyForReview.length > 0) {
+    const reminder = formatReviewReadyReminders(readyForReview, { targetRef });
+    log.plain('');
+    for (const line of reminder.split('\n')) log.plain(line);
+  }
+  if (pendingArchive.length > 0) {
+    log.plain('');
+    log.warn(`Archive pending (${pendingArchive.length} merged, unarchived): ${pendingArchive.join(', ')}`);
+    log.plain('  These will be auto-archived on the next `asdlc new` (or run: asdlc archive --merged).');
   }
   log.plain('');
   return 0;
@@ -325,7 +391,7 @@ export function register(program) {
     .command('status [changeId]')
     .description('show where a change is in the 7 stages + the next command (or portfolio overview if omitted)')
     .option('--protected-branch <ref>', 'branch the approved spec must be merged into', 'origin/main')
-    .option('--mode <mode>', 'workflow mode: supervised (default) | spec-first | auto')
+    .option('--mode <mode>', 'workflow mode: auto (default) | supervised | spec-first')
     .option('--metrics', 'show team governance metrics & gate friction dashboard')
     .option('--days <count>', 'number of days to aggregate metrics for', '30')
     .option('--report <path>', 'export metrics report to a Markdown file')

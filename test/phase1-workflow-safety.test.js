@@ -84,6 +84,30 @@ test('Phase1 intake: bare issue refs resolve via origin remote; strict fallback 
       const changesDir = path.join(repo2, 'openspec', 'changes');
       const created = fs.existsSync(changesDir) ? fs.readdirSync(changesDir) : [];
       assert.deepEqual(created, [], 'failed intake must not scaffold a change directory');
+
+      // Explicit deferred-intake mode (used by IDE/agent sessions) must still
+      // fall back to a stable issue reference, never a placeholder-derived slug.
+      const repo3 = initRepo('asdlc-phase1-deferred-');
+      try {
+        gitExec(['remote', 'add', 'origin', 'https://github.com/acme/demo.git'], repo3);
+        const deferredSlug = newChange(null, {
+          repoRoot: repo3,
+          openspec: false,
+          fromIssue: ['99'],
+          issueFetcher: () => ({
+            provider: 'github',
+            status: 'deferred_to_skill',
+            title: null,
+            content: 'External Issue Reference: acme/demo#99\nResolved via skill tier: bundled-fallback',
+          }),
+          allowDeferredIntake: true,
+          env: {},
+        });
+        assert.equal(deferredSlug, 'issue-99');
+        assert.doesNotMatch(deferredSlug, /fallback|reference/);
+      } finally {
+        fs.rmSync(repo3, { recursive: true, force: true });
+      }
     } finally {
       fs.rmSync(repo2, { recursive: true, force: true });
     }
@@ -95,6 +119,11 @@ test('Phase1 intake: bare issue refs resolve via origin remote; strict fallback 
 test('Phase1 preflight: dirty worktree rejected; clean stale branch switches to base branch', () => {
   const repo = initRepo('asdlc-phase1-preflight-');
   try {
+    fs.writeFileSync(path.join(repo, 'README.md'), '# changed\n', 'utf8');
+    assert.throws(() => preflightStandaloneNew(repo, { env: {} }), (err) => err?.code === 'DIRTY_WORKTREE' && /README\.md/.test(err.message));
+    assert.equal(gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], repo), 'main');
+    fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n', 'utf8');
+
     fs.writeFileSync(path.join(repo, 'dirty.txt'), 'wip\n', 'utf8');
     assert.throws(() => preflightStandaloneNew(repo, { env: {} }), (err) => err?.code === 'DIRTY_WORKTREE' && /dirty\.txt/.test(err.message));
     assert.equal(gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], repo), 'main');
@@ -106,7 +135,9 @@ test('Phase1 preflight: dirty worktree rejected; clean stale branch switches to 
     gitExec(['commit', '-q', '-m', 'old work'], repo);
 
     const res = preflightStandaloneNew(repo, { env: {} });
-    assert.equal(res.baseBranch, 'main');
+    assert.equal(res.sourceBranch, 'main');
+    assert.equal(res.sourceRef, 'main');
+    assert.equal(res.sourceSha, gitExec(['rev-parse', 'main'], repo));
     assert.equal(res.switchedFrom, 'asdlc/int/old/run-1');
     assert.equal(gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], repo), 'main');
   } finally {
@@ -186,11 +217,13 @@ test('Phase1 E2E: auto-PR runs in isolated worktree from dirty user checkout and
     let seenPrRoot = null;
     let seenBranch = null;
     let seenLedger = false;
+    let seenTasksYaml = false;
     const prCreator = async (prSlug, target, prOpts) => {
       seenPrRoot = prOpts.repoRoot;
       assert.notEqual(path.resolve(seenPrRoot), path.resolve(repo));
       seenBranch = gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], seenPrRoot);
       seenLedger = fs.existsSync(path.join(seenPrRoot, '.sdd', 'changes', prSlug, 'runner-events.jsonl'));
+      seenTasksYaml = fs.existsSync(path.join(seenPrRoot, '.sdd', 'changes', prSlug, 'tasks.yaml'));
       return { slug: prSlug, type: 'impl', number: 77, url: 'https://github.com/acme/demo/pull/77' };
     };
 
@@ -206,6 +239,7 @@ test('Phase1 E2E: auto-PR runs in isolated worktree from dirty user checkout and
     assert.equal(out.exitCode, 0, JSON.stringify({ reason: out.res?.pausedReason, review: out.reviewLoopResult?.review?.verdict }));
     assert.equal(out.res.pr.number, 77);
     assert.equal(seenLedger, true);
+    assert.equal(seenTasksYaml, true, 'PR workspace must carry compiled tasks.yaml for verify evidence-binding');
     assert.match(seenBranch, /^asdlc\/int\//);
     assert.equal(fs.existsSync(seenPrRoot), false, 'temporary PR workspace must be removed');
     assert.equal(gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], repo), 'stale-branch');

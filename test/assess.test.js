@@ -124,6 +124,7 @@ test('assess: hard signal single-veto for destructive operations and security', 
     stage: 'impl',
     changeId: 'doc-test',
     changedFiles: ['docs/guide.md', 'README.md'],
+    mode: 'supervised',
     persist: false
   });
   assert.equal(r2.risk.level, 'L0');

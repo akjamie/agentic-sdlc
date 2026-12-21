@@ -225,7 +225,7 @@ test('M1 Ledger: hash-chained JSONL is fail-closed on tamper and reconciles miss
 test('M4 Config: resolveRunnerMode respects configured mode independently of governance risk/confidence', () => {
   assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L0' }), 'goal');
   assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L1', confidence: 'high' }), 'goal');
-  assert.equal(resolveRunnerMode({ riskLevel: 'L2' }), 'guided');
+  assert.equal(resolveRunnerMode({ riskLevel: 'L2' }), 'goal');
   assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L2' }), 'goal');
   assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L3' }), 'goal');
   assert.equal(resolveRunnerMode({ cliMode: 'goal', riskLevel: 'L1', confidence: 'low' }), 'goal');

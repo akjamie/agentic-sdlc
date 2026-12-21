@@ -4,6 +4,7 @@ import { register as registerInit } from './commands/init.js';
 import { register as registerNew } from './commands/new.js';
 import { register as registerLint } from './commands/lint.js';
 import { register as registerPr } from './commands/pr.js';
+import { register as registerFix } from './commands/fix.js';
 import { register as registerApprove } from './commands/approve.js';
 import { register as registerApply } from './commands/apply.js';
 import { register as registerTest } from './commands/test.js';
@@ -33,6 +34,7 @@ export function buildCli() {
   registerNew(program); //     2. start a spec (scaffold + graph refresh + explore.md)
   registerLint(program); //    3. check the spec
   registerPr(program); //      3.5 open the Spec PR automatically
+  registerFix(program); //     3.6 address review comments on any PR (auto-detects Spec vs Impl)
   registerApprove(program); // 4. record approval (after the spec PR merges or in-place)
   registerApply(program); //   5. start implementing
   registerTest(program); //    5.5 run acceptance tests mapped from change specs (TDD & CI gate)
@@ -55,6 +57,7 @@ The flow ([CLI] runs standalone; [Agent] runs inside OpenCode / Claude Code / An
   [Agent]      /asdlc-spec-review <ID|PR>     independent AI spec review (Player != Referee)
   [CLI]        asdlc lint <ID>                check the spec (artifacts + BDD + acceptance criteria)
   [CLI]        asdlc pr <ID> [targetBranch]   open the Spec/Impl PR (pushes branch + attaches review labels)
+  [CLI]        asdlc fix <PR>                 address review comments on any open PR (Spec or Impl, auto-detected)
   [CLI]        asdlc approve <ID>             record approval (on PR / merge / in-place) + mark READY_FOR_IMPL
   [Agent]      /asdlc-apply <ID>              guard + task-level TDD loop / fix PR comments (CLI: --guard-only)
   [CLI]        asdlc test <ID>                run acceptance tests mapped from change specs (TDD & CI gate)

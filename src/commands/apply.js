@@ -5,10 +5,11 @@ import { Option } from 'commander';
 import { exists, readText, writeText } from '../lib/fs.js';
 import { changeDir, openspecDir, resolveRepoRoot, resolveTasksYamlPath } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, requireAgentRuntime, jsonOut } from '../lib/cliutil.js';
-import { lastCommitTouching, git, resolveDefaultBranch, headSha } from '../lib/git.js';
+import { lastCommitTouching, git, gitPush, resolveDefaultBranch, headSha } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { createApplyTui } from '../lib/tui.js';
+import { printGateReport } from '../lib/tui.js';
 import { isSinglePrLevel, readEffectiveLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
@@ -107,7 +108,7 @@ function copyChangeSddState(repoRoot, targetRepoRoot, slug) {
   const dstDir = path.join(targetRepoRoot, '.sdd', 'changes', slug);
   if (!exists(srcDir)) return;
   fs.mkdirSync(dstDir, { recursive: true });
-  for (const name of ['runner-events.jsonl', 'dag-state.json']) {
+  for (const name of ['runner-events.jsonl', 'dag-state.json', 'tasks.yaml']) {
     const src = path.join(srcDir, name);
     if (exists(src)) fs.copyFileSync(src, path.join(dstDir, name));
   }
@@ -173,16 +174,43 @@ function restoreChangeSddState(repoRoot, slug, snap) {
  */
 export function restoreProtectedPrFixPaths({ repoRoot, preFixHead }) {
   const split = (out) => String(out || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const ancestorCheck = git(['merge-base', '--is-ancestor', preFixHead, 'HEAD'], repoRoot, { allowFail: true });
+  if (ancestorCheck === null) {
+    fail(`Cannot restore protected openspec/ paths: pre-fix commit ${String(preFixHead).slice(0, 8)} is not an ancestor of current HEAD`, {
+      code: 'PR_FIX_HEAD_DIVERGED',
+      hint: 'The checkout branch/commit changed during PR auto-fix. Re-run `asdlc go --from-pr` from the PR head branch.',
+    });
+  }
   const committed = split(git(['diff', '--name-only', preFixHead, '--', 'openspec'], repoRoot, { allowFail: true }));
   const untracked = split(git(['ls-files', '--others', '--exclude-standard', '--', 'openspec'], repoRoot, { allowFail: true }));
   const changed = [...new Set([...committed, ...untracked])];
   if (changed.length === 0) return { restored: [] };
 
-  git(['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', 'openspec'], repoRoot, { allowFail: true });
-  git(['checkout', preFixHead, '--', 'openspec'], repoRoot, { allowFail: true });
+  const rmResult = git(['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', 'openspec'], repoRoot, { allowFail: true });
+  if (rmResult === null) {
+    fail('Failed to reset protected openspec/ paths from the index', {
+      code: 'PR_FIX_RESTORE_FAILED',
+      hint: 'Ensure no other git process is holding the index lock, then re-run.',
+    });
+  }
+  const checkoutResult = git(['checkout', preFixHead, '--', 'openspec'], repoRoot, { allowFail: true });
+  if (checkoutResult === null) {
+    fail(`Failed to restore protected openspec/ paths from ${String(preFixHead).slice(0, 8)}`, {
+      code: 'PR_FIX_RESTORE_FAILED',
+      hint: 'Restore the working tree and re-run from the PR head branch.',
+    });
+  }
   const leftover = split(git(['ls-files', '--others', '--exclude-standard', '--', 'openspec'], repoRoot, { allowFail: true }));
   for (const rel of leftover) {
     try { fs.rmSync(path.join(repoRoot, rel), { force: true }); } catch { /* ignore */ }
+  }
+  const verifyDiff = git(['diff', '--name-only', preFixHead, '--', 'openspec'], repoRoot, { allowFail: true });
+  const verifyUntracked = split(git(['ls-files', '--others', '--exclude-standard', '--', 'openspec'], repoRoot, { allowFail: true }));
+  if (verifyDiff === null || verifyDiff.trim() || verifyUntracked.length > 0) {
+    fail('Protected openspec/ paths still differ from the pre-fix baseline after restore', {
+      code: 'PR_FIX_RESTORE_FAILED',
+      hint: 'Aborting before committing to avoid corrupting spec history.',
+    });
   }
   return { restored: changed };
 }
@@ -210,7 +238,7 @@ function printTriageThreads(triage, prRef) {
     }
   }
   if (triage.unaddressedCount > 0) {
-    log.info(`  -> After fixing & committing with '(ref: #<threadId>)', resolve via: asdlc apply <ID> --from-pr ${prRef} --resolve-thread <threadId>`);
+    log.info(`  -> After fixing & committing with '(ref: #<threadId>)', resolve via: asdlc fix ${prRef} --resolve-thread <threadId>`);
   }
 }
 
@@ -509,6 +537,8 @@ export function applyGuard(changeId, opts = {}) {
         issueComments: fetched.issueComments || [],
         reviews: fetched.reviews || [],
         reviewDecision: fetched.reviewDecision || null,
+        headRefName: fetched.headRefName || null,
+        headRefOid: fetched.headRefOid || null,
       };
     }
     const commitMessages = loadPrCommitMessages(repoRoot, branch, (msg) => emit(log.warn, msg));
@@ -599,6 +629,8 @@ export function applyGuard(changeId, opts = {}) {
       opts._triageOut.repoRoot = repoRoot;
       opts._triageOut.forge = forge;
       opts._triageOut.triage = triage;
+      opts._triageOut.prHeadBranch = prCtx.headRefName || null;
+      opts._triageOut.prHeadOid = prCtx.headRefOid || null;
       opts._triageOut.fixTargets = [
         ...triage.actionableThreads,
         ...triage.suggestionThreads,
@@ -869,6 +901,20 @@ export async function runV2ApplyPipeline({
     confidence,
     mandatoryHumanReview,
   });
+  // Record the effective runner mode so later `asdlc pr` calls can enforce
+  // the auto+goal-only auto-merge matrix (auto+guided stays human merge).
+  const changeMetaPath = path.join(changeDir(repoRoot, slug), '.openspec.yaml');
+  if (exists(changeMetaPath)) {
+    try {
+      let metaText = readText(changeMetaPath);
+      const upsert = (text, key, val) => {
+        const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
+        return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
+      };
+      metaText = upsert(metaText, 'runnerMode', runnerMode);
+      writeText(changeMetaPath, metaText);
+    } catch { /* metadata update is advisory */ }
+  }
   const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
   const integrationEvery = pol?.runner?.integration_every ?? 1;
   const testSlots = pol?.runner?.test_slots ?? 1;
@@ -1099,7 +1145,14 @@ export async function runV2ApplyPipeline({
       const prRoot = prWorkspace.repoRoot;
       try {
       const cleanTarget = String(baseBranch || 'main').replace(/^origin\//, '');
-      const prOpts = { mode: opts.mode, org: opts.org, repoRoot: prRoot };
+      const prOpts = {
+        mode: opts.mode,
+        org: opts.org,
+        repoRoot: prRoot,
+        runnerMode,
+        verbose: Boolean(opts.verbose),
+        quiet: Boolean(opts.quiet),
+      };
       const isVerifyFailure = (err) => String(err?.message || '').includes('implementation verification failed');
       const maxVerifyHealRounds = 2;
       if (!opts.json) tui.setPhase('verify + PR');
@@ -1270,24 +1323,51 @@ export async function executeApply(changeId, opts = {}) {
       || process.env.CLAUDE_CODE_ENTRYPOINT
       || process.env.CURSOR_AGENT === '1'
     );
-    if (guardExit !== 0 || !opts.fromPr || opts.resolveThread || isIdeAgentEnv || opts.dryRun || opts.json || process.env.NODE_TEST_CONTEXT) {
+    const noFixRequested = opts.noFix === true || opts.fix === false;
+    if (
+      guardExit !== 0
+      || !opts.fromPr
+      || opts.resolveThread
+      || opts.dryRun
+      || opts.json
+      || noFixRequested
+      || (isIdeAgentEnv && opts.fix !== true)
+      || (process.env.NODE_TEST_CONTEXT && opts.fix !== true)
+    ) {
       return guardExit;
     }
-    const { prRef, branch, slug: prSlug, repoRoot: prRepoRoot, forge, triage, fixTargets = [] } = triageOut;
+    const { prRef, branch, slug: prSlug, repoRoot: prRepoRoot, forge, triage, fixTargets = [], prHeadBranch = null, prHeadOid = null } = triageOut;
     if (!prRef || !prRepoRoot) return guardExit;
     const requestedRunnerMode = resolveRunnerMode({ cliMode: opts.runnerMode, repoRoot: prRepoRoot, baseRef: branch });
-    if (requestedRunnerMode !== 'goal') {
+    if (requestedRunnerMode !== 'goal' && opts.fix !== true) {
       return guardExit;
     }
     if (fixTargets.length === 0) {
       log.ok(`[PR #${prRef}] No actionable review comments to fix.`);
       return 0;
     }
+    const startBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
+    const startHead = headSha(prRepoRoot);
+    if (prHeadBranch && startBranch !== prHeadBranch) {
+      fail(`[PR #${prRef}] Cannot auto-fix review comments from branch '${startBranch || 'detached'}': PR head branch is '${prHeadBranch}'`, {
+        code: 'PR_FIX_WRONG_BRANCH',
+        hint: `Run \`git checkout ${prHeadBranch}\` (or use a worktree checked out at the PR head) and re-run \`asdlc fix ${prRef}\`.`,
+      });
+    }
+    if (prHeadOid) {
+      const headMatches = git(['merge-base', '--is-ancestor', prHeadOid, 'HEAD'], prRepoRoot, { allowFail: true });
+      if (headMatches === null) {
+        fail(`[PR #${prRef}] Local HEAD ${String(startHead).slice(0, 8)} does not include remote PR head ${String(prHeadOid).slice(0, 8)}`, {
+          code: 'PR_FIX_HEAD_MISMATCH',
+          hint: `Checkout the PR head branch '${prHeadBranch || '<pr-head>'}' and sync it with origin before running \`asdlc fix ${prRef}\`.`,
+        });
+      }
+    }
     const dirtyBefore = (git(['status', '--porcelain', '-uall'], prRepoRoot, { allowFail: true }) || '').trim();
     if (dirtyBefore) {
       fail(`[PR #${prRef}] Cannot auto-fix review comments: working tree has uncommitted changes:\n${dirtyBefore}`, {
         code: 'PR_FIX_DIRTY_WORKTREE',
-        hint: 'Commit or stash local changes before running `asdlc apply <ID> --from-pr ...`.',
+        hint: `Commit or stash local changes before running \`asdlc fix ${prRef}\`.`,
       });
     }
     const hCfg = resolveHarnessConfig({
@@ -1304,7 +1384,8 @@ export async function executeApply(changeId, opts = {}) {
     }).join('\n\n');
 
     log.step(`[PR #${prRef}] Goal mode: invoking ${hCfg.harness} (${hCfg.implModel || 'default'}) to fix ${fixTargets.length} review comment(s)...`);
-    const preFixHead = headSha(prRepoRoot);
+    const preFixHead = startHead;
+    const preFixBranch = startBranch;
     const sddSnapshot = snapshotChangeSddState(prRepoRoot, prSlug);
     await invokeHarness({
       harness: hCfg.harness,
@@ -1324,6 +1405,24 @@ export async function executeApply(changeId, opts = {}) {
         `- Commit your changes referencing thread IDs, e.g. ${fixTargets.map((t) => `(ref: #${t.id})`).join(' ')}.`,
       ].join('\n'),
     });
+
+    const postBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
+    if (postBranch !== preFixBranch) {
+      fail(`[PR #${prRef}] Branch changed during PR auto-fix: started on '${preFixBranch || 'detached'}', now on '${postBranch || 'detached'}'. Aborting before touching openspec/.`, {
+        code: 'PR_FIX_BRANCH_CHANGED',
+        hint: 'Do not switch branches while `asdlc go --from-pr` is running; inspect the working tree and re-run from the PR head branch.',
+      });
+    }
+    const postHead = headSha(prRepoRoot);
+    if (preFixHead && postHead) {
+      const stillDescendant = git(['merge-base', '--is-ancestor', preFixHead, 'HEAD'], prRepoRoot, { allowFail: true });
+      if (stillDescendant === null) {
+        fail(`[PR #${prRef}] HEAD diverged from pre-fix commit ${String(preFixHead).slice(0, 8)} during auto-fix. Aborting before restore.`, {
+          code: 'PR_FIX_HEAD_DIVERGED',
+          hint: 'Inspect the branch/history, then re-run from the PR head branch.',
+        });
+      }
+    }
 
     restoreChangeSddState(prRepoRoot, prSlug, sddSnapshot);
     const protectedRestore = restoreProtectedPrFixPaths({ repoRoot: prRepoRoot, preFixHead });
@@ -1365,21 +1464,50 @@ export async function executeApply(changeId, opts = {}) {
 
     log.step(`[PR #${prRef}] Running verification gates...`);
     // openingPr: true keeps pre-push verify read-only (no risk metadata / tree writes).
-    let verifyExit = runVerify(prSlug, { repoRoot: prRepoRoot, base: cleanTarget, protectedBranch: cleanTarget, openingPr: true });
+    const verifyResults = [];
+    let verifyExit = runVerify(prSlug, {
+      repoRoot: prRepoRoot,
+      base: cleanTarget,
+      protectedBranch: cleanTarget,
+      openingPr: true,
+      json: true,
+      quiet: true,
+      outResults: verifyResults,
+    });
     if (verifyExit !== 0) {
       log.warn(`[PR #${prRef}] Verify failed; retrying once in goal mode...`);
-      verifyExit = runVerify(prSlug, { repoRoot: prRepoRoot, base: cleanTarget, protectedBranch: cleanTarget, openingPr: true });
+      verifyResults.length = 0;
+      verifyExit = runVerify(prSlug, {
+        repoRoot: prRepoRoot,
+        base: cleanTarget,
+        protectedBranch: cleanTarget,
+        openingPr: true,
+        json: true,
+        quiet: true,
+        outResults: verifyResults,
+      });
     }
     if (verifyExit !== 0) {
+      if (verifyResults.length > 0) {
+        printGateReport({ title: 'verify', results: verifyResults, verbose: Boolean(opts.verbose) });
+      }
       fail(`[PR #${prRef}] Verification gates failed after fixing PR comments (run \`asdlc verify ${prSlug}\`)`);
     }
 
     log.step(`[PR #${prRef}] Pushing updated commits to origin...`);
     const pushArgs = ['-c', 'http.postBuffer=524288000', 'push', 'origin', 'HEAD'];
-    try {
-      execFileSync('git', pushArgs, { cwd: prRepoRoot, stdio: 'inherit' });
-    } catch {
-      execFileSync('git', pushArgs, { cwd: prRepoRoot, stdio: 'inherit' });
+    let push = gitPush(pushArgs, prRepoRoot);
+    if (!push.ok) {
+      log.warn(`[PR #${prRef}] git push failed (${push.detail}); retrying once...`);
+      push = gitPush(pushArgs, prRepoRoot);
+    }
+    if (!push.ok) {
+      fail(`[PR #${prRef}] git push failed: ${push.detail}`);
+    }
+    if (opts.verbose && !opts.quiet && !opts.json && push.output) {
+      for (const line of push.output.split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean)) {
+        log.info(`  ${line}`);
+      }
     }
 
     const finalSha = headSha(prRepoRoot);
@@ -1492,6 +1620,8 @@ export function register(program) {
     .option('--json', 'output triage or resolution plan as structured JSON')
     .option('--auto-pr', 'explicitly delegate authority to automatically open Implementation PR after verification passes')
     .option('--no-auto-pr', 'disable automatic Implementation PR creation (default)')
+    .option('--fix', 'force the PR review auto-fix loop even in agent/read-only contexts')
+    .option('--no-fix', 'triage/print PR review findings only; do not run the auto-fix loop')
     .option('--verbose', 'show per-task file events, log paths, ACs, and detailed timings')
     .option('--quiet', 'only show failures, pauses, and the final summary')
     .option('--org <org>', 'GitHub org or GitLab group when auto-creating a missing origin remote')

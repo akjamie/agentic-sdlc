@@ -8,6 +8,8 @@ import {
   renderDagStatusLines,
   createApplyTui,
   createPlanTui,
+  renderPreflightLines,
+  printPreflightReport,
 } from '../src/lib/tui.js';
 
 function makeBufferStream(isTTY = false) {
@@ -37,6 +39,43 @@ test('humanizeReason translates internal codes into readable messages', () => {
   assert.equal(isRetryableBlockReason('scope_violation'), false);
   assert.equal(formatDuration(45200), '45.2s');
   assert.equal(formatDuration(125000), '2m 5s');
+});
+
+test('preflight report stays compact by default, expands only in verbose, and is silent in quiet/json', () => {
+  const compact = renderPreflightLines({
+    sourceBranch: 'main',
+    sourceRef: 'origin/main',
+    sourceSha: '1234567890abcdef',
+    switchedFrom: 'feat/old',
+    fastForwarded: 2,
+    stream: makeBufferStream(false),
+  }).join('\n');
+  assert.match(compact, /✓ preflight passed/);
+  assert.match(compact, /origin\/main@12345678/);
+  assert.match(compact, /switched from feat\/old/);
+  assert.match(compact, /fast-forwarded 2 commit\(s\)/);
+  assert.doesNotMatch(compact, /worktree clean|source branch/);
+
+  const verbose = renderPreflightLines({
+    sourceBranch: 'main',
+    sourceRef: 'origin/main',
+    sourceSha: '1234567890abcdef',
+    switchedFrom: 'feat/old',
+    fastForwarded: 2,
+    verbose: true,
+    stream: makeBufferStream(false),
+  }).join('\n');
+  assert.match(verbose, /Preflight/);
+  assert.match(verbose, /worktree clean/);
+  assert.match(verbose, /source branch main/);
+  assert.match(verbose, /fast-forwarded 2 commit\(s\)/);
+
+  const quietStream = makeBufferStream(false);
+  printPreflightReport({ sourceBranch: 'main', sourceRef: 'origin/main', sourceSha: 'abc', quiet: true, stream: quietStream });
+  assert.equal(quietStream.text(), '');
+  const jsonStream = makeBufferStream(false);
+  printPreflightReport({ sourceBranch: 'main', sourceRef: 'origin/main', sourceSha: 'abc', json: true, stream: jsonStream });
+  assert.equal(jsonStream.text(), '');
 });
 
 test('createApplyTui deduplicates files, caps inline file lines, and prints summary', () => {
