@@ -262,7 +262,7 @@ test('fix: routes an Implementation PR to impl triage with change ID resolved fr
     });
 
     assert.match(stdout, /\[PR #58\] Implementation PR -> change 'fix-pr'/);
-    assert.match(stdout, /Triaged review feedback/);
+    assert.match(stdout, /Round 1\/3: 1 actionable/);
     assert.match(stdout, /ACTION_REQUIRED|Please fix this bug/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });

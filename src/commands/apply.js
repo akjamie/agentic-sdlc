@@ -309,6 +309,42 @@ function createMidRunRiskCheck(repoRoot, slug, baseBranch) {
 }
 
 /**
+ * Compact plain-text snippet for CLI log lines (strips markdown clutter and
+ * truncates cleanly on a word boundary instead of slicing mid-word).
+ */
+function formatFindingSnippet(body, maxLen = 96) {
+  const plain = String(body || '')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/^[\s\-*#]+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (plain.length <= maxLen) return plain;
+  const cut = plain.slice(0, maxLen);
+  const lastSpace = cut.lastIndexOf(' ');
+  return `${(lastSpace > maxLen * 0.6 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
+}
+
+function formatTriageSummaryLine({ prRef, triage, advisoryCount, deferredAdvisoryCount, includeAdvisory }) {
+  const parts = [];
+  if (triage.actionableThreads.length > 0) parts.push(`${triage.actionableThreads.length} actionable`);
+  if (triage.questionThreads.length > 0) parts.push(`${triage.questionThreads.length} question`);
+  if (triage.suggestionThreads.length > 0) parts.push(`${triage.suggestionThreads.length} suggestion`);
+  if ((triage.topComments?.length || 0) > 0) parts.push(`${triage.topComments.length} comment`);
+  if (advisoryCount > 0) {
+    if (includeAdvisory && deferredAdvisoryCount > 0) {
+      const fixableCount = Math.max(0, advisoryCount - deferredAdvisoryCount);
+      parts.push(`${advisoryCount} advisory (${fixableCount} to fix, ${deferredAdvisoryCount} deferred)`);
+    } else if (deferredAdvisoryCount > 0) {
+      parts.push(`${advisoryCount} advisory (${deferredAdvisoryCount} deferred)`);
+    } else {
+      parts.push(`${advisoryCount} advisory`);
+    }
+  }
+  const summary = parts.length > 0 ? parts.join(', ') : 'no open feedback';
+  return `[PR #${prRef}] Round ${triage.round}/${triage.maxRounds}: ${summary}`;
+}
+
+/**
  * Partition advisory review findings into in-envelope (fixable now) and
  * out-of-envelope (deferred until spec/Impact is amended). No project-specific
  * paths are hardcoded; the envelope comes from the change's proposal.md.
@@ -756,7 +792,15 @@ export function applyGuard(changeId, opts = {}) {
 
     const advisoryCount = (triage.advisoryFindings || []).length;
     const deferredAdvisoryCount = advisoryScope.deferredAdvisory.length;
-    log.info(`[PR #${prRef}] Triaged review feedback (Round ${triage.round}/${triage.maxRounds}): ${triage.actionableThreads.length} actionable, ${triage.questionThreads.length} question(s), ${triage.suggestionThreads.length} suggestion(s), ${triage.topComments?.length || 0} PR comment(s)${advisoryCount ? `, ${advisoryCount} advisory finding(s)` : ''}${deferredAdvisoryCount ? ` (${deferredAdvisoryCount} out-of-envelope deferred)` : ''}.`);
+    if (!opts.quiet) {
+      log.step(formatTriageSummaryLine({
+        prRef,
+        triage,
+        advisoryCount,
+        deferredAdvisoryCount,
+        includeAdvisory: Boolean(opts.includeAdvisory),
+      }));
+    }
     printTriageThreads(triage, prRef);
     if (opts._triageOut && typeof opts._triageOut === 'object') {
       opts._triageOut.prRef = prRef;
@@ -778,11 +822,13 @@ export function applyGuard(changeId, opts = {}) {
     }
     if (opts.includeAdvisory && (triage.advisoryFindings || []).length > 0 && !opts.json && !opts.quiet) {
       for (const f of triage.advisoryFindings) {
-        const snippet = String(f.body || '').replace(/\s+/g, ' ').slice(0, 140);
         if (f.outOfEnvelopePaths?.length > 0) {
-          log.warn(`  [DEFERRED:${f.severity}] ${snippet} (outside Impact envelope: ${f.outOfEnvelopePaths.join(', ')}; requires spec/Impact update or follow-up PR)`);
-        } else {
-          log.info(`  [ADVISORY:${f.severity}] ${snippet}`);
+          log.warn(`  [DEFERRED:${f.severity}] ${f.outOfEnvelopePaths.join(', ')} (outside Impact; update spec or follow-up PR)`);
+          if (opts.verbose) {
+            log.info(`    ${formatFindingSnippet(f.body, 140)}`);
+          }
+        } else if (opts.verbose) {
+          log.info(`  [ADVISORY:${f.severity}] ${formatFindingSnippet(f.body, 120)}`);
         }
       }
     }
@@ -1576,7 +1622,8 @@ export async function executeApply(changeId, opts = {}) {
       return `${i + 1}. [id: ${t.id}] (${loc})\n   ${String(t.body || '').trim()}`;
     }).join('\n\n');
 
-    log.step(`[PR #${prRef}] Goal mode: invoking ${hCfg.harness} (${hCfg.implModel || 'default'}) to fix ${fixTargets.length} review comment(s)...`);
+    const fixItemCount = fixTargets.reduce((sum, t) => sum + (Array.isArray(t.findings) && t.findings.length > 0 ? t.findings.length : 1), 0);
+    log.step(`[PR #${prRef}] Fixing ${fixItemCount} item(s) via ${hCfg.harness} (${hCfg.implModel || 'default'})...`);
     const preFixHead = startHead;
     const preFixBranch = startBranch;
     const sddSnapshot = snapshotChangeSddState(prRepoRoot, prSlug);
