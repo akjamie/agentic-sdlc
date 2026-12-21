@@ -319,6 +319,49 @@ test('fix: implementation PR escalated in-place (no status field) is not blocked
   }
 });
 
+test('fix: refuses local branch ahead of remote PR head (PR_FIX_LOCAL_AHEAD) to avoid contaminated retries', async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-fix-ahead-'));
+  try {
+    git(['init', '-q', '-b', 'main'], repo);
+    git(['config', 'user.email', 'test@example.com'], repo);
+    git(['config', 'user.name', 'Test'], repo);
+    const cdir = path.join(repo, 'openspec', 'changes', 'fix-pr');
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: L1\nworkflowMode: "single-pr"\nstatus: draft\n');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '- [x] 1.1 Done\n');
+    fs.writeFileSync(path.join(cdir, '.agent-assess.json'), '{}\n');
+    git(['add', '.'], repo);
+    git(['commit', '-qm', 'init'], repo);
+    git(['checkout', '-qb', 'asdlc/int/fix-pr/run-abc'], repo);
+    const remoteHead = git(['rev-parse', 'HEAD'], repo);
+    fs.writeFileSync(path.join(repo, 'local-only.txt'), 'unpushed\n');
+    git(['add', 'local-only.txt'], repo);
+    git(['commit', '-qm', 'fix: local failed attempt (ref: #IC_failed)'], repo);
+
+    const forge = {
+      fetchThreads: () => ({
+        state: 'OPEN',
+        mergedAt: null,
+        title: 'impl(fix-pr): fix it',
+        labels: ['asdlc:impl-review', 'impl'],
+        baseRefName: 'main',
+        warnings: [],
+        headRefName: 'asdlc/int/fix-pr/run-abc',
+        headRefOid: remoteHead,
+        threads: [],
+        issueComments: [],
+        reviews: [],
+      }),
+    };
+    await assert.rejects(
+      () => fixPr('58', { repoRoot: repo, forge, fix: true }),
+      (err) => err?.code === 'PR_FIX_LOCAL_AHEAD',
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('fix: refuses merged Spec PR with approve hint and merged Impl PR with archive hint', async () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-fix-merged-'));
   try {

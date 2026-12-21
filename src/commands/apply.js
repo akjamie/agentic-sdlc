@@ -1521,18 +1521,6 @@ export async function executeApply(changeId, opts = {}) {
     if (requestedRunnerMode !== 'goal' && opts.fix !== true) {
       return guardExit;
     }
-    if (fixTargets.length === 0) {
-      if (deferredAdvisory.length > 0) {
-        log.warn(`[PR #${prRef}] No in-envelope actionable review comments to fix; ${deferredAdvisory.length} finding(s) require a spec/Impact update or follow-up PR:`);
-        for (const f of deferredAdvisory) {
-          const snippet = String(f.body || '').replace(/\s+/g, ' ').slice(0, 160);
-          log.warn(`  [DEFERRED:${f.severity}] ${snippet}${f.outOfEnvelopePaths?.length ? ` (outside Impact: ${f.outOfEnvelopePaths.join(', ')})` : ''}`);
-        }
-        return 0;
-      }
-      log.ok(`[PR #${prRef}] No actionable review comments to fix.`);
-      return 0;
-    }
     const startBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
     const startHead = headSha(prRepoRoot);
     if (prHeadBranch && startBranch !== prHeadBranch) {
@@ -1555,6 +1543,18 @@ export async function executeApply(changeId, opts = {}) {
           hint: `Push or reset the local commits, then re-run \`asdlc fix ${prRef}\` from the PR head branch.`,
         });
       }
+    }
+    if (fixTargets.length === 0) {
+      if (deferredAdvisory.length > 0) {
+        log.warn(`[PR #${prRef}] No in-envelope actionable review comments to fix; ${deferredAdvisory.length} finding(s) require a spec/Impact update or follow-up PR:`);
+        for (const f of deferredAdvisory) {
+          const snippet = String(f.body || '').replace(/\s+/g, ' ').slice(0, 160);
+          log.warn(`  [DEFERRED:${f.severity}] ${snippet}${f.outOfEnvelopePaths?.length ? ` (outside Impact: ${f.outOfEnvelopePaths.join(', ')})` : ''}`);
+        }
+        return 0;
+      }
+      log.ok(`[PR #${prRef}] No actionable review comments to fix.`);
+      return 0;
     }
     const dirtyBefore = (git(['status', '--porcelain', '-uall'], prRepoRoot, { allowFail: true }) || '').trim();
     if (dirtyBefore) {

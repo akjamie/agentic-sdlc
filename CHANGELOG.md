@@ -2,6 +2,15 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.6.4] - 2026-12-21 — PR Fix Impact-Scope Guard & Transactional Rollback
+
+### Fixed
+- **`asdlc fix <PR>` respects the change's Impact envelope**: structured advisory/major findings that explicitly reference paths outside `proposal.md` Impact paths (for example `.github/workflows/ci.yml`) are now deferred with a visible `DEFERRED` warning and `outOfEnvelopePaths`/`fixable: false` in triage JSON, instead of being sent to the fix harness and later failing `verify` with `scope-creep-guard`.
+- **Out-of-envelope edits are reverted before commit**: the PR-fix prompt includes Allowed Scope and asks the harness not to commit; `revertOutOfScopeFixPaths` restores any outside-Impact tracked/untracked edits before commit so verification only runs on in-envelope changes. Deferred findings are listed in the PR summary comment as requiring a spec/Impact update or follow-up PR.
+- **Transactional PR fix**: review/verify/push failures now roll back the local PR branch/working tree to `preFixHead`; a failed attempt no longer leaves unpushed `(ref: #...)` commits that suppress the next retry's triage.
+- **Local-ahead guard**: `asdlc fix` refuses a local branch ahead of the remote PR head (`PR_FIX_LOCAL_AHEAD`) to prevent contaminated retries.
+- **Goal-mode verify auto-repair**: after PR-fix verification fails on repairable code/test/lint gates, goal mode invokes the harness once to repair them (within Impact scope), re-runs independent review, and re-verifies. Governance/scope/approval gates (`scope-creep-guard`, `human-gate`, `risk-escape`, `evidence-binding`, `approved-sha`) are never auto-repaired.
+
 ## [2.6.3] - 2026-12-21 — Fix Advisory Findings from Structured Review Summaries
 
 ### Fixed
