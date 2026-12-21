@@ -46,6 +46,43 @@ function sha256Text(text) {
   return `sha256:${crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
 }
 
+function snapshotInPlaceChangeMetadata(repoRoot, slug) {
+  const dirRel = `openspec/changes/${slug}`;
+  const paths = new Set();
+  for (const out of [
+    git(['diff', '--name-only', 'HEAD', '--', dirRel], repoRoot, { allowFail: true }) || '',
+    git(['ls-files', '--others', '--exclude-standard', '--', dirRel], repoRoot, { allowFail: true }) || '',
+  ]) {
+    for (const line of out.split(/\r?\n/)) {
+      const rel = line.trim().replace(/\\/g, '/');
+      if (!rel) continue;
+      if (rel === `${dirRel}/tasks.md`) continue; // regenerated from the ledger at run end
+      paths.add(rel);
+    }
+  }
+  const snap = new Map();
+  for (const rel of paths) {
+    try {
+      const full = path.join(repoRoot, rel);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        snap.set(rel, fs.readFileSync(full));
+      }
+    } catch { /* best-effort snapshot */ }
+  }
+  return snap;
+}
+
+function restoreInPlaceChangeMetadata(repoRoot, snap) {
+  if (!snap || snap.size === 0) return;
+  for (const [rel, buf] of snap) {
+    try {
+      const full = path.join(repoRoot, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, buf);
+    } catch { /* best-effort restore */ }
+  }
+}
+
 function commitTreeSha(worktreePath, ref) {
   if (!ref) return null;
   const out = git(['rev-parse', `${ref}^{tree}`], worktreePath, { allowFail: true });
@@ -210,6 +247,7 @@ export async function runChangeDag(changeId, opts = {}) {
 
   let mergeQueue = Promise.resolve();
   let maxObservedConcurrency = 0;
+  let inPlaceMetadataSnapshot = null;
 
   try {
     // 2. Parse & validate tasks.yaml + Impact envelope
@@ -275,6 +313,13 @@ export async function runChangeDag(changeId, opts = {}) {
 
     const effectiveBaseRef = baseRef || 'HEAD';
     const intBaseRef = resolveIntegrationBaseRef(repoRoot, { baseRef: effectiveBaseRef, existingEvents, state });
+    // In-place task cleanup runs `git checkout -f`, which discards uncommitted
+    // change metadata written by `applyGuard` (status/specSha/targetBranch) and
+    // verification (escalatedInImpl). Preserve those pre-run metadata files so
+    // the integration branch keeps its state instead of silently regressing.
+    inPlaceMetadataSnapshot = (inPlace && concurrency === 1)
+      ? snapshotInPlaceChangeMetadata(repoRoot, slug)
+      : null;
 
     let intWt;
     if (inPlace && concurrency === 1) {
@@ -1295,6 +1340,7 @@ export async function runChangeDag(changeId, opts = {}) {
       durationMs: Date.now() - startTime,
     };
   } finally {
+    if (inPlaceMetadataSnapshot) restoreInPlaceChangeMetadata(repoRoot, inPlaceMetadataSnapshot);
     clearInterval(heartbeatTimer);
     if (!keepWorktrees) {
       cleanupRunWorktrees(repoRoot, slug, runId);

@@ -10,7 +10,7 @@ import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { createApplyTui } from '../lib/tui.js';
 import { printGateReport } from '../lib/tui.js';
-import { isSinglePrLevel, readEffectiveLevel, resolveTopology } from '../lib/level.js';
+import { isSinglePrLevel, isImplEscalatedSinglePr, readEffectiveLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
@@ -326,6 +326,7 @@ export function applyGuard(changeId, opts = {}) {
     const apr = text.match(/^\s*autoPr:\s*['"]?([^\s'"]+)['"]?\s*$/m);
     const lvl = text.match(/^\s*level:\s*['"]?([^\s'"]+)['"]?\s*$/m);
     const wm = text.match(/^\s*workflowMode:\s*['"]?([^\s'"]+)['"]?\s*$/m);
+    const pr = text.match(/^\s*prUrl:\s*['"]?([^\s'"]+)['"]?\s*$/m);
     meta = {
       specSha: sha ? sha[1] : null,
       status: status ? status[1] : null,
@@ -333,6 +334,7 @@ export function applyGuard(changeId, opts = {}) {
       autoPr: apr ? apr[1] : null,
       level: lvl ? lvl[1].toUpperCase() : null,
       workflowMode: wm ? wm[1].toLowerCase() : null,
+      prUrl: pr ? pr[1] : null,
     };
   }
 
@@ -385,9 +387,10 @@ export function applyGuard(changeId, opts = {}) {
   }
 
   const emit = (fn, msg) => { if (!opts.fromPr && !opts.json && !opts.quiet) fn(msg); };
-  const escalatedInImpl = exists(metaPath) && /^\s*escalatedInImpl:\s*['"]?true['"]?\s*$/mi.test(readText(metaPath));
+  const escalatedInImplMeta = exists(metaPath) && /^\s*escalatedInImpl:\s*['"]?true['"]?\s*$/mi.test(readText(metaPath));
+  const escalatedInImpl = isImplEscalatedSinglePr(repoRoot, slug, { escalatedInImpl: escalatedInImplMeta });
   const isSinglePr = resolvedMode !== 'spec-first' && (
-    (escalatedInImpl && meta.status === 'ready_for_impl')
+    escalatedInImpl
     || (isSinglePrLevel(effectiveLevel) && meta.workflowMode !== 'spec-first')
   );
   let approvedSha = null;
@@ -417,7 +420,9 @@ export function applyGuard(changeId, opts = {}) {
     if (!approvedSha) {
       fail(`'${slug}' is not approved yet (no Spec PR for this change merged into ${branch})`, {
         code: 'NOT_APPROVED',
-        hint: `open a Spec PR via \`asdlc pr ${changeId} ${branch}\` and merge it before implementing`,
+        hint: meta.prUrl
+          ? `This change already has a PR (${meta.prUrl}) but no Spec approval on ${branch}. Merge a Spec PR into ${branch} first via \`asdlc pr ${changeId} ${branch}\`. If this Implementation PR legitimately escalated in-place from L0/L1, restore \`escalatedInImpl: "true"\` in .openspec.yaml and re-run.`
+          : `open a Spec PR via \`asdlc pr ${changeId} ${branch}\` and merge it before implementing`,
       });
     }
 
