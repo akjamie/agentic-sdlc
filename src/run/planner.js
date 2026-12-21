@@ -235,11 +235,11 @@ function resolvePlanStallTimeoutMs(opts = {}, pol = null) {
 }
 
 function resolvePlanStallRetries(opts = {}, pol = null) {
-  const configured = opts.planStallRetries ?? pol?.runner?.plan_stall_retries;
-  if (configured === undefined || configured === null) return 1;
+  const configured = opts.planStallRetries ?? pol?.runner?.plan_stall_retries ?? pol?.runner?.transient_retries;
+  if (configured === undefined || configured === null) return 3;
   const n = Number(configured);
-  if (!Number.isFinite(n) || n < 0) return 1;
-  return Math.min(3, Math.floor(n));
+  if (!Number.isFinite(n) || n < 0) return 3;
+  return Math.min(5, Math.floor(n));
 }
 
 async function invokePlanningHarness({ opts = {}, args, onInterrupt = null }) {

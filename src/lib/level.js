@@ -83,6 +83,29 @@ export function requiresHumanReview(level, opts = {}) {
   return false;
 }
 
+/**
+ * True when a change legitimately entered implementation as L0/L1 in Single-PR
+ * mode and escalated only in the `impl` stage. This exemption is independent of
+ * a mutable `status` field (metadata can be lost/reset by in-place worktrees);
+ * evidence comes from the hash-chained risk history and/or the explicit
+ * `escalatedInImpl` marker written by implementation verification.
+ */
+export function isImplEscalatedSinglePr(repoRoot, slug, metaInfo = {}) {
+  if (metaInfo?.escalatedInImpl) return true;
+  if (!repoRoot || !slug) return false;
+  let history = [];
+  try {
+    history = loadRiskHistory(repoRoot, slug);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(history) || history.length === 0) return false;
+  const preImpl = history.filter((r) => r.stage === 'new' || r.stage === 'spec');
+  return preImpl.length > 0
+    && preImpl.every((r) => isSinglePrLevel(r.risk?.level))
+    && history.some((r) => r.stage === 'impl' && !isSinglePrLevel(r.risk?.level));
+}
+
 export function readChangeLevel(repoRoot, changeId) {
   const eff = readEffectiveLevel(repoRoot, changeId);
   return eff ? eff.effectiveLevel : null;
@@ -199,6 +222,7 @@ export function resolveTopology({ repoRoot, slug, baseRef, cliMode } = {}) {
     if (mStat) declaredStatus = mStat[1].toLowerCase();
     escalatedInImpl = /^\s*escalatedInImpl:\s*['"]?true['"]?\s*$/mi.test(metaText);
   }
+  const implEscalatedSinglePr = isImplEscalatedSinglePr(repoRoot, slug, { escalatedInImpl });
 
   const effectiveLevel = eff?.effectiveLevel || eff?.declaredLevel || null;
   const declaredLevel = eff?.declaredLevel || null;
@@ -217,7 +241,7 @@ export function resolveTopology({ repoRoot, slug, baseRef, cliMode } = {}) {
   } else if (mode === 'spec-first') {
     isSinglePr = false;
     reason = 'workflow mode is spec-first';
-  } else if (escalatedInImpl && declaredStatus === 'ready_for_impl') {
+  } else if (implEscalatedSinglePr) {
     isSinglePr = true;
     reason = `Single-PR maintained after ${effectiveLevel} escalation in implementation`;
   } else if (declaredWorkflowMode === 'spec-first') {

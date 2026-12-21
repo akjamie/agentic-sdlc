@@ -158,6 +158,40 @@ export function computeTestFileTreeHash(worktreePath) {
  * assertion failures (valid Red) from compile/environment errors.
  * Never overrides a structured pass using terminal text regexes.
  */
+function aggregateReports(reports = []) {
+  if (reports.length === 1) return reports[0];
+  const passed = reports.every((r) => r.passed);
+  const total = reports.reduce((sum, r) => sum + (Number(r.total) || 0), 0);
+  const failures = reports.reduce((sum, r) => sum + (Number(r.failures) || 0), 0);
+  const errors = reports.reduce((sum, r) => sum + (Number(r.errors) || 0), 0);
+  let errorKind = null;
+  if (!passed) {
+    if (reports.some((r) => r.errorKind === 'compile_or_env')) errorKind = 'compile_or_env';
+    else if (reports.some((r) => r.errorKind === 'assertion')) errorKind = 'assertion';
+    else if (reports.some((r) => r.errorKind === 'missing_structured_report')) errorKind = 'missing_structured_report';
+    else if (reports.some((r) => r.errorKind === 'unstructured_failure')) errorKind = 'unstructured_failure';
+    else errorKind = reports.find((r) => r.errorKind)?.errorKind || null;
+  }
+  const isValidRed = !passed && failures > 0 && errors === 0;
+  return {
+    format: 'multi',
+    passed,
+    total,
+    failures,
+    errors,
+    isValidRed,
+    errorKind,
+    reportDigest: sha256(JSON.stringify({
+      format: 'multi',
+      parts: reports.map((r) => r.reportDigest || null),
+      passed,
+      total,
+      failures,
+      errors,
+    })),
+  };
+}
+
 export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0, { allowUnstructured = false } = {}) {
   const out = String(stdout ?? '');
   const err = String(stderr ?? '');
@@ -408,6 +442,7 @@ export async function runTrustedTestInWorktree({
   allowUnstructured = null,
   requireClean = false,
   ignorePrefixes = [],
+  steps = null,
 }) {
   if (requireClean && !isWorktreeClean(worktreePath, { ignorePrefixes })) {
     fail(`Worktree '${worktreePath}' has uncommitted or untracked changes; trusted test must run on a clean committed tree`, {
@@ -416,10 +451,19 @@ export async function runTrustedTestInWorktree({
   }
 
   const pol = loadPolicyFromRef(repoRoot, baseRef);
-  const { command, commandHash, source } = commandOverride
-    ? { command: commandOverride, commandHash: sha256(commandOverride), source: 'trusted-override' }
-    : resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath, fallbackWorktreePath });
-  const effectiveAllowUnstructured = allowUnstructured ?? (Boolean(pol?.test?.allow_unstructured) || source === 'greenfield:allowlisted');
+  const planSteps = Array.isArray(steps) && steps.length > 0 ? steps : null;
+  const resolved = planSteps
+    ? {
+        command: planSteps.map((s) => String(s.command || '')).join(' && '),
+        commandHash: planSteps.length === 1
+          ? sha256(String(planSteps[0].command || ''))
+          : sha256(JSON.stringify(planSteps.map((s) => ({ command: String(s.command || ''), cwd: String(s.cwd || '').replace(/\\/g, '/') })))),
+        source: planSteps[0]?.source || 'test-plan',
+      }
+    : (commandOverride
+        ? { command: commandOverride, commandHash: sha256(commandOverride), source: 'trusted-override' }
+        : resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath, fallbackWorktreePath }));
+  const effectiveAllowUnstructured = allowUnstructured ?? (Boolean(pol?.test?.allow_unstructured) || resolved.source === 'greenfield:allowlisted');
 
   const testSlot = await acquireSlot(repoRoot, 'test', {
     capacity: testSlotCapacity,
@@ -429,7 +473,51 @@ export async function runTrustedTestInWorktree({
   });
 
   try {
-    const res = await spawnSupervised(command, {
+    if (planSteps) {
+      const root = path.resolve(worktreePath);
+      const stepResults = [];
+      for (const step of planSteps) {
+        const stepCwd = step.cwd ? path.resolve(root, step.cwd) : root;
+        const relCwd = path.relative(root, stepCwd);
+        if (relCwd.startsWith('..') || path.isAbsolute(relCwd)) {
+          fail(`Test plan step cwd escapes worktree: ${step.cwd}`, { code: 'INVALID_TEST_PLAN' });
+        }
+        const res = await spawnSupervised(step.command, {
+          cwd: stepCwd,
+          env: { ASDLC_TASK_ID: taskId, NODE_TEST_CONTEXT: undefined, CI: 'true' },
+          timeoutMs,
+          signal,
+        });
+        const report = parseStructuredTestReport(res.stdout, res.stderr, res.exitCode, { allowUnstructured: effectiveAllowUnstructured });
+        stepResults.push({
+          command: step.command,
+          cwd: relCwd ? relCwd.replace(/\\/g, '/') : '',
+          workspace: step.workspace || null,
+          exitCode: res.exitCode,
+          timedOut: res.timedOut,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          report,
+        });
+      }
+      const reports = stepResults.map((s) => s.report);
+      const report = aggregateReports(reports);
+      const testFileTreeHash = computeTestFileTreeHash(worktreePath);
+      return {
+        command: resolved.command,
+        commandHash: resolved.commandHash,
+        source: resolved.source,
+        testFileTreeHash,
+        exitCode: report.passed ? 0 : (stepResults.find((s) => s.exitCode !== 0)?.exitCode || 1),
+        timedOut: stepResults.some((s) => s.timedOut),
+        stdout: stepResults.map((s) => s.stdout || '').join('\n'),
+        stderr: stepResults.map((s) => s.stderr || '').join('\n'),
+        report,
+        stepResults,
+      };
+    }
+
+    const res = await spawnSupervised(resolved.command, {
       cwd: worktreePath,
       env: { ASDLC_TASK_ID: taskId, NODE_TEST_CONTEXT: undefined, CI: 'true' },
       timeoutMs,
@@ -438,9 +526,9 @@ export async function runTrustedTestInWorktree({
     const report = parseStructuredTestReport(res.stdout, res.stderr, res.exitCode, { allowUnstructured: effectiveAllowUnstructured });
     const testFileTreeHash = computeTestFileTreeHash(worktreePath);
     return {
-      command,
-      commandHash,
-      source,
+      command: resolved.command,
+      commandHash: resolved.commandHash,
+      source: resolved.source,
       testFileTreeHash,
       exitCode: res.exitCode,
       timedOut: res.timedOut,

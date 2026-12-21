@@ -3,18 +3,18 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Option } from 'commander';
 import { exists, readText, writeText } from '../lib/fs.js';
-import { changeDir, openspecDir, resolveRepoRoot, resolveTasksYamlPath } from '../lib/paths.js';
+import { changeDir, openspecDir, resolveRepoRoot, resolveTasksYamlPath, sddRunDir } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, requireAgentRuntime, jsonOut } from '../lib/cliutil.js';
 import { lastCommitTouching, git, gitPush, resolveDefaultBranch, headSha } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
 import { log } from '../lib/log.js';
 import { createApplyTui } from '../lib/tui.js';
 import { printGateReport } from '../lib/tui.js';
-import { isSinglePrLevel, readEffectiveLevel, resolveTopology } from '../lib/level.js';
+import { isSinglePrLevel, isImplEscalatedSinglePr, readEffectiveLevel, resolveTopology } from '../lib/level.js';
 import { resolveWorkflowMode, resolveRunnerMode, resolveHarnessConfig } from '../lib/config.js';
 import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
-import { createHarnessExecutor, runReviewFixLoop, probeHarness, invokeHarness, harnessQuotaPauseReason } from '../run/harness.js';
+import { createHarnessExecutor, runReviewFixLoop, probeHarness, invokeHarness, invokeHarnessWithTransientRetry, harnessQuotaPauseReason } from '../run/harness.js';
 import { DEFAULT_TASK_TIMEOUT_MS, DEFAULT_EXECUTOR_VERIFICATION_GRACE_MS } from '../run/process.js';
 import { parseTasksYaml, parseImpactPaths, renderTasksMdProjection } from '../run/tasks-schema.js';
 import { runTrustedTestInWorktree } from '../run/testing.js';
@@ -326,6 +326,7 @@ export function applyGuard(changeId, opts = {}) {
     const apr = text.match(/^\s*autoPr:\s*['"]?([^\s'"]+)['"]?\s*$/m);
     const lvl = text.match(/^\s*level:\s*['"]?([^\s'"]+)['"]?\s*$/m);
     const wm = text.match(/^\s*workflowMode:\s*['"]?([^\s'"]+)['"]?\s*$/m);
+    const pr = text.match(/^\s*prUrl:\s*['"]?([^\s'"]+)['"]?\s*$/m);
     meta = {
       specSha: sha ? sha[1] : null,
       status: status ? status[1] : null,
@@ -333,6 +334,7 @@ export function applyGuard(changeId, opts = {}) {
       autoPr: apr ? apr[1] : null,
       level: lvl ? lvl[1].toUpperCase() : null,
       workflowMode: wm ? wm[1].toLowerCase() : null,
+      prUrl: pr ? pr[1] : null,
     };
   }
 
@@ -385,9 +387,10 @@ export function applyGuard(changeId, opts = {}) {
   }
 
   const emit = (fn, msg) => { if (!opts.fromPr && !opts.json && !opts.quiet) fn(msg); };
-  const escalatedInImpl = exists(metaPath) && /^\s*escalatedInImpl:\s*['"]?true['"]?\s*$/mi.test(readText(metaPath));
+  const escalatedInImplMeta = exists(metaPath) && /^\s*escalatedInImpl:\s*['"]?true['"]?\s*$/mi.test(readText(metaPath));
+  const escalatedInImpl = isImplEscalatedSinglePr(repoRoot, slug, { escalatedInImpl: escalatedInImplMeta });
   const isSinglePr = resolvedMode !== 'spec-first' && (
-    (escalatedInImpl && meta.status === 'ready_for_impl')
+    escalatedInImpl
     || (isSinglePrLevel(effectiveLevel) && meta.workflowMode !== 'spec-first')
   );
   let approvedSha = null;
@@ -417,7 +420,9 @@ export function applyGuard(changeId, opts = {}) {
     if (!approvedSha) {
       fail(`'${slug}' is not approved yet (no Spec PR for this change merged into ${branch})`, {
         code: 'NOT_APPROVED',
-        hint: `open a Spec PR via \`asdlc pr ${changeId} ${branch}\` and merge it before implementing`,
+        hint: meta.prUrl
+          ? `This change already has a PR (${meta.prUrl}) but no Spec approval on ${branch}. Merge a Spec PR into ${branch} first via \`asdlc pr ${changeId} ${branch}\`. If this Implementation PR legitimately escalated in-place from L0/L1, restore \`escalatedInImpl: "true"\` in .openspec.yaml and re-run.`
+          : `open a Spec PR via \`asdlc pr ${changeId} ${branch}\` and merge it before implementing`,
       });
     }
 
@@ -738,6 +743,8 @@ export async function runGoalSupervisorStep({
   round = 1,
   harnessInvoker = invokeHarness,
   testRunner = runTrustedTestInWorktree,
+  transientRetries = null,
+  transientRetryDelayMs = 1000,
 }) {
   const proposalPath = path.join(changeDir(repoRoot, slug), 'proposal.md');
   if (!exists(proposalPath)) return { ok: false, reason: 'supervisor_missing_proposal' };
@@ -751,25 +758,41 @@ export async function runGoalSupervisorStep({
   const supervisorTaskId = `goal-supervisor-r${round}`;
   const wt = createTaskWorktree(repoRoot, slug, runId, supervisorTaskId, { fromRef: integrationBranch });
   const supervisorWorktreePath = wt.worktreePath;
+  const supervisorLogPath = path.join(sddRunDir(repoRoot, slug, runId || 'run'), `${supervisorTaskId}.log`);
+  const pol = loadPolicy(repoRoot, { baseRef: baseBranch });
+  const configuredRetries = Number(pol?.runner?.transient_retries);
+  const maxRetries = Number.isInteger(transientRetries) && transientRetries >= 0
+    ? transientRetries
+    : (Number.isInteger(configuredRetries) && configuredRetries >= 0 ? configuredRetries : 3);
   const summary = blockedTasks.map((t) => `- ${t.id}: ${t.reason || 'blocked'}`).join('\n');
   log.warn(`[${slug}] Goal supervisor (round ${round}): diagnosing ${blockedTasks.length} blocked task(s)...`);
 
   try {
-    await harnessInvoker({
-      harness: hCfg.harness,
-      role: 'impl',
-      model: hCfg.implModel,
-      cwd: supervisorWorktreePath,
+    await invokeHarnessWithTransientRetry({
+      args: {
+        harness: hCfg.harness,
+        role: 'impl',
+        model: hCfg.implModel,
+        cwd: supervisorWorktreePath,
+        signal,
+        adapterOverride,
+        logPath: supervisorLogPath,
+        prompt: [
+          `Goal-mode Meta-Supervisor (round ${round}) for change '${slug}'.`,
+          'The following DAG tasks failed and blocked downstream progress:',
+          summary,
+          '',
+          'Inspect shared repo configuration (root/workspace package.json, test scripts, tsconfig, shared exports) and fix any shared infrastructure or cross-task blocker on the integration branch.',
+          'Rules: do NOT weaken tests, delete assertions, modify openspec/ files, or edit files outside the declared Impact paths. Commit your fixes before exiting.',
+        ].join('\n'),
+      },
+      maxRetries,
+      retryDelayMs: transientRetryDelayMs,
       signal,
-      adapterOverride,
-      prompt: [
-        `Goal-mode Meta-Supervisor (round ${round}) for change '${slug}'.`,
-        'The following DAG tasks failed and blocked downstream progress:',
-        summary,
-        '',
-        'Inspect shared repo configuration (root/workspace package.json, test scripts, tsconfig, shared exports) and fix any shared infrastructure or cross-task blocker on the integration branch.',
-        'Rules: do NOT weaken tests, delete assertions, modify openspec/ files, or edit files outside the declared Impact paths. Commit your fixes before exiting.',
-      ].join('\n'),
+      invoker: harnessInvoker,
+      onRetry: (attempt, err) => {
+        log.warn(`[${slug}] Goal supervisor transient failure (attempt ${attempt}/${maxRetries}): ${err?.message || err}; retrying...`);
+      },
     });
 
     // The isolated worktree starts clean, so smart staging cannot capture unrelated user files.

@@ -107,6 +107,18 @@ tasks:
 - Dependencies belong to real interface/data dependencies (`dependsOn`), not synthetic fan-in/fan-out heuristics. Deterministic `tasks.yaml` compilation only infers per-task scope from spec test mappings and leaves dependency edges empty unless authored.
 - When `tasks.yaml` is auto-compiled at `apply` start, `tasks.md` is rendered as its read-only projection; hand-authored micro checklists with file/class names should not become a second source of truth. `asdlc lint` warns on task-count spikes (>15) and tasks that mirror the full Impact envelope.
 
+**Task-scoped test plan (project config stays project-owned):**
+- `.sdd/policy.yaml` `test.runner` remains the project-level trusted integration gate; the tool never hardcodes workspace names or project command conventions.
+- For each task, the runner derives a task-scoped plan from the committed tree: it groups changed test files by nearest workspace/module manifest (`package.json`, `go.mod`, `pyproject.toml`, `Cargo.toml`, Gradle/Maven) and runs each group from its workspace directory (e.g. `npm run test:unit -- test/foo.test.ts`, `go test ./pkg/x`, `pytest tests/test_x.py`). Multi-workspace tasks produce multiple steps whose reports are aggregated.
+- Projects with custom conventions can declare an explicit generic template in `.sdd/policy.yaml`:
+  ```yaml
+  test:
+    runner: npm run test:unit --workspaces --if-present
+    task_runner: "npm run test:unit --workspace {workspace} -- {files}"
+  ```
+  Placeholders: `{workspace}` (repo-relative workspace/module dir), `{files}` (test files relative to the workspace cwd), `{repo_files}` (repo-relative files), `{runner}` (the configured `test.runner`).
+- The task plan never silently treats a project runner that only covers another workspace as a valid Red/Green result: red-phase outcomes distinguish `tests_passed` from `compile_or_env`, and an explicit workspace-scope mismatch fails with `invalid_red_report:runner_scope_mismatch` instead of the misleading `not_assertion_failure`.
+
 ---
 
 ## 3. Lint, Apply & Inspect DAG Status
@@ -130,7 +142,7 @@ tasks:
    asdlc go <ID> --from-pr <PR>                 # Legacy hands-off fix loop for Implementation PR comments
    ```
    `asdlc apply` / `asdlc go` validates `runner.mode` against the change's effective risk level, confidence, and `mandatory_human_review` (and preserves Single-PR topology if a change escalated `L1 -> L2` during implementation with `escalatedInImpl: true`).
-  Liveness uses `runner.stall_timeout_ms` (default `300000` = 5m with no harness event/output or worktree file change) as the inactivity watchdog; `runner.task_timeout_ms` / `task.timeoutMs` (default `900000`) remains the hard cumulative ceiling even while heartbeats continue.
+  Liveness uses `runner.stall_timeout_ms` (default `300000` = 5m with no harness event/output or worktree file change) as the inactivity watchdog; `runner.task_timeout_ms` / `task.timeoutMs` (default `900000`) remains the hard cumulative ceiling even while heartbeats continue. Transient harness failures (stalled stream, WebSocket/transport timeout, connection reset) are retried with a fresh session up to `runner.transient_retries` (default `3`, i.e. initial attempt + 3 retries) before surfacing a blocked reason; the same retry policy applies to the goal supervisor and planning harness, while quota errors, aborts, deterministic failures, and hard timeouts are never retried.
 
    **TUI Output (Compact by Default; `--quiet` for Summary Only, `--verbose` for Full Logs):**
    ```text

@@ -260,6 +260,34 @@ test('TC-SP-07: Declared L1 but tampered history L2 is blocked by approve with L
   }
 });
 
+test('TC-SP-08b: escalated-in-impl single-PR metadata without a status field stays single-PR', () => {
+  const repo = setupRepo();
+  try {
+    createChange(repo, 'esc-single', { level: 'L2', workflowMode: 'spec-first', status: 'draft' });
+    const cdir = path.join(repo, 'openspec', 'changes', 'esc-single');
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), [
+      'schema: agentic-repo-change',
+      'level: "L2"',
+      'workflowMode: "spec-first"',
+      'escalatedInImpl: "true"',
+      'targetBranch: "main"',
+      'lastPrType: "impl"',
+      'prUrl: "https://github.com/akjamie/guandan/pull/60"',
+      '',
+    ].join('\n'));
+
+    const topo = resolveTopology({ repoRoot: repo, slug: 'esc-single' });
+    assert.equal(topo.isSinglePr, true, topo.reason);
+    assert.match(topo.reason, /escalation in implementation/);
+
+    assert.doesNotThrow(() => applyGuard('esc-single', { repoRoot: repo, targetBranch: 'main' }));
+    const meta = fs.readFileSync(path.join(cdir, '.openspec.yaml'), 'utf8');
+    assert.match(meta, /status:\s*"ready_for_impl"/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('TC-SP-08: Change with workflowMode: spec-first or --mode spec-first retains Track A', () => {
   const repo = setupRepo();
   try {
