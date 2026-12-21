@@ -2,6 +2,18 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.6.2] - 2026-12-21 — Generic Task-Scoped Test Plan & Transient Harness Retries
+
+### Fixed
+- **Task-level Red/Green test planning is now workspace/module-aware**: the runner derives a task-scoped plan from the committed tree instead of blindly reusing a project-level `test.runner` that may only cover another workspace. Changed test files are grouped by nearest workspace/module manifest (`package.json`, `go.mod`, `pyproject.toml`, `Cargo.toml`, Gradle/Maven) and each group runs from its own workspace directory (e.g. `npm run test:unit -- test/foo.test.ts`, `go test ./pkg/x`, `pytest tests/test_x.py`). Multi-workspace tasks produce multiple steps with aggregated structured reports. This fixes the failure where a rules-only policy runner made tests in another workspace pass at the Red commit.
+- **Accurate Red-phase diagnostics**: passing tests at the Red commit are reported as `invalid_red_report:tests_passed` (instead of misleading `not_assertion_failure`); an explicit trusted-runner workspace scope that does not cover changed test files is reported as `invalid_red_report:runner_scope_mismatch` with the uncovered files. Red-heal prompts now explain both cases.
+- **Goal supervisor diagnostics**: supervisor harness invocations now persist `goal-supervisor-r<N>.log` so stalls/failures are diagnosable.
+
+### Added
+- **Generic project-owned task runner contract**: optional `.sdd/policy.yaml` `test.task_runner` template with `{workspace}`, `{files}`, `{repo_files}`, and `{runner}` placeholders lets projects express custom conventions without hardcoding them in the tool.
+- **Transient harness retries**: stalled streams and WebSocket/transport failures retry with a fresh session up to `runner.transient_retries` (default `3`, i.e. initial attempt + 3 retries) and archive per-attempt logs (`.attempt-N.log`). Applied to task execution (including red-heal/self-heal), the goal supervisor, and the planning harness (default stall retries raised to `3`). Deterministic failures, quota/rate-limit errors, aborts, and hard timeouts are never retried.
+- Multi-step trusted test execution with aggregated TAP/JUnit/JSON/node-spec/unstructured reports in `runTrustedTestInWorktree`.
+
 ## [2.6.1] - 2026-12-20 — Slim `asdlc fix` Parameter Surface
 
 ### Changed
