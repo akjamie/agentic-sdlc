@@ -642,7 +642,7 @@ export function createApplyTui({
 
     if (status === 'paused') {
       if (state?.phase) writeLine(`  ${c.dim(`Phase: ${state.phase}`)}`);
-      if (pausedReason) writeLine(`  ${c.dim(`Reason: ${pausedReason}`)}`);
+      if (isVerbose && pausedReason) writeLine(`  ${c.dim(`Reason: ${pausedReason}`)}`);
       writeLine(`  ${c.dim(`Next: run \`asdlc apply ${slug}\` to continue, or \`asdlc status ${slug}\` for details.`)}`);
     } else if (status !== 'completed') {
       writeLine(`  ${c.dim(`Next: run \`asdlc status ${slug}\` to inspect blocked tasks.`)}`);
@@ -767,8 +767,8 @@ export function createPlanTui({
       activeLabel = `waiting on '${harness}' (no output ${idleSec}s${stallLabel})`;
       if (idleSec >= 60 && idleSec - lastIdleLogged >= 60) {
         lastIdleLogged = idleSec;
-        const logHint = activeLogPath ? ` · log: ${activeLogPath}` : '';
-        writeLine(`  ${c.dim(`… '${harness}' is working on a reasoning step (CLI outputs at step boundaries; ${idleSec}s since last event · total ${totalSec}s)${logHint} — Ctrl+C to abort`)}`);
+        const logHint = isVerbose && activeLogPath ? ` · log: ${activeLogPath}` : '';
+        writeLine(`  ${c.dim(`… waiting on '${harness}' (${idleSec}s idle · ${totalSec}s total)${logHint}`)}`);
       } else {
         renderSpinner();
       }

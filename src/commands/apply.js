@@ -224,20 +224,26 @@ function loadPrCommitMessages(repoRoot, branch, emitWarn) {
   return raw.split(/\r?\n\r?\n/).filter(Boolean);
 }
 
-function printTriageThreads(triage, prRef) {
+function printTriageThreads(triage, prRef, { verbose = false, showManualHint = true } = {}) {
   const sections = [
     ['SUGGESTION_BLOCK', triage.suggestionThreads],
     ['ACTION_REQUIRED', triage.actionableThreads],
     ['INFORMATIONAL_QUESTION', triage.questionThreads],
   ];
+  const maxPerSection = verbose ? Infinity : 5;
   for (const [label, threads] of sections) {
-    for (const t of threads) {
+    if (!Array.isArray(threads) || threads.length === 0) continue;
+    const shown = threads.slice(0, maxPerSection);
+    for (const t of shown) {
       const loc = t.path ? `${t.path}${t.line ? `:${t.line}` : ''}` : 'PR';
-      const snippet = String(t.latestBody || t.body || '').replace(/\s+/g, ' ').slice(0, 140);
+      const snippet = formatFindingSnippet(t.latestBody || t.body || '', verbose ? 160 : 100);
       log.info(`  [${label}] ${t.id || 'n/a'} (${loc}) @${t.latestAuthor || 'reviewer'}: ${snippet}`);
     }
+    if (threads.length > shown.length) {
+      log.info(`  … +${threads.length - shown.length} more ${label} thread(s) (run with --verbose to list all)`);
+    }
   }
-  if (triage.unaddressedCount > 0) {
+  if (showManualHint && triage.unaddressedCount > 0) {
     log.info(`  -> After fixing & committing with '(ref: #<threadId>)', resolve via: asdlc fix ${prRef} --resolve-thread <threadId>`);
   }
 }
@@ -801,7 +807,10 @@ export function applyGuard(changeId, opts = {}) {
         includeAdvisory: Boolean(opts.includeAdvisory),
       }));
     }
-    printTriageThreads(triage, prRef);
+    printTriageThreads(triage, prRef, {
+      verbose: Boolean(opts.verbose),
+      showManualHint: !opts.includeAdvisory || Boolean(opts.dryRun),
+    });
     if (opts._triageOut && typeof opts._triageOut === 'object') {
       opts._triageOut.prRef = prRef;
       opts._triageOut.branch = branch;
@@ -1592,10 +1601,11 @@ export async function executeApply(changeId, opts = {}) {
     }
     if (fixTargets.length === 0) {
       if (deferredAdvisory.length > 0) {
-        log.warn(`[PR #${prRef}] No in-envelope actionable review comments to fix; ${deferredAdvisory.length} finding(s) require a spec/Impact update or follow-up PR:`);
+        log.warn(`[PR #${prRef}] No in-envelope actionable review comments to fix; ${deferredAdvisory.length} deferred finding(s) require a spec/Impact update or follow-up PR.`);
         for (const f of deferredAdvisory) {
-          const snippet = String(f.body || '').replace(/\s+/g, ' ').slice(0, 160);
-          log.warn(`  [DEFERRED:${f.severity}] ${snippet}${f.outOfEnvelopePaths?.length ? ` (outside Impact: ${f.outOfEnvelopePaths.join(', ')})` : ''}`);
+          const where = f.outOfEnvelopePaths?.length ? f.outOfEnvelopePaths.join(', ') : 'outside Impact';
+          log.warn(`  [DEFERRED:${f.severity}] ${where}`);
+          if (opts.verbose) log.info(`    ${formatFindingSnippet(f.body, 140)}`);
         }
         return 0;
       }
@@ -1851,7 +1861,7 @@ export async function executeApply(changeId, opts = {}) {
       try {
         const refs = addressedIssueComments.map((id) => `\`${id}\``).join(', ');
         const deferredNote = deferredAdvisory.length > 0
-          ? `\n\nDeferred out-of-envelope finding(s) (require spec/Impact update or follow-up PR):\n${deferredAdvisory.map((f) => `- [${f.severity}] ${String(f.body || '').replace(/\s+/g, ' ').slice(0, 180)}${f.outOfEnvelopePaths?.length ? ` (touches: ${f.outOfEnvelopePaths.join(', ')})` : ''}`).join('\n')}`
+          ? `\n\nDeferred out-of-envelope finding(s) (require spec/Impact update or follow-up PR):\n${deferredAdvisory.map((f) => `- [${f.severity}] ${formatFindingSnippet(f.body, 140)}${f.outOfEnvelopePaths?.length ? ` (touches: ${f.outOfEnvelopePaths.join(', ')})` : ''}`).join('\n')}`
           : '';
         forge.postComment({
           pr: prRef,
