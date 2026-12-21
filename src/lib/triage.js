@@ -223,6 +223,30 @@ export function isActionableAsdlcReviewComment(body) {
 }
 
 /**
+ * Extracts repo-relative file paths explicitly referenced in review text
+ * (requires at least one directory separator so bare filenames like `decision.ts`
+ * are not mistaken for a repo path).
+ */
+export function extractReferencedPaths(text) {
+  const cleaned = String(text ?? '')
+    .replace(/`/g, ' ')
+    .replace(/\bhttps?:\/\/[^\s)]+/gi, ' ');
+  const found = new Set();
+  const re = /(?:^|[\s("'“\[*:])((?:\.?[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,12})/g;
+  let match;
+  while ((match = re.exec(cleaned)) !== null) {
+    const p = match[1]
+      .replace(/^\.\//, '')
+      .replace(/^\/+/, '')
+      .replace(/[),.;:]+$/, '');
+    if (!p.includes('/')) continue;
+    if (/^(?:node_modules|https?:)\//i.test(p)) continue;
+    found.add(p);
+  }
+  return [...found].sort();
+}
+
+/**
  * Extracts non-blocking Major/Advisory findings from a structured asdlc review
  * summary (APPROVE verdict with advisory notes). These findings are intentionally
  * NOT part of `topComments`/`requiresFixCommit` (so APPROVE never auto-triggers a
@@ -321,14 +345,21 @@ export function triagePullRequest(prPayload = {}, { commitMessages = [], agentLo
       if (!isActionableAsdlcReviewComment(body)) {
         const findings = extractStructuredAdvisoryFindings(body);
         if (findings.length > 0) {
-          const formatted = findings
-            .map((f, idx) => `${idx + 1}. [${f.severity}] ${f.body}`)
-            .join('\n\n');
-          advisoryFindings.push(...findings.map((f, idx) => ({
-            commentId: c.id,
+          const annotatedFindings = findings.map((f, idx) => ({
             index: idx + 1,
             severity: f.severity,
             body: f.body,
+            paths: extractReferencedPaths(f.body),
+          }));
+          const formatted = annotatedFindings
+            .map((f) => `${f.index}. [${f.severity}] ${f.body}`)
+            .join('\n\n');
+          advisoryFindings.push(...annotatedFindings.map((f) => ({
+            commentId: c.id,
+            index: f.index,
+            severity: f.severity,
+            body: f.body,
+            paths: f.paths,
           })));
           advisoryComments.push({
             id: c.id,
@@ -336,7 +367,7 @@ export function triagePullRequest(prPayload = {}, { commitMessages = [], agentLo
             body: formatted,
             isIssueComment: true,
             advisoryOnly: true,
-            findings,
+            findings: annotatedFindings,
             classification: {
               category: 'A',
               intent: 'ACTION_REQUIRED',
