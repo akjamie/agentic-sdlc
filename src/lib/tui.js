@@ -59,6 +59,12 @@ export function humanizeReason(reason = '') {
   if (r === 'invalid_red_report:compile_or_env') {
     return 'compile/env error during TDD red phase (will auto-retry on resume)';
   }
+  if (r === 'invalid_red_report:tests_passed') {
+    return 'TDD red-phase tests passed (expected failure) (will auto-retry on resume)';
+  }
+  if (r === 'invalid_red_report:runner_scope_mismatch') {
+    return 'trusted test runner does not cover changed test files (will auto-retry on resume)';
+  }
   if (r.startsWith('invalid_red_report:')) {
     return `invalid TDD red phase (${r.slice('invalid_red_report:'.length)})`;
   }

@@ -9,6 +9,7 @@ import { loadPolicy, changeLockedPaths } from '../lib/policy.js';
 import { spawnSupervised, formatShellCommand, DEFAULT_TASK_TIMEOUT_MS, DEFAULT_STALL_TIMEOUT_MS } from './process.js';
 import { appendEvent, loadLedger, deriveState } from './ledger.js';
 import { runTrustedTestInWorktree, resolveTrustedTestCommand, isWorktreeClean, getDirtyWorktreePaths } from './testing.js';
+import { resolveTaskTestPlan } from './test-plan.js';
 import { isTestFile } from '../lib/tdd.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from './worktree.js';
 import { isScopeWithinEnvelope } from './tasks-schema.js';
@@ -27,6 +28,59 @@ export function harnessQuotaPauseReason(err) {
   if (err?.code !== 'HARNESS_QUOTA_EXCEEDED') return null;
   const stage = err.stage || (err.role === 'review' ? 'review' : 'impl');
   return `harness_quota_exceeded:${stage}${err.harness ? `:${err.harness}` : ''}`;
+}
+
+const TRANSIENT_TRANSPORT_RE = /(?:provider\.transport|Timed out waiting for WebSocket|WebSocket[^\n]*(?:timeout|timed out|closed|error)|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|socket hang up|fetch failed|UND_ERR_|network\s+(?:error|timeout)|stream\s+(?:closed|reset))/i;
+
+export function isTransientHarnessError(err) {
+  if (!err) return false;
+  if (err.code === 'HARNESS_STALLED') return true;
+  if (err.code === 'HARNESS_FAILED' && err.transient) return true;
+  return Boolean(err.transient);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Number.isFinite(ms) && ms >= 0 ? ms : 0));
+}
+
+function archiveHarnessLog(logPath, attempt) {
+  if (!logPath || !fs.existsSync(logPath)) return;
+  const archived = logPath.replace(/\.log$/i, `.attempt-${attempt}.log`);
+  try {
+    if (archived !== logPath) fs.renameSync(logPath, archived);
+  } catch { /* best-effort log archive */ }
+}
+
+/**
+ * Invoke a harness with bounded retries for transient stalls / transport failures.
+ * Deterministic failures, quota errors, aborts, and hard timeouts are never retried here.
+ */
+export async function invokeHarnessWithTransientRetry({
+  args,
+  maxRetries = 3,
+  retryDelayMs = 500,
+  shouldRetry = isTransientHarnessError,
+  onRetry = null,
+  signal = null,
+  invoker = invokeHarness,
+}) {
+  let retries = 0;
+  let currentArgs = args;
+  while (true) {
+    try {
+      return await invoker(currentArgs);
+    } catch (err) {
+      if (signal?.aborted || err?.code === 'ABORTED' || err?.code === 'HARNESS_QUOTA_EXCEEDED') throw err;
+      if (!shouldRetry(err) || retries >= maxRetries) throw err;
+      retries += 1;
+      archiveHarnessLog(currentArgs.logPath, retries);
+      currentArgs = { ...currentArgs, sessionId: null };
+      if (typeof onRetry === 'function') {
+        try { onRetry(retries, err); } catch { /* ignore progress callback errors */ }
+      }
+      if (retryDelayMs > 0) await sleep(retryDelayMs);
+    }
+  }
 }
 
 function extractHarnessErrorSummary(stderr = '', stdout = '') {
@@ -497,6 +551,7 @@ export async function invokeHarness({
   if (res.aborted) {
     fail(`Harness '${adapter.id}' aborted`, { code: 'ABORTED' });
   }
+  const combinedOutput = `${res.stdout || ''}\n${res.stderr || ''}`;
   if (res.idleTimedOut) {
     const stage = role === 'review' ? 'review' : 'impl';
     const err = new AsdlcError(
@@ -510,6 +565,8 @@ export async function invokeHarness({
     err.role = role;
     err.stage = stage;
     err.stallTimeoutMs = idleTimeoutMs;
+    err.transient = true;
+    err.logPath = logPath || null;
     throw err;
   }
   if (res.timedOut) {
@@ -533,10 +590,18 @@ export async function invokeHarness({
       err.detail = snippet;
       throw err;
     }
-    fail(`Harness '${adapter.id}' exited with code ${res.exitCode}${snippet ? `: ${snippet}` : ''}`, {
-      code: 'HARNESS_FAILED',
-      hint: logPath ? `Inspect diagnostic log at ${logPath}` : undefined,
-    });
+    const err = new AsdlcError(
+      `Harness '${adapter.id}' exited with code ${res.exitCode}${snippet ? `: ${snippet}` : ''}`,
+      {
+        code: 'HARNESS_FAILED',
+        hint: logPath ? `Inspect diagnostic log at ${logPath}` : undefined,
+      }
+    );
+    err.harness = adapter.id;
+    err.role = role;
+    err.logPath = logPath || null;
+    err.transient = TRANSIENT_TRANSPORT_RE.test(`${snippet}\n${combinedOutput}`);
+    throw err;
   }
 
   return {
@@ -611,6 +676,8 @@ export function createHarnessExecutor({
   onProgress = null,
   heartbeatMs = 30000,
   stallTimeoutMs = null,
+  transientRetries = null,
+  transientRetryDelayMs = 500,
   mode = 'guided',
 }) {
   let sharedImplSessionId = null;
@@ -689,6 +756,13 @@ export function createHarnessExecutor({
     // Green self-heal so a single task attempt can never silently outlive its timeout.
     // Deterministic test runs have their own per-run timeouts and do not consume it.
     let harnessBudgetRemainingMs = taskTimeoutMs;
+    const policyTransientRetries = Number(pol?.runner?.transient_retries);
+    const maxTransientRetries = Number.isInteger(transientRetries) && transientRetries >= 0
+      ? transientRetries
+      : (Number.isInteger(policyTransientRetries) && policyTransientRetries >= 0 ? policyTransientRetries : 3);
+    const transientDelayMs = Number.isFinite(Number(transientRetryDelayMs)) && Number(transientRetryDelayMs) >= 0
+      ? Number(transientRetryDelayMs)
+      : 500;
     let lastActivityAt = startedAt;
     let lastIdleLogAt = startedAt;
     let prevSnap = snapshotWorktreeFiles();
@@ -773,7 +847,7 @@ export function createHarnessExecutor({
         });
       }
     };
-    const invokeWithinBudget = async (invokeArgs) => {
+    const invokeWithinBudgetOnce = async (invokeArgs) => {
       if (harnessBudgetRemainingMs <= 0) {
         const err = new Error(`Task '${task.id}' harness budget exhausted after ${taskTimeoutMs}ms`);
         err.code = 'HARNESS_TIMEOUT';
@@ -794,6 +868,34 @@ export function createHarnessExecutor({
         throw err;
       } finally {
         harnessBudgetRemainingMs = Math.max(0, harnessBudgetRemainingMs - (Date.now() - callStartedAt));
+      }
+    };
+    const invokeWithinBudget = async (invokeArgs) => {
+      let retries = 0;
+      let currentArgs = invokeArgs;
+      while (true) {
+        try {
+          return await invokeWithinBudgetOnce(currentArgs);
+        } catch (err) {
+          if (signal?.aborted || err?.code === 'ABORTED' || err?.code === 'HARNESS_QUOTA_EXCEEDED') throw err;
+          if (!isTransientHarnessError(err) || retries >= maxTransientRetries) throw err;
+          // A stalled/transport-failed attempt that consumed the budget should surface its
+          // real stall reason instead of being overwritten by a synthetic budget timeout.
+          if (harnessBudgetRemainingMs <= 0) throw err;
+          retries += 1;
+          archiveHarnessLog(currentArgs.logPath, retries);
+          currentArgs = { ...currentArgs, sessionId: null };
+          emitProg({
+            type: 'harness_retry',
+            taskId: task.id,
+            attempt: retries,
+            maxRetries: maxTransientRetries,
+            code: err?.code || null,
+            reason: err?.message || null,
+            harness,
+          });
+          if (transientDelayMs > 0) await sleep(transientDelayMs);
+        }
       }
     };
     const baseInvokeArgs = {
@@ -935,46 +1037,23 @@ export function createHarnessExecutor({
       .map((f) => f.trim().replace(/\\/g, '/'))
       .filter((f) => f && isTestFile(f) && fs.existsSync(path.join(worktreePath, f)));
     const scopedTestFiles = [...new Set(taskScopeTestFiles.length > 0 ? taskScopeTestFiles : committedTestFiles)];
-    let effectiveTaskTestCmd = testCommandOverride;
-    let taskAllowUnstructured = undefined;
-    if (!effectiveTaskTestCmd && scopedTestFiles.length > 0) {
+    const trustedCommandAtGreen = (() => {
       try {
-        const baseTrusted = resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath });
-        if (baseTrusted.source === 'greenfield:allowlisted' || baseTrusted.source.endsWith(':package.json')) {
-          taskAllowUnstructured = true;
-        }
-        if (/^(?:npm\s+test|npx(?:\s+--no-install)?\s+vitest\s+run|npx\s+jest|node\s+--test)\s*$/i.test(baseTrusted.command)) {
-          // If all scoped test files belong to one workspace with its own package.json test script,
-          // run via `npm test --prefix <ws>` so workspace vitest.config (e.g. jsdom/setupFiles) is loaded.
-          const wsDirs = [...new Set(scopedTestFiles.map((f) => {
-            const parts = f.replace(/\\/g, '/').split('/');
-            return (parts.length >= 3 && (parts[0] === 'apps' || parts[0] === 'packages')) ? `${parts[0]}/${parts[1]}` : '';
-          }))];
-          const singleWs = wsDirs.length === 1 && wsDirs[0] ? wsDirs[0] : null;
-          let usedWsPrefix = false;
-          if (singleWs) {
-            const wsPkgPath = path.join(worktreePath, singleWs, 'package.json');
-            if (fs.existsSync(wsPkgPath)) {
-              try {
-                const wsPkg = JSON.parse(fs.readFileSync(wsPkgPath, 'utf8'));
-                if (wsPkg?.scripts?.test && !/no test specified/i.test(wsPkg.scripts.test)) {
-                  const relFiles = scopedTestFiles.map((f) => {
-                    const rel = f.replace(/\\/g, '/').slice(singleWs.length + 1);
-                    return /\s/.test(rel) ? `"${rel}"` : rel;
-                  }).join(' ');
-                  effectiveTaskTestCmd = `npm test --prefix "${singleWs}" -- ${relFiles}`;
-                  usedWsPrefix = true;
-                }
-              } catch { /* ignore invalid workspace package.json */ }
-            }
-          }
-          if (!usedWsPrefix) {
-            const quoted = scopedTestFiles.map((p) => (/\s/.test(p) ? `"${p}"` : p)).join(' ');
-            effectiveTaskTestCmd = `${baseTrusted.command} ${quoted}`;
-          }
-        }
-      } catch { /* fallback to default resolution */ }
-    }
+        return resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath });
+      } catch {
+        return null;
+      }
+    })();
+    const planForTree = () => resolveTaskTestPlan({
+      repoRoot,
+      worktreePath,
+      baseRef,
+      policy: pol,
+      changedTestFiles: scopedTestFiles,
+      commandOverride: testCommandOverride,
+      trustedCommandInfo: trustedCommandAtGreen,
+    });
+    const stepsForPlan = (plan) => plan.steps.map((s) => ({ ...s, source: plan.source }));
 
     let redReportDigest = null;
     let redInvalidReason = null;
@@ -987,6 +1066,7 @@ export function createHarnessExecutor({
         if (coOut === null) {
           return { blocked: true, reason: `red_worktree_checkout_failed:${rCommit}` };
         }
+        const redPlan = planForTree();
         const redRun = await timedTrustedTest({
           repoRoot,
           worktreePath,
@@ -995,8 +1075,8 @@ export function createHarnessExecutor({
           runId: effectiveRunId,
           testSlotCapacity,
           signal,
-          commandOverride: effectiveTaskTestCmd,
-          allowUnstructured: taskAllowUnstructured,
+          steps: stepsForPlan(redPlan),
+          allowUnstructured: redPlan.allowUnstructured,
           requireClean: true,
           ignorePrefixes: inPlaceIgnore,
         });
@@ -1005,10 +1085,17 @@ export function createHarnessExecutor({
           && bootstrapManifests.some((m) => !fs.existsSync(path.join(worktreePath, m)) && git(['cat-file', '-e', `${gCommit}:${m}`], worktreePath, { allowFail: true }) !== null);
         if (!redRun.report.isValidRed && !isGreenfieldBootstrapRed) {
           const detail = `${redRun.stdout || ''}\n${redRun.stderr || ''}`.trim().slice(-1200);
+          let reasonKind;
+          if (redPlan.coverageMismatch) reasonKind = 'runner_scope_mismatch';
+          else if (redRun.report.passed) reasonKind = 'tests_passed';
+          else reasonKind = redRun.report.errorKind || 'unstructured_failure';
+          const mismatchDetail = redPlan.coverageMismatch
+            ? `\n[trusted runner scope '${redPlan.coverageMismatch.policyScope}' does not cover changed test file(s): ${redPlan.coverageMismatch.files.join(', ')}]`
+            : '';
           return {
             ok: false,
-            reason: `invalid_red_report:${redRun.report.errorKind || 'not_assertion_failure'}`,
-            detail,
+            reason: `invalid_red_report:${reasonKind}`,
+            detail: `${detail}${mismatchDetail}`,
           };
         }
         return { ok: true, digest: redRun.report.isValidRed ? redRun.report.reportDigest : null };
@@ -1038,6 +1125,12 @@ export function createHarnessExecutor({
                 '',
                 `CRITICAL TDD CORRECTION (${redCheck.reason}):`,
                 'Your previous attempt failed TDD Red-phase verification.',
+                redCheck.reason === 'invalid_red_report:tests_passed'
+                  ? 'The trusted test command PASSED at the RED commit. Either the tests do not assert the new behavior yet, or the project test runner did not execute the changed test files.'
+                  : '',
+                redCheck.reason === 'invalid_red_report:runner_scope_mismatch'
+                  ? 'The project trusted runner scope does not cover the changed test files. Ensure the changed tests live in a discoverable workspace/module (with its manifest/test script) or ask the project to configure test.task_runner.'
+                  : '',
                 redCheck.detail ? `Red test output:\n\`\`\`\n${redCheck.detail}\n\`\`\`` : '',
                 'You MUST produce two commits in order (no third test commit after green):',
                 '1) Red commit: add/update ALL tests that fail against unimplemented/buggy behavior, including existing tests/fixtures whose expectations change; they must compile cleanly and genuinely FAIL with assertion error(s).',
@@ -1087,36 +1180,28 @@ export function createHarnessExecutor({
       }
     }
 
-    // M2: Runner executes the trusted test command on a clean committed tree and binds digests
-    let testRun = await timedTrustedTest({
-      repoRoot,
-      worktreePath,
-      baseRef,
-      taskId: task.id,
-      runId: effectiveRunId,
-      testSlotCapacity,
-      signal,
-      commandOverride: effectiveTaskTestCmd,
-      allowUnstructured: taskAllowUnstructured,
-      requireClean: true,
-      ignorePrefixes: inPlaceIgnore,
-    });
-
-    if (!testRun.report.passed && (testRun.report.errorKind === 'assertion' || testRun.exitCode === 1) && !signal?.aborted) {
-      // Absorb transient performance/timing jitter before spending an LLM self-heal round
-      testRun = await timedTrustedTest({
+    // M2: Runner executes the trusted test plan on a clean committed tree and binds digests
+    const runGreenTrusted = async (taskIdSuffix) => {
+      const plan = planForTree();
+      return await timedTrustedTest({
         repoRoot,
         worktreePath,
         baseRef,
-        taskId: `${task.id}-retry`,
+        taskId: taskIdSuffix,
         runId: effectiveRunId,
         testSlotCapacity,
         signal,
-        commandOverride: effectiveTaskTestCmd,
-        allowUnstructured: taskAllowUnstructured,
+        steps: stepsForPlan(plan),
+        allowUnstructured: plan.allowUnstructured,
         requireClean: true,
         ignorePrefixes: inPlaceIgnore,
       });
+    };
+    let testRun = await runGreenTrusted(task.id);
+
+    if (!testRun.report.passed && (testRun.report.errorKind === 'assertion' || testRun.exitCode === 1) && !signal?.aborted) {
+      // Absorb transient performance/timing jitter before spending an LLM self-heal round
+      testRun = await runGreenTrusted(`${task.id}-retry`);
     }
 
     const maxTaskHealRounds = mode === 'goal' ? 2 : 0;
@@ -1155,19 +1240,7 @@ export function createHarnessExecutor({
           git(['commit', '-m', `fix(${task.id}): self-heal trusted test failure (round ${healRound})`], worktreePath, { allowFail: true });
         }
         greenCommit = git(['rev-parse', 'HEAD'], worktreePath, { allowFail: true })?.trim() || greenCommit;
-        testRun = await timedTrustedTest({
-          repoRoot,
-          worktreePath,
-          baseRef,
-          taskId: `${task.id}-healed-${healRound}`,
-          runId: effectiveRunId,
-          testSlotCapacity,
-          signal,
-          commandOverride: effectiveTaskTestCmd,
-          allowUnstructured: taskAllowUnstructured,
-          requireClean: true,
-          ignorePrefixes: inPlaceIgnore,
-        });
+        testRun = await runGreenTrusted(`${task.id}-healed-${healRound}`);
       } catch (healErr) {
         if (healErr?.code === 'HARNESS_QUOTA_EXCEEDED' || healErr?.code === 'ABORTED') throw healErr;
         if (healErr?.code === 'HARNESS_STALLED') {

@@ -76,6 +76,9 @@ export function validatePolicyObject(policy) {
       if (test.allow_unstructured !== undefined && typeof test.allow_unstructured !== 'boolean') {
         addErr(errors, 'test.allow_unstructured', 'test.allow_unstructured must be boolean');
       }
+      if (test.task_runner !== undefined && (typeof test.task_runner !== 'string' || !test.task_runner.trim())) {
+        addErr(errors, 'test.task_runner', 'test.task_runner must be a non-empty string template');
+      }
     }
   }
   const runner = policy.runner;
@@ -92,6 +95,14 @@ export function validatePolicyObject(policy) {
       if (runner.max_task_retries !== undefined
         && !(Number.isInteger(runner.max_task_retries) && runner.max_task_retries >= 0)) {
         addErr(errors, 'runner.max_task_retries', 'runner.max_task_retries must be a non-negative integer');
+      }
+      if (runner.transient_retries !== undefined
+        && !(Number.isInteger(runner.transient_retries) && runner.transient_retries >= 0)) {
+        addErr(errors, 'runner.transient_retries', 'runner.transient_retries must be a non-negative integer');
+      }
+      if (runner.plan_stall_retries !== undefined
+        && !(Number.isInteger(runner.plan_stall_retries) && runner.plan_stall_retries >= 0)) {
+        addErr(errors, 'runner.plan_stall_retries', 'runner.plan_stall_retries must be a non-negative integer');
       }
     }
   }

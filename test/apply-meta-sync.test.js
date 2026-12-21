@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { syncChangeMetadataBeforeReview, ensureTasksYamlForApply, runV2ApplyPipeline, restoreProtectedPrFixPaths } from '../src/commands/apply.js';
+import { runChangeDag } from '../src/run/runner.js';
 import { parseJsonOutput } from '../src/run/harness.js';
 
 function gitExec(args, cwd) {
@@ -134,6 +135,53 @@ test('restoreProtectedPrFixPaths rejects a preFixHead that diverged from current
       () => restoreProtectedPrFixPaths({ repoRoot: repo, preFixHead: divergentHead }),
       (err) => err?.code === 'PR_FIX_HEAD_DIVERGED',
     );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('runChangeDag --in-place preserves pre-run uncommitted change metadata across forced task checkouts', async () => {
+  const slug = 'inplace-meta';
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-inplace-meta-'));
+  try {
+    gitExec(['init', '-q', '-b', 'main'], repo);
+    gitExec(['config', 'user.name', 't'], repo);
+    gitExec(['config', 'user.email', 't@x'], repo);
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.sdd', 'changes', slug), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src', 'a'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'test', 'a'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a', 'app.js'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'test', 'a', 'app.test.js'), '// test\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: "L1"\nworkflowMode: "single-pr"\nstatus: "ready_for_impl"\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n\n## Impact\n\n```yaml\npaths:\n  - src/a/**\n  - test/a/**\n```\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, 'specs', 'core', 'spec.md'), '## Purpose\nDemo.\n## ADDED Requirements\n### Requirement: Demo\nSHALL work.\n#### Scenario: S\n- **GIVEN** a\n- **WHEN** b\n- **THEN** c\n- [ ] AC1: ok (test: test/a/app.test.js)\n## Test Strategy\nUnit\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '# Tasks\n\n- [ ] T1\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.sdd', 'changes', slug, 'tasks.yaml'), 'version: 1\ntasks:\n  - id: T1\n    title: Impl\n    ac: [AC1]\n    scope: [src/a/**]\n', 'utf8');
+    gitExec(['add', '-A'], repo);
+    gitExec(['commit', '-q', '-m', 'init'], repo);
+
+    // Simulate applyGuard metadata written to the working tree before the in-place run.
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: "L1"\nworkflowMode: "single-pr"\nstatus: "ready_for_impl"\ntargetBranch: "main"\nrunnerMode: "goal"\n', 'utf8');
+
+    const res = await runChangeDag(slug, {
+      repoRoot: repo,
+      baseRef: 'main',
+      concurrency: 1,
+      inPlace: true,
+      executor: async ({ worktreePath }) => {
+        fs.writeFileSync(path.join(worktreePath, 'src', 'a', 'app.js'), 'export const a = 2;\n', 'utf8');
+        gitExec(['add', 'src/a/app.js'], worktreePath);
+        gitExec(['commit', '-q', '-m', 'feat: change a'], worktreePath);
+        const sha = gitExec(['rev-parse', 'HEAD'], worktreePath);
+        return { greenCommit: sha };
+      },
+    });
+    assert.equal(res.status, 'completed', JSON.stringify({ reason: res.pausedReason, state: res.state }));
+    const meta = fs.readFileSync(path.join(cdir, '.openspec.yaml'), 'utf8');
+    assert.match(meta, /targetBranch: "main"/);
+    assert.match(meta, /runnerMode: "goal"/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

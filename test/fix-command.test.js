@@ -269,6 +269,56 @@ test('fix: routes an Implementation PR to impl triage with change ID resolved fr
   }
 });
 
+test('fix: implementation PR escalated in-place (no status field) is not blocked by NOT_APPROVED', async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-fix-escalated-'));
+  try {
+    git(['init', '-q', '-b', 'main'], repo);
+    git(['config', 'user.email', 'test@example.com'], repo);
+    git(['config', 'user.name', 'Test'], repo);
+    const cdir = path.join(repo, 'openspec', 'changes', 'm2-bot-v1');
+    fs.mkdirSync(path.join(cdir, 'specs', 'bot-decision'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), [
+      'schema: agentic-repo-change',
+      'level: "L2"',
+      'workflowMode: "spec-first"',
+      'escalatedInImpl: "true"',
+      'targetBranch: "main"',
+      'lastPrType: "impl"',
+      'prUrl: "https://github.com/akjamie/guandan/pull/60"',
+      '',
+    ].join('\n'));
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '- [x] 1.1 Done\n');
+    git(['add', '.'], repo);
+    git(['commit', '-qm', 'init'], repo);
+    git(['checkout', '-qb', 'asdlc/int/m2-bot-v1/run-mxwmtadk-bbbd54'], repo);
+
+    const forge = {
+      fetchThreads: () => ({
+        state: 'OPEN',
+        mergedAt: null,
+        title: 'impl(m2-bot-v1): Bot decisions',
+        labels: ['asdlc:impl-review', 'impl'],
+        baseRefName: 'main',
+        reviewDecision: null,
+        warnings: [],
+        headRefName: 'asdlc/int/m2-bot-v1/run-mxwmtadk-bbbd54',
+        headRefOid: git(['rev-parse', 'HEAD'], repo),
+        threads: [],
+        issueComments: [],
+        reviews: [],
+      }),
+    };
+
+    const { stdout } = await captureStd(async () => {
+      const code = await fixPr('60', { repoRoot: repo, forge, agent: true });
+      assert.equal(code, 0);
+    });
+    assert.match(stdout, /\[PR #60\] Implementation PR -> change 'm2-bot-v1'/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('fix: refuses merged Spec PR with approve hint and merged Impl PR with archive hint', async () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-fix-merged-'));
   try {
