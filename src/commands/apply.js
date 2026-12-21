@@ -625,7 +625,8 @@ export function applyGuard(changeId, opts = {}) {
       return 0;
     }
 
-    log.info(`[PR #${prRef}] Triaged review feedback (Round ${triage.round}/${triage.maxRounds}): ${triage.actionableThreads.length} actionable, ${triage.questionThreads.length} question(s), ${triage.suggestionThreads.length} suggestion(s), ${triage.topComments?.length || 0} PR comment(s).`);
+    const advisoryCount = (triage.advisoryFindings || []).length;
+    log.info(`[PR #${prRef}] Triaged review feedback (Round ${triage.round}/${triage.maxRounds}): ${triage.actionableThreads.length} actionable, ${triage.questionThreads.length} question(s), ${triage.suggestionThreads.length} suggestion(s), ${triage.topComments?.length || 0} PR comment(s)${advisoryCount ? `, ${advisoryCount} advisory finding(s)` : ''}.`);
     printTriageThreads(triage, prRef);
     if (opts._triageOut && typeof opts._triageOut === 'object') {
       opts._triageOut.prRef = prRef;
@@ -640,7 +641,14 @@ export function applyGuard(changeId, opts = {}) {
         ...triage.actionableThreads,
         ...triage.suggestionThreads,
         ...(triage.topComments || []).filter((c) => c.classification?.requiresCodeOrSpecEdit === true),
+        ...(opts.includeAdvisory ? (triage.advisoryComments || []) : []),
       ];
+    }
+    if (opts.includeAdvisory && (triage.advisoryFindings || []).length > 0 && !opts.json && !opts.quiet) {
+      for (const f of triage.advisoryFindings) {
+        const snippet = String(f.body || '').replace(/\s+/g, ' ').slice(0, 140);
+        log.info(`  [ADVISORY:${f.severity}] ${snippet}`);
+      }
     }
   }
 

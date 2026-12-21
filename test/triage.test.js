@@ -124,6 +124,10 @@ test('triagePullRequest: APPROVE asdlc review summary is not actionable; REQUEST
   assert.equal(triagedApprove.topComments.length, 0);
   assert.equal(triagedApprove.requiresFixCommit, false);
   assert.equal(triagedApprove.hasHumanFeedback, false);
+  assert.equal(triagedApprove.advisoryFindings.length, 1);
+  assert.equal(triagedApprove.advisoryFindings[0].severity, 'advisory');
+  assert.match(triagedApprove.advisoryFindings[0].body, /duplicated validator/);
+  assert.equal(triagedApprove.advisoryComments.length, 1);
 
   const triagedRequest = triagePullRequest({
     ...prPayload,
@@ -132,6 +136,36 @@ test('triagePullRequest: APPROVE asdlc review summary is not actionable; REQUEST
   assert.equal(triagedRequest.topComments.length, 1);
   assert.equal(triagedRequest.topComments[0].classification.requiresCodeOrSpecEdit, true);
   assert.equal(triagedRequest.requiresFixCommit, true);
+});
+
+test('triagePullRequest: extracts Major and Advisory findings from APPROVE summary without auto-triggering', () => {
+  const anchor = '<!-- asdlc:review-round:1 -->';
+  const body = [
+    anchor,
+    '## AI Implementation Review — `demo`',
+    '> **Verdict**: ✅ APPROVE',
+    '### 🟡 Major Findings (Introduced)',
+    '- **ID**: `R1-#1`',
+    '  - **Defect**: CI does not run the new package tests.',
+    '  - **Action Required**: Extend CI to run `packages/bot`.',
+    '### 🟢 Advisory Notes',
+    '1. **[Advisory]** `decision.ts` fallback path is untested; consider asserting equality.',
+    '2. **[Advisory]** remove the unused import in `decision.test.ts`.',
+    '### ⚪ Tech Debt: Pre-existing Codebase Observations',
+    '- **ID**: `DEBT-#1`',
+    '  - **Defect**: pre-existing build order issue.',
+  ].join('\n');
+  const triage = triagePullRequest({
+    issueComments: [{ id: 'IC_review', author: { login: 'akjamie' }, body }],
+    reviewThreads: [],
+  });
+  assert.equal(triage.topComments.length, 0);
+  assert.equal(triage.requiresFixCommit, false, 'APPROVE advisory findings must not auto-trigger fix loops');
+  assert.equal(triage.advisoryFindings.length, 3);
+  assert.deepEqual(triage.advisoryFindings.map((f) => f.severity), ['major', 'advisory', 'advisory']);
+  assert.match(triage.advisoryFindings[0].body, /R1-#1/);
+  assert.match(triage.advisoryFindings[1].body, /fallback path is untested/);
+  assert.doesNotMatch(triage.advisoryComments[0].body, /DEBT-#1/, 'pre-existing tech debt is not a PR fix target');
 });
 
 test('triagePullRequest: flags hasHumanFeedback even when reviewDecision is COMMENTED (never missed)', () => {
@@ -366,6 +400,69 @@ test('applyGuard --from-pr triage is read-only: APPROVE summary does not trigger
     assert.equal(fs.readFileSync(path.join(cdir, '.openspec.yaml'), 'utf8'), meta);
     assert.equal(fs.existsSync(path.join(cdir, 'risk-history.jsonl')), false);
     assert.equal(fs.existsSync(path.join(cdir, 'risk-assessment.yaml')), false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('applyGuard --from-pr: includeAdvisory exposes APPROVE advisory findings as fix targets', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { applyGuard } = await import('../src/commands/apply.js');
+
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-frompr-advisory-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    const cdir = path.join(repo, 'openspec', 'changes', 'fix-pr');
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: L1\nworkflowMode: "single-pr"\nstatus: draft\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '- [x] 1.1 Done\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, '.agent-assess.json'), '{}\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+
+    const approveSummary = [
+      '<!-- asdlc:review-round:1 -->',
+      '## AI Implementation Review',
+      '> **Verdict**: ✅ APPROVE',
+      '### 🔴 Blocking Findings (Introduced)',
+      'None.',
+      '### 🟢 Advisory Notes',
+      '1. **[Advisory]** remove the unused import in `decision.test.ts`.',
+    ].join('\n');
+    const prContext = {
+      issueComments: [{ id: 'IC_approve', author: { login: 'akjamie' }, body: approveSummary }],
+      reviewThreads: [],
+    };
+
+    const legacyOut = {};
+    applyGuard('fix-pr', {
+      repoRoot: repo,
+      protectedBranch: 'main',
+      fromPr: '54',
+      prContext,
+      quiet: true,
+      _triageOut: legacyOut,
+    });
+    assert.equal(legacyOut.fixTargets.length, 0, 'legacy apply --from-pr still ignores APPROVE advisory notes');
+
+    const fixOut = {};
+    applyGuard('fix-pr', {
+      repoRoot: repo,
+      protectedBranch: 'main',
+      fromPr: '54',
+      prContext,
+      quiet: true,
+      includeAdvisory: true,
+      _triageOut: fixOut,
+    });
+    assert.equal(fixOut.fixTargets.length, 1);
+    assert.equal(fixOut.fixTargets[0].advisoryOnly, true);
+    assert.match(fixOut.fixTargets[0].body, /remove the unused import/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

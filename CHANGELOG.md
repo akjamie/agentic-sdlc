@@ -2,6 +2,12 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.6.3] - 2026-12-21 — Fix Advisory Findings from Structured Review Summaries
+
+### Fixed
+- **`asdlc fix <PR>` now handles pending advisory/major findings from APPROVE review summaries**: structured `<!-- asdlc:review-round:N -->` comments with verdict APPROVE are still excluded from `topComments` / `requiresFixCommit` (so automatic APPROVE flows never trigger fix loops), but their `Major Findings (Introduced)` and `Advisory Notes` sections are now extracted into `triage.advisoryFindings` / `triage.advisoryComments`. Explicit `asdlc fix <PR>` includes those advisory findings as fix targets; legacy `apply --from-pr` auto-fix behavior is unchanged.
+- Triage human output reports the advisory finding count and lists each finding; `--dry-run --json` exposes `advisoryFindings` and `advisoryComments` in triage JSON.
+
 ## [2.6.2] - 2026-12-21 — Generic Task-Scoped Test Plan & Transient Harness Retries
 
 ### Fixed
