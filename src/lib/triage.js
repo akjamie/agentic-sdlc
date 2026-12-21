@@ -223,6 +223,60 @@ export function isActionableAsdlcReviewComment(body) {
 }
 
 /**
+ * Extracts non-blocking Major/Advisory findings from a structured asdlc review
+ * summary (APPROVE verdict with advisory notes). These findings are intentionally
+ * NOT part of `topComments`/`requiresFixCommit` (so APPROVE never auto-triggers a
+ * fix loop), but explicit `asdlc fix <PR>` can surface and address them.
+ */
+function extractStructuredAdvisoryFindings(body) {
+  const text = String(body ?? '');
+  if (!REVIEW_ROUND_ANCHOR_RE.test(text)) return [];
+  const lines = text.split(/\r?\n/);
+  const findings = [];
+
+  const collectSection = (headingRe, defaultSeverity) => {
+    const start = lines.findIndex((line) => headingRe.test(line));
+    if (start < 0) return;
+    let end = lines.length;
+    for (let i = start + 1; i < lines.length; i += 1) {
+      if (/^#{1,6}\s+/.test(lines[i]) || /^---\s*$/.test(lines[i])) {
+        end = i;
+        break;
+      }
+    }
+    const section = lines.slice(start + 1, end).map((l) => l.trim()).filter(Boolean);
+    if (section.length === 0) return;
+    if (section.every((l) => /^[-*]?\s*(none|n\/a|no\s+.*findings?)[.!]?$/i.test(l))) return;
+    const isItemStart = (line) => /^[-*]\s+\*\*ID\*\*\s*:/i.test(line)
+      || /^\d+\.\s+/.test(line)
+      || /^[-*]\s+\*\*\[(?:advisory|major|blocker|suggestion)/i.test(line);
+    const rawItems = [];
+    let current = null;
+    for (const line of section) {
+      if (isItemStart(line)) {
+        if (current) rawItems.push(current);
+        current = [line];
+      } else if (current) {
+        current.push(line);
+      } else {
+        current = [line];
+      }
+    }
+    if (current) rawItems.push(current);
+    for (const itemLines of rawItems) {
+      const itemText = itemLines.join('\n').trim();
+      if (!itemText) continue;
+      const severity = /\[advisory\]/i.test(itemText) ? 'advisory' : defaultSeverity;
+      findings.push({ severity, body: itemText });
+    }
+  };
+
+  collectSection(/^#{1,6}\s+.*Major Findings/i, 'major');
+  collectSection(/^#{1,6}\s+.*Advisory Notes/i, 'advisory');
+  return findings;
+}
+
+/**
  * Evaluates a full Pull Request payload through Tier 1 filtering + Tier 2 classification.
  * Captures actionable feedback regardless of whether reviewDecision is COMMENTED or CHANGES_REQUESTED.
  */
@@ -255,6 +309,8 @@ export function triagePullRequest(prPayload = {}, { commitMessages = [], agentLo
   // Also triage top-level issue/PR discussion comments if provided
   const addressedIds = extractAddressedThreadIds(commitMessages);
   const topComments = [];
+  const advisoryFindings = [];
+  const advisoryComments = [];
   for (const c of (prPayload.issueComments || [])) {
     if (c.id && addressedIds.has(String(c.id))) continue;
     const body = String(c.body || '');
@@ -262,7 +318,39 @@ export function triagePullRequest(prPayload = {}, { commitMessages = [], agentLo
     if (REVIEW_ROUND_ANCHOR_RE.test(body)) {
       // Structured asdlc review summaries are classified strictly by their
       // verdict/blocking findings, never by generic prose keyword heuristics.
-      if (!isActionableAsdlcReviewComment(body)) continue;
+      if (!isActionableAsdlcReviewComment(body)) {
+        const findings = extractStructuredAdvisoryFindings(body);
+        if (findings.length > 0) {
+          const formatted = findings
+            .map((f, idx) => `${idx + 1}. [${f.severity}] ${f.body}`)
+            .join('\n\n');
+          advisoryFindings.push(...findings.map((f, idx) => ({
+            commentId: c.id,
+            index: idx + 1,
+            severity: f.severity,
+            body: f.body,
+          })));
+          advisoryComments.push({
+            id: c.id,
+            author: login,
+            body: formatted,
+            isIssueComment: true,
+            advisoryOnly: true,
+            findings,
+            classification: {
+              category: 'A',
+              intent: 'ACTION_REQUIRED',
+              actionable: true,
+              requiresCodeOrSpecEdit: true,
+              suggestedText: null,
+              path: null,
+              line: null,
+              body: formatted,
+            },
+          });
+        }
+        continue;
+      }
       topComments.push({
         id: c.id,
         author: login,
@@ -311,6 +399,8 @@ export function triagePullRequest(prPayload = {}, { commitMessages = [], agentLo
     questionThreads,
     nonActionableThreads,
     topComments,
+    advisoryFindings,
+    advisoryComments,
     hasHumanFeedback,
     requiresFixCommit: actionableThreads.length > 0 || suggestionThreads.length > 0 || topComments.some((c) => c.classification.requiresCodeOrSpecEdit),
   };

@@ -306,7 +306,7 @@ export async function fixPr(prInput, opts = {}) {
     return await syncSpecFromPr(slug, specOpts);
   }
 
-  const implOpts = { ...opts, repoRoot, fromPr: prRef, forge, prContext };
+  const implOpts = { ...opts, repoRoot, fromPr: prRef, forge, prContext, includeAdvisory: true };
   if (previewOnly) {
     implOpts.dryRun = true;
     implOpts.fix = false;
