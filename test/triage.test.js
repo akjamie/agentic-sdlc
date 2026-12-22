@@ -716,3 +716,22 @@ test('selectAutoRepairableVerifyFailures and buildVerifyRepairPrompt separate co
   assert.match(prompt, /Allowed Scope \(Impact envelope; strictly enforced\): packages\/bot\/src\/decision\.ts/);
   assert.match(prompt, /Do NOT create git commits/);
 });
+
+test('partitionAdvisoryByImpact matches package-relative paths against declared Impact.paths', async () => {
+  const { partitionAdvisoryByImpact } = await import('../src/commands/apply/pr-fix-helpers.js');
+  const triage = {
+    advisoryFindings: [
+      { commentId: 'IC_63', index: 1, severity: 'major', body: 'Add equivalence test for src/self-play.ts and src/index.ts', paths: ['src/self-play.ts', 'src/index.ts'] },
+      { commentId: 'IC_63', index: 2, severity: 'advisory', body: 'Check .github/workflows/ci.yml', paths: ['.github/workflows/ci.yml'] },
+    ],
+    advisoryComments: [{ id: 'IC_63', author: 'reviewer' }],
+  };
+  const { deferredAdvisory, inScopeAdvisoryComments } = partitionAdvisoryByImpact({
+    triage,
+    impactPaths: ['packages/bot/src/index.ts', 'packages/bot/src/self-play.ts'],
+  });
+  assert.equal(inScopeAdvisoryComments.length, 1);
+  assert.equal(inScopeAdvisoryComments[0].findings.length, 1);
+  assert.equal(deferredAdvisory.length, 1);
+  assert.deepEqual(deferredAdvisory[0].outOfEnvelopePaths, ['.github/workflows/ci.yml']);
+});

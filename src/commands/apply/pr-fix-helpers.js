@@ -123,6 +123,21 @@ export function printTriageThreads(triage, prRef, { verbose = false, showManualH
   }
 }
 
+function isReferencedPathInEnvelope(refPath, impactPaths) {
+  const norm = String(refPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!norm) return true;
+  if (isScopeWithinEnvelope(norm, impactPaths)) return true;
+  // Reviewers often cite package-relative paths (e.g. `src/index.ts`) while
+  // proposal.md Impact.paths declares `packages/bot/src/index.ts`.
+  if (norm.includes('/')) {
+    return impactPaths.some((entry) => {
+      const e = String(entry || '').replace(/\\/g, '/').replace(/^\.\//, '');
+      return !/[*?[\]]/.test(e) && e.endsWith(`/${norm}`);
+    });
+  }
+  return false;
+}
+
 /**
  * Partition advisory review findings into in-envelope (fixable now) and
  * out-of-envelope (deferred until spec/Impact is amended). No project-specific
@@ -132,7 +147,7 @@ export function partitionAdvisoryByImpact({ triage, impactPaths = null }) {
   const findings = (triage?.advisoryFindings || []).map((f) => {
     const paths = Array.isArray(f.paths) ? f.paths : [];
     const outOfEnvelopePaths = Array.isArray(impactPaths) && impactPaths.length > 0
-      ? paths.filter((p) => !isScopeWithinEnvelope(p, impactPaths))
+      ? paths.filter((p) => !isReferencedPathInEnvelope(p, impactPaths))
       : [];
     return { ...f, paths, outOfEnvelopePaths, fixable: outOfEnvelopePaths.length === 0 };
   });
