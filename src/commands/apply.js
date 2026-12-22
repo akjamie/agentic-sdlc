@@ -37,6 +37,7 @@ import { createForgeAdapter } from '../lib/forge/index.js';
 import { createPR, stageImplementationChanges } from './pr.js';
 import { runVerify } from './verify.js';
 import {
+  changeMetadataPaths,
   managedChangeMetaPaths,
   listDirtyManagedMetaFiles,
   syncChangeMetadataBeforeReview,
