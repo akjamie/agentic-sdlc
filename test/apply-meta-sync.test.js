@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { syncChangeMetadataBeforeReview, ensureTasksYamlForApply, runV2ApplyPipeline, restoreProtectedPrFixPaths } from '../src/commands/apply.js';
+import { syncChangeMetadataBeforeReview, ensureTasksYamlForApply, runV2ApplyPipeline, restoreProtectedPrFixPaths, revertOutOfScopeFixPaths } from '../src/commands/apply.js';
 import { runChangeDag } from '../src/run/runner.js';
 import { parseJsonOutput } from '../src/run/harness.js';
 
@@ -116,6 +116,37 @@ test('restoreProtectedPrFixPaths reverts agent edits under openspec/ but keeps i
     assert.equal(fs.existsSync(path.join(cdir, 'specs', 'injected.md')), false);
     // The restored docs are staged against HEAD so the next commit removes them from the PR diff.
     assert.match(gitExec(['diff', '--cached', '--name-only', '--', 'openspec'], repo), /tasks\.md/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('revertOutOfScopeFixPaths restores outside-Impact files and removes untracked out-of-scope files', () => {
+  const slug = 'pr-fix-scope';
+  const { repo } = setupRepo(slug);
+  try {
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.github', 'workflows'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'app.js'), 'export const v = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.github', 'workflows', 'ci.yml'), 'name: CI\n', 'utf8');
+    gitExec(['add', '-A'], repo);
+    gitExec(['commit', '-q', '-m', 'baseline'], repo);
+    const preFixHead = gitExec(['rev-parse', 'HEAD'], repo);
+
+    fs.writeFileSync(path.join(repo, 'src', 'app.js'), 'export const v = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.github', 'workflows', 'ci.yml'), 'name: CI\n# hacked\n', 'utf8');
+    fs.mkdirSync(path.join(repo, '.github', 'workflows'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.github', 'workflows', 'extra.yml'), 'name: extra\n', 'utf8');
+
+    const reverted = revertOutOfScopeFixPaths({
+      repoRoot: repo,
+      preFixHead,
+      impactPaths: ['src/**'],
+    });
+    assert.deepEqual(reverted.sort(), ['.github/workflows/ci.yml', '.github/workflows/extra.yml']);
+    assert.equal(fs.readFileSync(path.join(repo, '.github', 'workflows', 'ci.yml'), 'utf8').replace(/\r\n/g, '\n'), 'name: CI\n');
+    assert.equal(fs.existsSync(path.join(repo, '.github', 'workflows', 'extra.yml')), false);
+    assert.equal(fs.readFileSync(path.join(repo, 'src', 'app.js'), 'utf8'), 'export const v = 2;\n');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

@@ -7,6 +7,7 @@ import {
   filterUnaddressedThreads,
   classifyReviewComment,
   isActionableAsdlcReviewComment,
+  extractReferencedPaths,
   triagePullRequest,
   applySuggestionToLines,
   buildThreadResolutionPlan,
@@ -146,6 +147,7 @@ test('triagePullRequest: extracts Major and Advisory findings from APPROVE summa
     '> **Verdict**: ✅ APPROVE',
     '### 🟡 Major Findings (Introduced)',
     '- **ID**: `R1-#1`',
+    '  - **Location**: `.github/workflows/ci.yml`',
     '  - **Defect**: CI does not run the new package tests.',
     '  - **Action Required**: Extend CI to run `packages/bot`.',
     '### 🟢 Advisory Notes',
@@ -163,6 +165,7 @@ test('triagePullRequest: extracts Major and Advisory findings from APPROVE summa
   assert.equal(triage.requiresFixCommit, false, 'APPROVE advisory findings must not auto-trigger fix loops');
   assert.equal(triage.advisoryFindings.length, 3);
   assert.deepEqual(triage.advisoryFindings.map((f) => f.severity), ['major', 'advisory', 'advisory']);
+  assert.deepEqual(triage.advisoryFindings[0].paths, ['.github/workflows/ci.yml']);
   assert.match(triage.advisoryFindings[0].body, /R1-#1/);
   assert.match(triage.advisoryFindings[1].body, /fallback path is untested/);
   assert.doesNotMatch(triage.advisoryComments[0].body, /DEBT-#1/, 'pre-existing tech debt is not a PR fix target');
@@ -468,6 +471,69 @@ test('applyGuard --from-pr: includeAdvisory exposes APPROVE advisory findings as
   }
 });
 
+test('applyGuard --from-pr: defers advisory findings that reference out-of-Impact paths', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { applyGuard } = await import('../src/commands/apply.js');
+
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-frompr-scope-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
+    const cdir = path.join(repo, 'openspec', 'changes', 'fix-pr');
+    fs.mkdirSync(path.join(cdir, 'specs', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: L1\nworkflowMode: "single-pr"\nstatus: draft\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), '# Proposal\n\n## Impact\n\n```yaml\npaths:\n  - src/**\n```\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '- [x] 1.1 Done\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, '.agent-assess.json'), '{}\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+
+    const approveSummary = [
+      '<!-- asdlc:review-round:1 -->',
+      '## AI Implementation Review',
+      '> **Verdict**: ✅ APPROVE',
+      '### 🔴 Blocking Findings (Introduced)',
+      'None.',
+      '### 🟡 Major Findings (Introduced)',
+      '- **ID**: `R1-#1`',
+      '  - **Location**: `.github/workflows/ci.yml`',
+      '  - **Action Required**: extend the CI workflow to run the new tests.',
+      '### 🟢 Advisory Notes',
+      '1. **[Advisory]** improve error handling in `src/app.ts`.',
+    ].join('\n');
+    const prContext = {
+      issueComments: [{ id: 'IC_approve', author: { login: 'akjamie' }, body: approveSummary }],
+      reviewThreads: [],
+    };
+
+    const out = {};
+    applyGuard('fix-pr', {
+      repoRoot: repo,
+      protectedBranch: 'main',
+      fromPr: '54',
+      prContext,
+      quiet: true,
+      includeAdvisory: true,
+      _triageOut: out,
+    });
+    assert.equal(out.triage.advisoryFindings.length, 2);
+    const major = out.triage.advisoryFindings.find((f) => f.severity === 'major');
+    assert.deepEqual(major.outOfEnvelopePaths, ['.github/workflows/ci.yml']);
+    assert.equal(major.fixable, false);
+    assert.equal(out.deferredAdvisory.length, 1);
+    assert.equal(out.fixTargets.length, 1);
+    assert.match(out.fixTargets[0].body, /improve error handling in `src\/app\.ts`/);
+    assert.doesNotMatch(out.fixTargets[0].body, /R1-#1/, 'out-of-envelope finding must not be sent to the fix agent');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('A0 applyGuard --from-pr: fails closed with PR_FETCH_FAILED on fetch error and FORGE_MUTATION_FAILED on resolve failure', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');
@@ -509,4 +575,144 @@ test('A0 applyGuard --from-pr: fails closed with PR_FETCH_FAILED on fetch error 
     }),
     (err) => err?.code === 'FORGE_MUTATION_FAILED' && err.exitCode !== 0
   );
+});
+
+test('extractReferencedPaths extracts repo-relative paths including markdown-wrapped dotfiles and skips bare filenames and URLs', () => {
+  const paths = extractReferencedPaths([
+    '- **Location**: `.github/workflows/ci.yml` (`quality` job)',
+    'See **.github/dependabot.yml** and [packages/bot/src/decision.ts](https://example.com/a/b/c.js:12)',
+    'Bare file `decision.ts` and `node_modules/pkg/index.js` should be skipped.',
+  ].join('\n'));
+  assert.deepEqual(paths, [
+    '.github/dependabot.yml',
+    '.github/workflows/ci.yml',
+    'packages/bot/src/decision.ts',
+  ]);
+});
+
+test('applyGuard --from-pr: partitions out-of-envelope advisory findings into deferredAdvisory', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { applyGuard } = await import('../src/commands/apply.js');
+
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-fix-scope-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    const cdir = path.join(repo, 'openspec', 'changes', 'm2-bot-v1');
+    fs.mkdirSync(path.join(cdir, 'specs', 'bot'), { recursive: true });
+    fs.writeFileSync(path.join(cdir, '.openspec.yaml'), 'schema: agentic-repo-change\nlevel: L1\nworkflowMode: "single-pr"\nstatus: draft\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, 'tasks.md'), '- [x] 1.1 Done\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, '.agent-assess.json'), '{}\n', 'utf8');
+    fs.writeFileSync(path.join(cdir, 'proposal.md'), [
+      '# Change: m2-bot-v1',
+      '',
+      '## Impact',
+      '',
+      '```yaml',
+      'paths:',
+      '  - packages/bot/src/decision.ts',
+      '  - packages/bot/test/decision.test.ts',
+      '```',
+      '',
+    ].join('\n'), 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+
+    const approveSummary = [
+      '<!-- asdlc:review-round:1 -->',
+      '## AI Implementation Review',
+      '> **Verdict**: ✅ APPROVE',
+      '### 🟡 Major Findings',
+      '- **ID**: `R1-#1` - **Location**: `.github/workflows/ci.yml` (`quality` job) - **Defect**: add bot test step',
+      '### 🟢 Advisory Notes',
+      '1. **[Advisory]** remove unused import in `packages/bot/test/decision.test.ts`.',
+    ].join('\n');
+
+    const fixOut = {};
+    applyGuard('m2-bot-v1', {
+      repoRoot: repo,
+      protectedBranch: 'main',
+      fromPr: '60',
+      prContext: {
+        issueComments: [{ id: 'IC_60', author: { login: 'akjamie' }, body: approveSummary }],
+        reviewThreads: [],
+      },
+      quiet: true,
+      includeAdvisory: true,
+      _triageOut: fixOut,
+    });
+
+    assert.equal(fixOut.deferredAdvisory.length, 1);
+    assert.deepEqual(fixOut.deferredAdvisory[0].outOfEnvelopePaths, ['.github/workflows/ci.yml']);
+    assert.equal(fixOut.fixTargets.length, 1);
+    assert.match(fixOut.fixTargets[0].body, /remove unused import/);
+    assert.doesNotMatch(fixOut.fixTargets[0].body, /ci\.yml/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('revertOutOfScopeFixPaths reverts modified and untracked files outside impactPaths and keeps in-envelope edits', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { revertOutOfScopeFixPaths } = await import('../src/commands/apply.js');
+
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-revert-scope-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    fs.mkdirSync(path.join(repo, '.github', 'workflows'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'packages', 'bot', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.github', 'workflows', 'ci.yml'), 'name: ci\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'packages', 'bot', 'src', 'decision.ts'), 'export const v = 1;\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+    const preFixHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+
+    // Simulate harness editing in-envelope file, modifying out-of-envelope workflow, and adding untracked out-of-envelope file
+    fs.writeFileSync(path.join(repo, 'packages', 'bot', 'src', 'decision.ts'), 'export const v = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.github', 'workflows', 'ci.yml'), 'name: hacked\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '.github', 'extra.yml'), 'extra: true\n', 'utf8');
+
+    const reverted = revertOutOfScopeFixPaths({
+      repoRoot: repo,
+      preFixHead,
+      impactPaths: ['packages/bot/src/decision.ts'],
+    });
+    assert.deepEqual(reverted.sort(), ['.github/extra.yml', '.github/workflows/ci.yml']);
+    assert.equal(fs.readFileSync(path.join(repo, 'packages', 'bot', 'src', 'decision.ts'), 'utf8').replace(/\r\n/g, '\n'), 'export const v = 2;\n');
+    assert.equal(fs.readFileSync(path.join(repo, '.github', 'workflows', 'ci.yml'), 'utf8').replace(/\r\n/g, '\n'), 'name: ci\n');
+    assert.equal(fs.existsSync(path.join(repo, '.github', 'extra.yml')), false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('selectAutoRepairableVerifyFailures and buildVerifyRepairPrompt separate code failures from governance gates', async () => {
+  const { selectAutoRepairableVerifyFailures, buildVerifyRepairPrompt } = await import('../src/commands/apply.js');
+
+  const mixed = selectAutoRepairableVerifyFailures([
+    { name: 'tasks-complete', status: 'pass', detail: 'ok' },
+    { name: 'test-fidelity', status: 'fail', detail: 'vacuous mock test in decision.test.ts' },
+    { name: 'scope-creep-guard', status: 'fail', detail: 'undeclared high-blast-radius file(s): .github/workflows/ci.yml' },
+  ]);
+  assert.deepEqual(mixed.repairable.map((r) => r.name), ['test-fidelity']);
+  assert.deepEqual(mixed.nonRepairable.map((r) => r.name), ['scope-creep-guard']);
+
+  const prompt = buildVerifyRepairPrompt({
+    prRef: '60',
+    prSlug: 'm2-bot-v1',
+    failedChecks: mixed.repairable,
+    impactPaths: ['packages/bot/src/decision.ts'],
+  });
+  assert.match(prompt, /test-fidelity: vacuous mock test/);
+  assert.match(prompt, /Allowed Scope \(Impact envelope; strictly enforced\): packages\/bot\/src\/decision\.ts/);
+  assert.match(prompt, /Do NOT create git commits/);
 });

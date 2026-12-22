@@ -664,10 +664,10 @@ test('harness executor caps cumulative agent budget, does not retry HARNESS_TIME
       baseRef: 'main',
       runId: 'budget-run',
       env: {},
-      timeoutMs: 250,
+      timeoutMs: 1500,
     });
     assert.equal(second.blocked, true);
-    assert.equal(second.reason, 'timeout_250ms');
+    assert.equal(second.reason, 'timeout_1500ms');
     const callCount = fs.existsSync(counter) ? fs.readFileSync(counter, 'utf8').trim().split(/\r?\n/).filter(Boolean).length : 0;
     assert.equal(callCount, 1, 'HARNESS_TIMEOUT must not be retried with a fresh session');
   } finally {

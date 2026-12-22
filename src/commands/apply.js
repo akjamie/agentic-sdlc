@@ -16,7 +16,7 @@ import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
 import { createHarnessExecutor, runReviewFixLoop, probeHarness, invokeHarness, invokeHarnessWithTransientRetry, harnessQuotaPauseReason } from '../run/harness.js';
 import { DEFAULT_TASK_TIMEOUT_MS, DEFAULT_EXECUTOR_VERIFICATION_GRACE_MS } from '../run/process.js';
-import { parseTasksYaml, parseImpactPaths, renderTasksMdProjection } from '../run/tasks-schema.js';
+import { parseTasksYaml, parseImpactPaths, renderTasksMdProjection, isScopeWithinEnvelope } from '../run/tasks-schema.js';
 import { runTrustedTestInWorktree } from '../run/testing.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from '../run/worktree.js';
 import { assertCleanWorktree } from '../lib/preflight.js';
@@ -308,6 +308,126 @@ function createMidRunRiskCheck(repoRoot, slug, baseBranch) {
   };
 }
 
+/**
+ * Partition advisory review findings into in-envelope (fixable now) and
+ * out-of-envelope (deferred until spec/Impact is amended). No project-specific
+ * paths are hardcoded; the envelope comes from the change's proposal.md.
+ */
+function partitionAdvisoryByImpact({ triage, impactPaths = null }) {
+  const findings = (triage?.advisoryFindings || []).map((f) => {
+    const paths = Array.isArray(f.paths) ? f.paths : [];
+    const outOfEnvelopePaths = Array.isArray(impactPaths) && impactPaths.length > 0
+      ? paths.filter((p) => !isScopeWithinEnvelope(p, impactPaths))
+      : [];
+    return { ...f, paths, outOfEnvelopePaths, fixable: outOfEnvelopePaths.length === 0 };
+  });
+  if (triage) triage.advisoryFindings = findings;
+  const deferredAdvisory = findings.filter((f) => !f.fixable);
+  const inScope = findings.filter((f) => f.fixable);
+  const authorByComment = new Map((triage?.advisoryComments || []).map((c) => [c.id, c.author || '']));
+  const groups = new Map();
+  for (const f of inScope) {
+    if (!groups.has(f.commentId)) groups.set(f.commentId, []);
+    groups.get(f.commentId).push(f);
+  }
+  const inScopeAdvisoryComments = [...groups.entries()].map(([commentId, list]) => {
+    const formatted = list
+      .map((f, idx) => `${idx + 1}. [${f.severity}] ${f.body}`)
+      .join('\n\n');
+    return {
+      id: commentId,
+      author: authorByComment.get(commentId) || '',
+      body: formatted,
+      isIssueComment: true,
+      advisoryOnly: true,
+      findings: list,
+      classification: {
+        category: 'A',
+        intent: 'ACTION_REQUIRED',
+        actionable: true,
+        requiresCodeOrSpecEdit: true,
+        suggestedText: null,
+        path: null,
+        line: null,
+        body: formatted,
+      },
+    };
+  });
+  return { deferredAdvisory, inScopeAdvisoryComments };
+}
+
+export const NON_AUTO_REPAIRABLE_VERIFY_CHECKS = new Set([
+  'human-gate',
+  'scope-creep-guard',
+  'risk-escape',
+  'evidence-binding',
+  'approved-sha',
+]);
+
+/**
+ * Partition failed verification gates into auto-repairable (code/test/lint
+ * issues an impl harness can fix within the Impact envelope) and non-repairable
+ * (governance/approval/scope boundaries that require human or spec action).
+ */
+export function selectAutoRepairableVerifyFailures(verifyResults = []) {
+  const failed = (Array.isArray(verifyResults) ? verifyResults : []).filter((r) => r && r.status === 'fail');
+  const repairable = failed.filter((r) => !NON_AUTO_REPAIRABLE_VERIFY_CHECKS.has(r.name));
+  const nonRepairable = failed.filter((r) => NON_AUTO_REPAIRABLE_VERIFY_CHECKS.has(r.name));
+  return { failed, repairable, nonRepairable };
+}
+
+/**
+ * Build the goal-mode prompt used to repair failing verification gates without
+ * allowing edits outside the declared Impact envelope or under openspec/.sdd.
+ */
+export function buildVerifyRepairPrompt({ prRef, prSlug, failedChecks = [], impactPaths = null } = {}) {
+  const details = failedChecks
+    .map((r) => `- ${r.name}: ${r.detail || 'failed'}`)
+    .join('\n');
+  return [
+    `The following verification gate(s) failed after addressing PR #${prRef} review comments for change '${prSlug}':`,
+    '',
+    details,
+    '',
+    'Fix ONLY what is required for these verification gates to pass.',
+    '',
+    'Rules:',
+    '- Only modify implementation/test files required to resolve the failures; do not weaken tests.',
+    ...(Array.isArray(impactPaths) && impactPaths.length > 0 ? [
+      `- Allowed Scope (Impact envelope; strictly enforced): ${impactPaths.join(', ')}`,
+      '- Do NOT modify any file outside Allowed Scope (for example CI workflows or build configs).',
+    ] : []),
+    '- Do NOT modify ANY file under openspec/ or .sdd/ (specs, proposal, tasks.md, .openspec.yaml, risk files, tasks.yaml, ledger).',
+    '- Run relevant tests to verify your changes.',
+    '- Do NOT create git commits; leave changes uncommitted in the working tree so the tool enforces scope, commits with the required refs, and verifies.',
+  ].join('\n');
+}
+
+/**
+ * Revert any PR-fix edits outside the declared Impact envelope. Prompting alone
+ * is not a boundary; verification would otherwise fail after an agent edits an
+ * out-of-envelope file (e.g. a CI workflow) suggested by an advisory finding.
+ */
+export function revertOutOfScopeFixPaths({ repoRoot, preFixHead, impactPaths = [] } = {}) {
+  if (!repoRoot || !preFixHead || !Array.isArray(impactPaths) || impactPaths.length === 0) return [];
+  const split = (out) => String(out || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const tracked = split(git(['diff', '--name-only', preFixHead], repoRoot, { allowFail: true }));
+  const untracked = split(git(['ls-files', '--others', '--exclude-standard'], repoRoot, { allowFail: true }));
+  const changed = [...new Set([...tracked, ...untracked].map((f) => f.replace(/\\/g, '/')))];
+  const outside = changed.filter((f) => !isScopeWithinEnvelope(f, impactPaths));
+  for (const rel of outside) {
+    const existsAtBase = git(['cat-file', '-e', `${preFixHead}:${rel}`], repoRoot, { allowFail: true }) !== null;
+    if (existsAtBase) {
+      git(['checkout', preFixHead, '--', rel], repoRoot, { allowFail: true });
+    } else {
+      git(['rm', '-f', '--ignore-unmatch', '--', rel], repoRoot, { allowFail: true });
+      git(['reset', '-q', preFixHead, '--', rel], repoRoot, { allowFail: true });
+      try { fs.rmSync(path.join(repoRoot, rel), { force: true }); } catch { /* ignore */ }
+    }
+  }
+  return outside;
+}
+
 // Guard before implementing: the spec must be APPROVED on the target branch
 // (i.e. the Spec PR has been merged into targetBranch, locking proposal.md & specs/**).
 export function applyGuard(changeId, opts = {}) {
@@ -548,6 +668,15 @@ export function applyGuard(changeId, opts = {}) {
     }
     const commitMessages = loadPrCommitMessages(repoRoot, branch, (msg) => emit(log.warn, msg));
     const triage = triagePullRequest(prCtx, { commitMessages });
+    const proposalPathForFix = path.join(cdir, 'proposal.md');
+    const impactPathsForFix = (() => {
+      if (!exists(proposalPathForFix)) return null;
+      const impact = parseImpactPaths(readText(proposalPathForFix));
+      return impact.found && !impact.error && Array.isArray(impact.paths) && impact.paths.length > 0
+        ? impact.paths
+        : null;
+    })();
+    const advisoryScope = partitionAdvisoryByImpact({ triage, impactPaths: impactPathsForFix });
     const unresolvedThreads = [
       ...triage.actionableThreads,
       ...triage.suggestionThreads,
@@ -626,7 +755,8 @@ export function applyGuard(changeId, opts = {}) {
     }
 
     const advisoryCount = (triage.advisoryFindings || []).length;
-    log.info(`[PR #${prRef}] Triaged review feedback (Round ${triage.round}/${triage.maxRounds}): ${triage.actionableThreads.length} actionable, ${triage.questionThreads.length} question(s), ${triage.suggestionThreads.length} suggestion(s), ${triage.topComments?.length || 0} PR comment(s)${advisoryCount ? `, ${advisoryCount} advisory finding(s)` : ''}.`);
+    const deferredAdvisoryCount = advisoryScope.deferredAdvisory.length;
+    log.info(`[PR #${prRef}] Triaged review feedback (Round ${triage.round}/${triage.maxRounds}): ${triage.actionableThreads.length} actionable, ${triage.questionThreads.length} question(s), ${triage.suggestionThreads.length} suggestion(s), ${triage.topComments?.length || 0} PR comment(s)${advisoryCount ? `, ${advisoryCount} advisory finding(s)` : ''}${deferredAdvisoryCount ? ` (${deferredAdvisoryCount} out-of-envelope deferred)` : ''}.`);
     printTriageThreads(triage, prRef);
     if (opts._triageOut && typeof opts._triageOut === 'object') {
       opts._triageOut.prRef = prRef;
@@ -635,19 +765,25 @@ export function applyGuard(changeId, opts = {}) {
       opts._triageOut.repoRoot = repoRoot;
       opts._triageOut.forge = forge;
       opts._triageOut.triage = triage;
+      opts._triageOut.impactPaths = impactPathsForFix;
+      opts._triageOut.deferredAdvisory = advisoryScope.deferredAdvisory;
       opts._triageOut.prHeadBranch = prCtx.headRefName || null;
       opts._triageOut.prHeadOid = prCtx.headRefOid || null;
       opts._triageOut.fixTargets = [
         ...triage.actionableThreads,
         ...triage.suggestionThreads,
         ...(triage.topComments || []).filter((c) => c.classification?.requiresCodeOrSpecEdit === true),
-        ...(opts.includeAdvisory ? (triage.advisoryComments || []) : []),
+        ...(opts.includeAdvisory ? advisoryScope.inScopeAdvisoryComments : []),
       ];
     }
     if (opts.includeAdvisory && (triage.advisoryFindings || []).length > 0 && !opts.json && !opts.quiet) {
       for (const f of triage.advisoryFindings) {
         const snippet = String(f.body || '').replace(/\s+/g, ' ').slice(0, 140);
-        log.info(`  [ADVISORY:${f.severity}] ${snippet}`);
+        if (f.outOfEnvelopePaths?.length > 0) {
+          log.warn(`  [DEFERRED:${f.severity}] ${snippet} (outside Impact envelope: ${f.outOfEnvelopePaths.join(', ')}; requires spec/Impact update or follow-up PR)`);
+        } else {
+          log.info(`  [ADVISORY:${f.severity}] ${snippet}`);
+        }
       }
     }
   }
@@ -1367,15 +1503,23 @@ export async function executeApply(changeId, opts = {}) {
     ) {
       return guardExit;
     }
-    const { prRef, branch, slug: prSlug, repoRoot: prRepoRoot, forge, triage, fixTargets = [], prHeadBranch = null, prHeadOid = null } = triageOut;
+    const {
+      prRef,
+      branch,
+      slug: prSlug,
+      repoRoot: prRepoRoot,
+      forge,
+      triage,
+      impactPaths = null,
+      deferredAdvisory = [],
+      fixTargets = [],
+      prHeadBranch = null,
+      prHeadOid = null,
+    } = triageOut;
     if (!prRef || !prRepoRoot) return guardExit;
     const requestedRunnerMode = resolveRunnerMode({ cliMode: opts.runnerMode, repoRoot: prRepoRoot, baseRef: branch });
     if (requestedRunnerMode !== 'goal' && opts.fix !== true) {
       return guardExit;
-    }
-    if (fixTargets.length === 0) {
-      log.ok(`[PR #${prRef}] No actionable review comments to fix.`);
-      return 0;
     }
     const startBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
     const startHead = headSha(prRepoRoot);
@@ -1393,6 +1537,24 @@ export async function executeApply(changeId, opts = {}) {
           hint: `Checkout the PR head branch '${prHeadBranch || '<pr-head>'}' and sync it with origin before running \`asdlc fix ${prRef}\`.`,
         });
       }
+      if (startHead !== prHeadOid) {
+        fail(`[PR #${prRef}] Local branch is ahead of remote PR head ${String(prHeadOid).slice(0, 8)} (local HEAD ${String(startHead).slice(0, 8)}); unpushed local commits would contaminate the fix.`, {
+          code: 'PR_FIX_LOCAL_AHEAD',
+          hint: `Push or reset the local commits, then re-run \`asdlc fix ${prRef}\` from the PR head branch.`,
+        });
+      }
+    }
+    if (fixTargets.length === 0) {
+      if (deferredAdvisory.length > 0) {
+        log.warn(`[PR #${prRef}] No in-envelope actionable review comments to fix; ${deferredAdvisory.length} finding(s) require a spec/Impact update or follow-up PR:`);
+        for (const f of deferredAdvisory) {
+          const snippet = String(f.body || '').replace(/\s+/g, ' ').slice(0, 160);
+          log.warn(`  [DEFERRED:${f.severity}] ${snippet}${f.outOfEnvelopePaths?.length ? ` (outside Impact: ${f.outOfEnvelopePaths.join(', ')})` : ''}`);
+        }
+        return 0;
+      }
+      log.ok(`[PR #${prRef}] No actionable review comments to fix.`);
+      return 0;
     }
     const dirtyBefore = (git(['status', '--porcelain', '-uall'], prRepoRoot, { allowFail: true }) || '').trim();
     if (dirtyBefore) {
@@ -1418,6 +1580,8 @@ export async function executeApply(changeId, opts = {}) {
     const preFixHead = startHead;
     const preFixBranch = startBranch;
     const sddSnapshot = snapshotChangeSddState(prRepoRoot, prSlug);
+    let fixOk = false;
+    try {
     await invokeHarness({
       harness: hCfg.harness,
       role: 'impl',
@@ -1430,10 +1594,14 @@ export async function executeApply(changeId, opts = {}) {
         '',
         'Rules:',
         '- Only modify implementation/test files required to address these comments; do not weaken tests.',
+        ...(Array.isArray(impactPaths) && impactPaths.length > 0 ? [
+          `- Allowed Scope (Impact envelope; strictly enforced): ${impactPaths.join(', ')}`,
+          '- Do NOT modify any file outside Allowed Scope (for example CI workflows or build configs). If a finding requires an out-of-envelope change, skip it and report it in your final response; it will be deferred for a spec/Impact update.',
+        ] : []),
         '- Do NOT modify ANY file under openspec/ or .sdd/ (specs, proposal, tasks.md, .openspec.yaml, risk files, tasks.yaml, ledger).',
         '- If a comment truly requires a spec change, do not edit the spec; report it in your final response.',
         '- Run relevant tests to verify your changes.',
-        `- Commit your changes referencing thread IDs, e.g. ${fixTargets.map((t) => `(ref: #${t.id})`).join(' ')}.`,
+        '- Do NOT create git commits; leave changes uncommitted in the working tree so the tool enforces scope, commits with the required refs, and verifies.',
       ].join('\n'),
     });
 
@@ -1460,6 +1628,10 @@ export async function executeApply(changeId, opts = {}) {
     if (protectedRestore.restored.length > 0) {
       log.warn(`[PR #${prRef}] Reverted out-of-scope edits under openspec/: ${protectedRestore.restored.slice(0, 6).join(', ')}${protectedRestore.restored.length > 6 ? ' …' : ''}`);
     }
+    const revertedOutOfEnvelope = revertOutOfScopeFixPaths({ repoRoot: prRepoRoot, preFixHead, impactPaths });
+    if (revertedOutOfEnvelope.length > 0) {
+      log.warn(`[PR #${prRef}] Reverted out-of-Impact-envelope edits: ${revertedOutOfEnvelope.slice(0, 6).join(', ')}${revertedOutOfEnvelope.length > 6 ? ' …' : ''}`);
+    }
 
     const dirty = (git(['status', '--porcelain'], prRepoRoot, { allowFail: true }) || '').trim();
     if (dirty) {
@@ -1468,8 +1640,15 @@ export async function executeApply(changeId, opts = {}) {
       git(['commit', '-m', `fix(${prSlug}): address PR #${prRef} review comments ${refs}`], prRepoRoot, { allowFail: true });
     }
 
-    if (headSha(prRepoRoot) === preFixHead) {
-      log.warn(`[PR #${prRef}] Harness made no commits; skipping push and thread resolution.`);
+    const netChangedAfterFix = (git(['diff', '--name-only', `${preFixHead}..HEAD`], prRepoRoot, { allowFail: true }) || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (headSha(prRepoRoot) === preFixHead || netChangedAfterFix.length === 0) {
+      if (headSha(prRepoRoot) !== preFixHead) {
+        git(['reset', '--hard', preFixHead], prRepoRoot, { allowFail: true });
+      }
+      log.warn(`[PR #${prRef}] Harness produced no in-envelope changes; skipping push and thread resolution.`);
       return 1;
     }
 
@@ -1493,6 +1672,18 @@ export async function executeApply(changeId, opts = {}) {
       fail(`[PR #${prRef}] Independent review did not approve fixes (${reviewLoop.review?.verdict || 'unknown'})`);
     }
 
+    // Re-enforce Impact envelope after independent review-fix loop in case its
+    // repair turn touched an out-of-envelope file.
+    const postReviewReverted = revertOutOfScopeFixPaths({ repoRoot: prRepoRoot, preFixHead, impactPaths });
+    if (postReviewReverted.length > 0) {
+      log.warn(`[PR #${prRef}] Reverted out-of-Impact-envelope edits from review-fix loop: ${postReviewReverted.slice(0, 6).join(', ')}${postReviewReverted.length > 6 ? ' …' : ''}`);
+      const postReviewDirty = (git(['status', '--porcelain'], prRepoRoot, { allowFail: true }) || '').trim();
+      if (postReviewDirty) {
+        stageImplementationChanges(prRepoRoot);
+        git(['commit', '-m', `fix(${prSlug}): revert out-of-envelope edits from PR #${prRef} review-fix loop`], prRepoRoot, { allowFail: true });
+      }
+    }
+
     log.step(`[PR #${prRef}] Running verification gates...`);
     // openingPr: true keeps pre-push verify read-only (no risk metadata / tree writes).
     const verifyResults = [];
@@ -1505,18 +1696,62 @@ export async function executeApply(changeId, opts = {}) {
       quiet: true,
       outResults: verifyResults,
     });
-    if (verifyExit !== 0) {
-      log.warn(`[PR #${prRef}] Verify failed; retrying once in goal mode...`);
-      verifyResults.length = 0;
-      verifyExit = runVerify(prSlug, {
-        repoRoot: prRepoRoot,
-        base: cleanTarget,
-        protectedBranch: cleanTarget,
-        openingPr: true,
-        json: true,
-        quiet: true,
-        outResults: verifyResults,
-      });
+    if (verifyExit !== 0 && requestedRunnerMode === 'goal') {
+      const { repairable, nonRepairable } = selectAutoRepairableVerifyFailures(verifyResults);
+      if (repairable.length > 0 && nonRepairable.length === 0) {
+        const shaBeforeRepair = headSha(prRepoRoot);
+        log.warn(`[PR #${prRef}] Verify failed (${repairable.map((r) => r.name).join(', ')}); invoking goal-mode auto-repair once...`);
+        await invokeHarness({
+          harness: hCfg.harness,
+          role: 'impl',
+          model: hCfg.implModel,
+          cwd: prRepoRoot,
+          prompt: buildVerifyRepairPrompt({ prRef, prSlug, failedChecks: repairable, impactPaths }),
+        });
+        restoreChangeSddState(prRepoRoot, prSlug, sddSnapshot);
+        restoreProtectedPrFixPaths({ repoRoot: prRepoRoot, preFixHead });
+        const repairReverted = revertOutOfScopeFixPaths({ repoRoot: prRepoRoot, preFixHead, impactPaths });
+        if (repairReverted.length > 0) {
+          log.warn(`[PR #${prRef}] Reverted out-of-Impact-envelope edits from verify-repair: ${repairReverted.slice(0, 6).join(', ')}${repairReverted.length > 6 ? ' …' : ''}`);
+        }
+        const repairDirty = (git(['status', '--porcelain'], prRepoRoot, { allowFail: true }) || '').trim();
+        if (repairDirty) {
+          stageImplementationChanges(prRepoRoot);
+          const refs = fixTargets.map((t) => `(ref: #${t.id})`).join(' ');
+          git(['commit', '-m', `fix(${prSlug}): repair verify failure on PR #${prRef} ${refs}`], prRepoRoot, { allowFail: true });
+        }
+        if (headSha(prRepoRoot) !== shaBeforeRepair) {
+          log.step(`[PR #${prRef}] Re-running independent review after verify-repair via ${hCfg.reviewHarness} (${hCfg.reviewModel || 'default'})...`);
+          const repairReview = await runReviewFixLoop({
+            implHarness: hCfg.harness,
+            implModel: hCfg.implModel,
+            reviewHarness: hCfg.reviewHarness,
+            reviewModel: hCfg.reviewModel,
+            repoRoot: prRepoRoot,
+            slug: prSlug,
+            runId: `pr-verify-repair-${Date.now()}`,
+            integrationBranch: (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim(),
+            baseRef: branch,
+            tasksDoc: parsedPrTasks.ok ? parsedPrTasks.doc : null,
+            inPlace: true,
+          });
+          if (repairReview.review?.verdict !== 'APPROVE') {
+            fail(`[PR #${prRef}] Independent review did not approve verify-repair (${repairReview.review?.verdict || 'unknown'})`);
+          }
+          verifyResults.length = 0;
+          verifyExit = runVerify(prSlug, {
+            repoRoot: prRepoRoot,
+            base: cleanTarget,
+            protectedBranch: cleanTarget,
+            openingPr: true,
+            json: true,
+            quiet: true,
+            outResults: verifyResults,
+          });
+        } else {
+          log.warn(`[PR #${prRef}] Verify-repair produced no in-envelope changes; skipping redundant re-verify.`);
+        }
+      }
     }
     if (verifyExit !== 0) {
       if (verifyResults.length > 0) {
@@ -1568,9 +1803,12 @@ export async function executeApply(changeId, opts = {}) {
     if (addressedIssueComments.length > 0) {
       try {
         const refs = addressedIssueComments.map((id) => `\`${id}\``).join(', ');
+        const deferredNote = deferredAdvisory.length > 0
+          ? `\n\nDeferred out-of-envelope finding(s) (require spec/Impact update or follow-up PR):\n${deferredAdvisory.map((f) => `- [${f.severity}] ${String(f.body || '').replace(/\s+/g, ' ').slice(0, 180)}${f.outOfEnvelopePaths?.length ? ` (touches: ${f.outOfEnvelopePaths.join(', ')})` : ''}`).join('\n')}`
+          : '';
         forge.postComment({
           pr: prRef,
-          body: `Addressed PR review findings (${refs}) in \`${finalSha.slice(0, 8)}\` via goal-mode auto-fix loop (verified & pushed).`,
+          body: `Addressed PR review findings (${refs}) in \`${finalSha.slice(0, 8)}\` via goal-mode auto-fix loop (verified & pushed).${deferredNote}`,
         });
       } catch (err) {
         log.warn(`[PR #${prRef}] Could not post summary comment: ${err.message}`);
@@ -1578,10 +1816,31 @@ export async function executeApply(changeId, opts = {}) {
     }
 
     log.ok(`[PR #${prRef}] Goal-mode fix complete (${finalSha.slice(0, 8)}): resolved ${resolvedCount}/${fixTargets.length} thread(s) and pushed update.`);
+    if (deferredAdvisory.length > 0) {
+      log.warn(`[PR #${prRef}] Deferred ${deferredAdvisory.length} out-of-envelope finding(s) requiring a spec/Impact update or follow-up PR.`);
+    }
     if (triage.questionThreads.length > 0) {
       log.warn(`[PR #${prRef}] ${triage.questionThreads.length} question thread(s) remain open for human response.`);
     }
+    fixOk = true;
     return 0;
+    } catch (prFixErr) {
+      if (!fixOk) {
+        const currentHead = headSha(prRepoRoot);
+        const dirtyNow = (git(['status', '--porcelain', '-uall'], prRepoRoot, { allowFail: true }) || '').trim();
+        if (currentHead && currentHead !== preFixHead) {
+          const canRollback = git(['merge-base', '--is-ancestor', preFixHead, 'HEAD'], prRepoRoot, { allowFail: true }) !== null;
+          if (canRollback) {
+            git(['reset', '--hard', preFixHead], prRepoRoot, { allowFail: true });
+            log.warn(`[PR #${prRef}] Rolled back failed fix attempt to ${String(preFixHead).slice(0, 8)} so retries are not poisoned by unpushed commits.`);
+          }
+        } else if (dirtyNow) {
+          git(['reset', '--hard', preFixHead], prRepoRoot, { allowFail: true });
+          log.warn(`[PR #${prRef}] Reverted failed fix attempt working-tree changes to ${String(preFixHead).slice(0, 8)}.`);
+        }
+      }
+      throw prFixErr;
+    }
   }
 
   const repoRoot = requireRepo(opts);
