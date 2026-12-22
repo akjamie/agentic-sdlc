@@ -764,6 +764,18 @@ export async function runV2ApplyPipeline({
     confidence,
     mandatoryHumanReview,
   });
+  const managedMetaFiles = [
+    `openspec/changes/${slug}/.openspec.yaml`,
+    `openspec/changes/${slug}/tasks.md`,
+  ];
+  const preRunMetaDirty = opts._preRunMetaDirty instanceof Set
+    ? opts._preRunMetaDirty
+    : new Set(
+      (git(['status', '--porcelain', '--', ...managedMetaFiles], repoRoot, { allowFail: true }) || '')
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => line.slice(3).trim().replace(/\\/g, '/'))
+    );
   // Record the effective runner mode so later `asdlc pr` calls can enforce
   // the auto+goal-only auto-merge matrix (auto+guided stays human merge).
   const changeMetaPath = path.join(changeDir(repoRoot, slug), '.openspec.yaml');
@@ -1140,17 +1152,18 @@ export async function runV2ApplyPipeline({
           if (!opts.json && !opts.quiet) log.warn(`[${slug}] phase checkpoint 'pr_created' not recorded: ${checkpointErr.message}`);
         }
         // When auto-PR ran in a separate integration worktree, the main checkout
-        // still carries uncommitted copies of .openspec.yaml / tasks.md written
-        // before branching. Restore them so the next `asdlc new` starts clean.
+        // still carries copies of .openspec.yaml / tasks.md generated before
+        // branching. Clean only files that were clean prior to this run so we
+        // never overwrite unrelated local user edits.
         if (!opts.inPlace) {
-          const leftoverFiles = [
-            `openspec/changes/${slug}/.openspec.yaml`,
-            `openspec/changes/${slug}/tasks.md`,
-          ];
-          for (const rel of leftoverFiles) {
+          for (const rel of managedMetaFiles) {
+            if (preRunMetaDirty.has(rel)) continue;
             const existsAtHead = git(['cat-file', '-e', `HEAD:${rel}`], repoRoot, { allowFail: true }) !== null;
             if (existsAtHead) {
               git(['checkout', 'HEAD', '--', rel], repoRoot, { allowFail: true });
+            } else if (res.integrationBranch && git(['cat-file', '-e', `${res.integrationBranch}:${rel}`], repoRoot, { allowFail: true }) !== null) {
+              git(['rm', '-f', '--ignore-unmatch', '--', rel], repoRoot, { allowFail: true });
+              try { fs.rmSync(path.join(repoRoot, rel), { force: true }); } catch { /* ignore */ }
             }
           }
         }
@@ -1569,6 +1582,17 @@ export async function executeApply(changeId, opts = {}) {
     });
   }
 
+  const managedMetaFiles = [
+    `openspec/changes/${slug}/.openspec.yaml`,
+    `openspec/changes/${slug}/tasks.md`,
+  ];
+  const preRunMetaDirty = new Set(
+    (git(['status', '--porcelain', '--', ...managedMetaFiles], repoRoot, { allowFail: true }) || '')
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => line.slice(3).trim().replace(/\\/g, '/'))
+  );
+
   const guardCode = applyGuard(changeId, { ...opts, v2Dag: true });
   if (guardCode !== 0) {
     return guardCode;
@@ -1590,7 +1614,7 @@ export async function executeApply(changeId, opts = {}) {
     repoRoot,
     slug,
     tasksYamlPath: dagPrep.path,
-    opts,
+    opts: { ...opts, _preRunMetaDirty: preRunMetaDirty },
   });
   return out.exitCode;
 }

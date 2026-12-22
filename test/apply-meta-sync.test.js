@@ -298,13 +298,15 @@ console.log(JSON.stringify({ sessionId: 'impl-1', result: 'ok', text: 'done' }))
   }
 });
 
-test('upsertYamlKey preserves CRLF/LF cleanly and prevents mixed CR concatenation', async () => {
+test('upsertYamlKey preserves CRLF/LF cleanly, escapes quotes, and avoids $-interpolation', async () => {
   const { upsertYamlKey } = await import('../src/lib/fs.js');
   const crlf = 'schema: agentic-repo-change\r\nstatus: "draft"\r\nsourceBranch: "main"\r\n';
-  const updated = upsertYamlKey(upsertYamlKey(crlf, 'status', 'ready_for_impl'), 'targetBranch', 'main');
+  const updated = upsertYamlKey(upsertYamlKey(crlf, 'status', 'ready_for_impl'), 'targetBranch', 'feat/$&"test"');
   assert.equal(updated.includes('\r\n'), true);
   assert.equal(/(?<!\r)\n|\r(?!\n)/.test(updated), false, 'must not contain bare CR or mixed LF');
-  assert.match(updated, /status: "ready_for_impl"\r\nsourceBranch: "main"\r\ntargetBranch: "main"\r\n$/);
+  assert.match(updated, /status: "ready_for_impl"\r\nsourceBranch: "main"\r\ntargetBranch: "feat\/\$&\\"test\\""\r\n$/);
+  const replaced = upsertYamlKey(updated, 'targetBranch', 'fix/$$$&\'x');
+  assert.ok(replaced.includes('targetBranch: "fix/$$$&\'x"'), `unexpected replacement: ${replaced}`);
 });
 
 test('DEFAULT_STALL_TIMEOUT_MS is raised to 10 minutes to prevent false stalls on reasoning models', async () => {

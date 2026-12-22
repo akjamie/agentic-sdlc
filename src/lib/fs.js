@@ -36,10 +36,11 @@ export function upsertYamlKey(text, key, value, { quote = true } = {}) {
   const raw = String(text ?? '');
   const eol = /\r\n/.test(raw) ? '\r\n' : '\n';
   const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const rendered = quote ? `${key}: "${value}"` : `${key}: ${value}`;
+  const serialized = quote ? JSON.stringify(String(value)) : String(value);
+  const rendered = `${key}: ${serialized}`;
   const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
   const updated = re.test(normalized)
-    ? normalized.replace(re, rendered)
+    ? normalized.replace(re, () => rendered)
     : `${normalized.trimEnd()}\n${rendered}\n`;
   return eol === '\r\n' ? updated.replace(/\n/g, '\r\n') : updated;
 }
