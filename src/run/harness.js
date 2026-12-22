@@ -1338,6 +1338,29 @@ function readPlanHash(repoRoot, slug, existingState) {
  * Run an isolated, read-only independent review session (`Player != Referee`) in a
  * temporary worktree checked out to `integrationBranch`, and record the bound credential.
  */
+export const REVIEW_VERDICT_SCHEMA = Object.freeze({
+  type: 'object',
+  required: ['verdict'],
+  additionalProperties: false,
+  properties: {
+    verdict: { type: 'string', enum: ['APPROVE', 'REQUEST_CHANGES'] },
+  },
+});
+
+export function buildReviewVerdictRepairPrompt(rawReviewText = '') {
+  const snippet = String(rawReviewText ?? '').slice(-12000);
+  return [
+    'Your previous code review output did not match the required final verdict schema.',
+    'Do NOT re-review the repo and do NOT invoke any tools.',
+    `Based strictly on the review text below, output ONLY a single raw JSON line matching schema ${JSON.stringify(REVIEW_VERDICT_SCHEMA)}:`,
+    '{"verdict":"APPROVE"} or {"verdict":"REQUEST_CHANGES"}',
+    'No markdown fences, no backticks, no extra prose.',
+    '',
+    'Previous review output:',
+    snippet,
+  ].join('\n');
+}
+
 export async function invokeReviewSession({
   harness,
   model = null,
@@ -1350,6 +1373,7 @@ export async function invokeReviewSession({
   idleTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
   signal = null,
   adapterOverride = null,
+  retryOnUnparseable = true,
 }) {
   const REVIEW_INLINE_DIFF_MAX_CHARS = 120000;
   const headSha = (git(['rev-parse', integrationBranch], repoRoot, { allowFail: true }) || '').trim();
@@ -1400,7 +1424,8 @@ export async function invokeReviewSession({
       `Only report defects introduced by this diff and within the change's scope. Do NOT report pre-existing repo-level or out-of-scope infra/CI wiring gaps (e.g., .github/workflows/*, build configs) as blocking/actionable findings or request edits to them; note them briefly as non-blocking pre-existing tech debt if truly relevant.`,
       `You are in a read-only environment with NO shell/command execution permissions. Do NOT invoke Bash or any shell/command tool — base your review strictly on the diff below and read-only file reads in this worktree.`,
       `The complete diff is also available at ${fullDiffFilePath} (read it in chunks if needed).`,
-      `End your response with a single JSON object {"verdict": "APPROVE"} or {"verdict": "REQUEST_CHANGES"}, or a standalone final line 'verdict: APPROVE' / 'verdict: REQUEST_CHANGES'.`,
+      `Output schema for the final line (plain text, NO backticks/markdown): ${JSON.stringify(REVIEW_VERDICT_SCHEMA)}`,
+      `End your response with exactly one standalone line: {"verdict":"APPROVE"} or {"verdict":"REQUEST_CHANGES"}`,
       '',
       'Changed files (diff --stat):',
       '```',
@@ -1432,7 +1457,26 @@ export async function invokeReviewSession({
     removeTaskWorktree(repoRoot, reviewWtPath);
   }
 
-  const verdict = parseReviewVerdict(out);
+  let verdict = parseReviewVerdict(out);
+  if (!verdict && retryOnUnparseable && !signal?.aborted) {
+    const repairLogPath = path.join(sddRunDir(repoRoot, slug, runId || 'review'), 'independent-review-verdict-repair.log');
+    try {
+      const repairOut = await invokeHarness({
+        harness,
+        role: 'review',
+        model,
+        prompt: buildReviewVerdictRepairPrompt(out?.text || ''),
+        cwd: repoRoot,
+        timeoutMs: Math.min(timeoutMs, 120000),
+        idleTimeoutMs: Math.min(idleTimeoutMs, 120000),
+        signal,
+        logPath: repairLogPath,
+        allowAutoApprove: false,
+        adapterOverride,
+      });
+      verdict = parseReviewVerdict(repairOut);
+    } catch { /* fall through to REVIEW_UNPARSEABLE fail-closed */ }
+  }
   if (!verdict) {
     fail(`Independent review harness '${harness}' returned unparseable or conflicting verdict`, {
       code: 'REVIEW_UNPARSEABLE',

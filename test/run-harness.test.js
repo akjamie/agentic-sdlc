@@ -14,6 +14,8 @@ import {
   createHarnessExecutor,
   invokeReviewSession,
   parseReviewVerdict,
+  REVIEW_VERDICT_SCHEMA,
+  buildReviewVerdictRepairPrompt,
   parseJsonOutput,
   validateModelName,
   probeHarnessSync,
@@ -381,6 +383,11 @@ test('Review Verdict & Security (B2 & Major 2): rejects false APPROVE, prompt ec
   // Inline code / markdown bold wrapped standalone verdict lines (e.g. agy output)
   assert.equal(parseReviewVerdict({ text: '### Verdict\n`verdict: APPROVE`\n' }), 'APPROVE');
   assert.equal(parseReviewVerdict({ text: '### Verdict\n**verdict: REQUEST_CHANGES**\n' }), 'REQUEST_CHANGES');
+  // Strict verdict schema + repair prompt helper
+  assert.deepEqual(REVIEW_VERDICT_SCHEMA.properties.verdict.enum, ['APPROVE', 'REQUEST_CHANGES']);
+  const repairPrompt = buildReviewVerdictRepairPrompt('Looks solid overall.');
+  assert.match(repairPrompt, /"enum":\["APPROVE","REQUEST_CHANGES"\]/);
+  assert.match(repairPrompt, /Looks solid overall\./);
   assert.equal(
     parseReviewVerdict({ text: 'LGTM\n```json\n{"verdict": "APPROVE"}\n```' }),
     'APPROVE'
