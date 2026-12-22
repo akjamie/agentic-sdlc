@@ -656,7 +656,7 @@ export function createApplyTui({
 
     if (status === 'paused') {
       if (state?.phase) writeLine(`  ${c.dim(`Phase: ${state.phase}`)}`);
-      if (isVerbose && pausedReason) writeLine(`  ${c.dim(`Reason: ${pausedReason}`)}`);
+      if (pausedReason) writeLine(`  ${c.dim(`Reason: ${pausedReason}`)}`);
       writeLine(`  ${c.dim(`Next: run \`asdlc apply ${slug}\` to continue, or \`asdlc status ${slug}\` for details.`)}`);
     } else if (status !== 'completed') {
       writeLine(`  ${c.dim(`Next: run \`asdlc status ${slug}\` to inspect blocked tasks.`)}`);
