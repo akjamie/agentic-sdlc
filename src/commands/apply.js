@@ -42,6 +42,7 @@ import {
   listDirtyManagedMetaFiles,
   syncChangeMetadataBeforeReview,
   prepareAutoPrWorkspace,
+  preparePrFixWorktree,
   snapshotChangeSddState,
   restoreChangeSddState,
 } from './apply/metadata-sync.js';
@@ -1218,7 +1219,7 @@ export async function executeApply(changeId, opts = {}) {
     ) {
       return guardExit;
     }
-    const {
+    let {
       prRef,
       branch,
       slug: prSlug,
@@ -1236,14 +1237,30 @@ export async function executeApply(changeId, opts = {}) {
     if (requestedRunnerMode !== 'goal' && opts.fix !== true) {
       return guardExit;
     }
-    const startBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
-    const startHead = headSha(prRepoRoot);
+    let startBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
+    let startHead = headSha(prRepoRoot);
+    let prFixWt = null;
     if (prHeadBranch && startBranch !== prHeadBranch) {
-      fail(`[PR #${prRef}] Cannot auto-fix review comments from branch '${startBranch || 'detached'}': PR head branch is '${prHeadBranch}'`, {
-        code: 'PR_FIX_WRONG_BRANCH',
-        hint: `Run \`git checkout ${prHeadBranch}\` (or use a worktree checked out at the PR head) and re-run \`asdlc fix ${prRef}\`.`,
+      if (requestedRunnerMode !== 'goal') {
+        fail(`[PR #${prRef}] Cannot auto-fix review comments from branch '${startBranch || 'detached'}': PR head branch is '${prHeadBranch}'`, {
+          code: 'PR_FIX_WRONG_BRANCH',
+          hint: `Run \`git checkout ${prHeadBranch}\` (or use a worktree checked out at the PR head) and re-run \`asdlc fix ${prRef}\`.`,
+        });
+      }
+      log.step(`[PR #${prRef}] Switching to isolated worktree on '${prHeadBranch}' (current branch '${startBranch || 'detached'}' left untouched)...`);
+      prFixWt = preparePrFixWorktree({
+        repoRoot: prRepoRoot,
+        slug: prSlug,
+        prRef,
+        prHeadBranch,
+        prHeadOid,
       });
+      prRepoRoot = prFixWt.repoRoot;
+      startBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
+      startHead = headSha(prRepoRoot);
     }
+    // Wrap remaining work in finally so any auto-created PR-fix worktree is cleaned up.
+    try {
     if (prHeadOid) {
       const headMatches = git(['merge-base', '--is-ancestor', prHeadOid, 'HEAD'], prRepoRoot, { allowFail: true });
       if (headMatches === null) {
@@ -1478,7 +1495,8 @@ export async function executeApply(changeId, opts = {}) {
     }
 
     log.step(`[PR #${prRef}] Pushing updated commits to origin...`);
-    const pushArgs = ['-c', 'http.postBuffer=524288000', 'push', 'origin', 'HEAD'];
+    const pushRef = prFixWt && prHeadBranch ? `HEAD:refs/heads/${prHeadBranch}` : 'HEAD';
+    const pushArgs = ['-c', 'http.postBuffer=524288000', 'push', 'origin', pushRef];
     let push = gitPush(pushArgs, prRepoRoot);
     if (!push.ok) {
       log.warn(`[PR #${prRef}] git push failed (${push.detail}); retrying once...`);
@@ -1557,6 +1575,9 @@ export async function executeApply(changeId, opts = {}) {
         }
       }
       throw prFixErr;
+    }
+    } finally {
+      prFixWt?.cleanup();
     }
   }
 

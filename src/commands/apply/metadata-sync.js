@@ -156,3 +156,37 @@ export function restoreChangeSddState(repoRoot, slug, snap) {
     fs.writeFileSync(path.join(dir, name), buf);
   }
 }
+
+/**
+ * Create an isolated temporary worktree on `prHeadBranch` (or detached at
+ * `origin/<prHeadBranch>` / `prHeadOid`) so `asdlc fix <PR>` works in goal mode
+ * directly from any branch without forcing a manual `git checkout`.
+ */
+export function preparePrFixWorktree({ repoRoot, slug, prRef, prHeadBranch, prHeadOid = null }) {
+  git(['fetch', 'origin', prHeadBranch], repoRoot, { allowFail: true });
+  const tmpWt = path.join(repoRoot, '.asdlc', 'worktrees', slug, `pr-fix-${prRef}-${process.pid}-${Date.now()}`);
+  fs.mkdirSync(path.dirname(tmpWt), { recursive: true });
+  // Prefer checking out the remote PR head detached (works even if the branch
+  // is currently checked out in another worktree); push uses explicit refspec.
+  const startRef = prHeadOid
+    && git(['cat-file', '-e', `${prHeadOid}^{commit}`], repoRoot, { allowFail: true }) !== null
+    ? prHeadOid
+    : `origin/${prHeadBranch}`;
+  const added = git(['worktree', 'add', '--detach', tmpWt, startRef], repoRoot, { allowFail: true });
+  if (added === null || !exists(tmpWt)) {
+    fail(`Failed to create isolated worktree for PR #${prRef} (${prHeadBranch})`, {
+      code: 'PR_FIX_WORKTREE_FAILED',
+      hint: `Run \`git checkout ${prHeadBranch}\` and re-run \`asdlc fix ${prRef}\`.`,
+    });
+  }
+  copyChangeSddState(repoRoot, tmpWt, slug);
+  return {
+    repoRoot: tmpWt,
+    detached: true,
+    cleanup: () => {
+      copyChangeSddState(tmpWt, repoRoot, slug);
+      git(['worktree', 'remove', '--force', tmpWt], repoRoot, { allowFail: true });
+      try { fs.rmSync(tmpWt, { recursive: true, force: true }); } catch { /* ignore cleanup */ }
+    },
+  };
+}
