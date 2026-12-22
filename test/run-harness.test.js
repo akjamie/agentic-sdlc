@@ -378,6 +378,9 @@ test('Review Verdict & Security (B2 & Major 2): rejects false APPROVE, prompt ec
     }),
     'REQUEST_CHANGES'
   );
+  // Inline code / markdown bold wrapped standalone verdict lines (e.g. agy output)
+  assert.equal(parseReviewVerdict({ text: '### Verdict\n`verdict: APPROVE`\n' }), 'APPROVE');
+  assert.equal(parseReviewVerdict({ text: '### Verdict\n**verdict: REQUEST_CHANGES**\n' }), 'REQUEST_CHANGES');
   assert.equal(
     parseReviewVerdict({ text: 'LGTM\n```json\n{"verdict": "APPROVE"}\n```' }),
     'APPROVE'

@@ -1298,7 +1298,8 @@ export function parseReviewVerdict(out) {
   for (const rawLine of String(out?.text ?? '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || /^```/i.test(line)) continue;
-    const m = line.match(/^(?:verdict\s*:\s*)?(APPROVE|REQUEST_CHANGES)$/i);
+    const cleaned = line.replace(/^[`*_]+|[`*_]+$/g, '').trim();
+    const m = cleaned.match(/^(?:verdict\s*:\s*)?(APPROVE|REQUEST_CHANGES)$/i);
     if (m) {
       add(m[1]);
       continue;
