@@ -16,7 +16,7 @@ import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
 import { createHarnessExecutor, runReviewFixLoop, probeHarness, invokeHarness, invokeHarnessWithTransientRetry, harnessQuotaPauseReason } from '../run/harness.js';
 import { DEFAULT_TASK_TIMEOUT_MS, DEFAULT_EXECUTOR_VERIFICATION_GRACE_MS } from '../run/process.js';
-import { parseTasksYaml, parseImpactPaths, renderTasksMdProjection, isScopeWithinEnvelope } from '../run/tasks-schema.js';
+import { parseTasksYaml, parseImpactPaths, renderTasksMdProjection } from '../run/tasks-schema.js';
 import { runTrustedTestInWorktree } from '../run/testing.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from '../run/worktree.js';
 import { assertCleanWorktree } from '../lib/preflight.js';
@@ -36,217 +36,34 @@ import { parseTaskItems } from '../lib/tdd.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
 import { createPR, stageImplementationChanges } from './pr.js';
 import { runVerify } from './verify.js';
+import {
+  syncChangeMetadataBeforeReview,
+  prepareAutoPrWorkspace,
+  snapshotChangeSddState,
+  restoreChangeSddState,
+} from './apply/metadata-sync.js';
+import {
+  restoreProtectedPrFixPaths,
+  loadPrCommitMessages,
+  formatFindingSnippet,
+  formatTriageSummaryLine,
+  printTriageThreads,
+  partitionAdvisoryByImpact,
+  NON_AUTO_REPAIRABLE_VERIFY_CHECKS,
+  selectAutoRepairableVerifyFailures,
+  buildVerifyRepairPrompt,
+  revertOutOfScopeFixPaths,
+} from './apply/pr-fix-helpers.js';
 
-function changeMetadataPaths(slug) {
-  return [
-    `openspec/changes/${slug}/.openspec.yaml`,
-    `openspec/changes/${slug}/tasks.md`,
-    `openspec/changes/${slug}/risk-assessment.yaml`,
-    `openspec/changes/${slug}/risk-history.jsonl`,
-  ];
-}
-
-/**
- * Commit generated change metadata on the integration branch BEFORE the
- * independent review runs. Review credentials bind the exact integration HEAD;
- * leaving metadata (tasks checklist, .openspec.yaml, risk ledger) dirty until
- * auto-PR causes a post-review metadata commit and a permanently stale
- * review credential.
- *
- * Works in-place when the integration branch is already checked out; otherwise
- * uses a short-lived worktree so the user's current branch is untouched.
- */
-export function syncChangeMetadataBeforeReview({ repoRoot, slug, integrationBranch }) {
-  if (!integrationBranch) return null;
-  const rels = changeMetadataPaths(slug).filter((rel) => exists(path.join(repoRoot, rel)));
-  if (rels.length === 0) return null;
-
-  const commitMetadata = (treePath) => {
-    let changed = false;
-    if (path.resolve(treePath) !== path.resolve(repoRoot)) {
-      for (const rel of rels) {
-        const src = path.join(repoRoot, rel);
-        const dest = path.join(treePath, rel);
-        const buf = fs.readFileSync(src);
-        if (exists(dest) && Buffer.compare(fs.readFileSync(dest), buf) === 0) continue;
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, buf);
-        changed = true;
-      }
-      if (!changed) return null;
-    }
-    git(['add', '--', ...rels], treePath, { allowFail: true });
-    const staged = (git(['diff', '--cached', '--name-only'], treePath, { allowFail: true }) || '').trim();
-    if (!staged) return null;
-    git(['commit', '-m', `chore(${slug}): sync change metadata before review`], treePath, { allowFail: true });
-    return (git(['rev-parse', 'HEAD'], treePath, { allowFail: true }) || '').trim() || null;
-  };
-
-  const currentBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
-  if (currentBranch === integrationBranch) {
-    return commitMetadata(repoRoot);
-  }
-
-  const tmpWt = path.join(repoRoot, '.asdlc', 'worktrees', slug, `meta-sync-${process.pid}-${Date.now()}`);
-  const added = git(['worktree', 'add', tmpWt, integrationBranch], repoRoot, { allowFail: true });
-  if (added === null || !exists(tmpWt)) {
-    fail(`Failed to prepare integration branch '${integrationBranch}' for change metadata sync`, {
-      code: 'META_SYNC_WORKTREE_FAILED',
-      hint: 'Ensure no other worktree is holding the integration branch, then retry `asdlc go`.',
-    });
-  }
-  try {
-    return commitMetadata(tmpWt);
-  } finally {
-    git(['worktree', 'remove', '--force', tmpWt], repoRoot, { allowFail: true });
-    try { fs.rmSync(tmpWt, { recursive: true, force: true }); } catch { /* ignore cleanup */ }
-  }
-}
-
-function copyChangeSddState(repoRoot, targetRepoRoot, slug) {
-  const srcDir = path.join(repoRoot, '.sdd', 'changes', slug);
-  const dstDir = path.join(targetRepoRoot, '.sdd', 'changes', slug);
-  if (!exists(srcDir)) return;
-  fs.mkdirSync(dstDir, { recursive: true });
-  for (const name of ['runner-events.jsonl', 'dag-state.json', 'tasks.yaml']) {
-    const src = path.join(srcDir, name);
-    if (exists(src)) fs.copyFileSync(src, path.join(dstDir, name));
-  }
-}
-
-/**
- * Isolated workspace for auto-PR/verify. Never switches the user's dirty checkout.
- * For non-in-place runs, checks out the integration branch in a short-lived worktree,
- * copies ignored ledger state (review credential), and cleans up afterwards.
- */
-export function prepareAutoPrWorkspace({ repoRoot, slug, integrationBranch, inPlace = false }) {
-  if (inPlace) {
-    return { repoRoot, temporary: false, cleanup: () => {} };
-  }
-  const tmpWt = path.join(repoRoot, '.asdlc', 'worktrees', slug, `pr-${process.pid}-${Date.now()}`);
-  const added = git(['worktree', 'add', tmpWt, integrationBranch], repoRoot, { allowFail: true });
-  if (added === null || !exists(tmpWt)) {
-    fail(`Failed to create isolated PR worktree for integration branch '${integrationBranch}'`, {
-      code: 'AUTO_PR_WORKTREE_FAILED',
-      hint: 'Ensure the integration branch is not checked out in another worktree, then re-run `asdlc go <ID>`.',
-    });
-  }
-  copyChangeSddState(repoRoot, tmpWt, slug);
-  return {
-    repoRoot: tmpWt,
-    temporary: true,
-    cleanup: () => {
-      copyChangeSddState(tmpWt, repoRoot, slug);
-      git(['worktree', 'remove', '--force', tmpWt], repoRoot, { allowFail: true });
-      try { fs.rmSync(tmpWt, { recursive: true, force: true }); } catch { /* ignore cleanup */ }
-    },
-  };
-}
-
-function snapshotChangeSddState(repoRoot, slug) {
-  const dir = path.join(repoRoot, '.sdd', 'changes', slug);
-  const snap = new Map();
-  if (!exists(dir)) return snap;
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (ent.isFile()) snap.set(ent.name, fs.readFileSync(path.join(dir, ent.name)));
-  }
-  return snap;
-}
-
-function restoreChangeSddState(repoRoot, slug, snap) {
-  const dir = path.join(repoRoot, '.sdd', 'changes', slug);
-  if (!exists(dir)) fs.mkdirSync(dir, { recursive: true });
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (ent.isFile() && !snap.has(ent.name)) {
-      try { fs.rmSync(path.join(dir, ent.name), { force: true }); } catch { /* ignore */ }
-    }
-  }
-  for (const [name, buf] of snap) {
-    fs.writeFileSync(path.join(dir, name), buf);
-  }
-}
-
-/**
- * PR comment fixes are implementation/test fixes only. Any edits under
- * `openspec/` (specs, proposal, tasks.md projection, .openspec.yaml, risk
- * metadata) are out of scope and can corrupt task evidence/verification gates.
- * Restore that whole tree to the pre-fix commit after the fixer runs.
- */
-export function restoreProtectedPrFixPaths({ repoRoot, preFixHead }) {
-  const split = (out) => String(out || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  const ancestorCheck = git(['merge-base', '--is-ancestor', preFixHead, 'HEAD'], repoRoot, { allowFail: true });
-  if (ancestorCheck === null) {
-    fail(`Cannot restore protected openspec/ paths: pre-fix commit ${String(preFixHead).slice(0, 8)} is not an ancestor of current HEAD`, {
-      code: 'PR_FIX_HEAD_DIVERGED',
-      hint: 'The checkout branch/commit changed during PR auto-fix. Re-run `asdlc go --from-pr` from the PR head branch.',
-    });
-  }
-  const committed = split(git(['diff', '--name-only', preFixHead, '--', 'openspec'], repoRoot, { allowFail: true }));
-  const untracked = split(git(['ls-files', '--others', '--exclude-standard', '--', 'openspec'], repoRoot, { allowFail: true }));
-  const changed = [...new Set([...committed, ...untracked])];
-  if (changed.length === 0) return { restored: [] };
-
-  const rmResult = git(['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', 'openspec'], repoRoot, { allowFail: true });
-  if (rmResult === null) {
-    fail('Failed to reset protected openspec/ paths from the index', {
-      code: 'PR_FIX_RESTORE_FAILED',
-      hint: 'Ensure no other git process is holding the index lock, then re-run.',
-    });
-  }
-  const checkoutResult = git(['checkout', preFixHead, '--', 'openspec'], repoRoot, { allowFail: true });
-  if (checkoutResult === null) {
-    fail(`Failed to restore protected openspec/ paths from ${String(preFixHead).slice(0, 8)}`, {
-      code: 'PR_FIX_RESTORE_FAILED',
-      hint: 'Restore the working tree and re-run from the PR head branch.',
-    });
-  }
-  const leftover = split(git(['ls-files', '--others', '--exclude-standard', '--', 'openspec'], repoRoot, { allowFail: true }));
-  for (const rel of leftover) {
-    try { fs.rmSync(path.join(repoRoot, rel), { force: true }); } catch { /* ignore */ }
-  }
-  const verifyDiff = git(['diff', '--name-only', preFixHead, '--', 'openspec'], repoRoot, { allowFail: true });
-  const verifyUntracked = split(git(['ls-files', '--others', '--exclude-standard', '--', 'openspec'], repoRoot, { allowFail: true }));
-  if (verifyDiff === null || verifyDiff.trim() || verifyUntracked.length > 0) {
-    fail('Protected openspec/ paths still differ from the pre-fix baseline after restore', {
-      code: 'PR_FIX_RESTORE_FAILED',
-      hint: 'Aborting before committing to avoid corrupting spec history.',
-    });
-  }
-  return { restored: changed };
-}
-
-function loadPrCommitMessages(repoRoot, branch, emitWarn) {
-  let raw = git(['log', `${branch}..HEAD`, '--format=%B'], repoRoot, { allowFail: true });
-  if (raw === null) {
-    emitWarn(`commit range '${branch}..HEAD' unavailable; falling back to last 20 commits`);
-    raw = git(['log', '-n', '20', '--format=%B'], repoRoot, { allowFail: true }) || '';
-  }
-  return raw.split(/\r?\n\r?\n/).filter(Boolean);
-}
-
-function printTriageThreads(triage, prRef, { verbose = false, showManualHint = true } = {}) {
-  const sections = [
-    ['SUGGESTION_BLOCK', triage.suggestionThreads],
-    ['ACTION_REQUIRED', triage.actionableThreads],
-    ['INFORMATIONAL_QUESTION', triage.questionThreads],
-  ];
-  const maxPerSection = verbose ? Infinity : 5;
-  for (const [label, threads] of sections) {
-    if (!Array.isArray(threads) || threads.length === 0) continue;
-    const shown = threads.slice(0, maxPerSection);
-    for (const t of shown) {
-      const loc = t.path ? `${t.path}${t.line ? `:${t.line}` : ''}` : 'PR';
-      const snippet = formatFindingSnippet(t.latestBody || t.body || '', verbose ? 160 : 100);
-      log.info(`  [${label}] ${t.id || 'n/a'} (${loc}) @${t.latestAuthor || 'reviewer'}: ${snippet}`);
-    }
-    if (threads.length > shown.length) {
-      log.info(`  … +${threads.length - shown.length} more ${label} thread(s) (run with --verbose to list all)`);
-    }
-  }
-  if (showManualHint && triage.unaddressedCount > 0) {
-    log.info(`  -> After fixing & committing with '(ref: #<threadId>)', resolve via: asdlc fix ${prRef} --resolve-thread <threadId>`);
-  }
-}
+export {
+  syncChangeMetadataBeforeReview,
+  prepareAutoPrWorkspace,
+  restoreProtectedPrFixPaths,
+  NON_AUTO_REPAIRABLE_VERIFY_CHECKS,
+  selectAutoRepairableVerifyFailures,
+  buildVerifyRepairPrompt,
+  revertOutOfScopeFixPaths,
+};
 
 /**
  * M4 runtime risk escalation check (goal -> guided): re-assesses the change's risk tier
@@ -312,162 +129,6 @@ function createMidRunRiskCheck(repoRoot, slug, baseBranch) {
       return { escalate: false };
     }
   };
-}
-
-/**
- * Compact plain-text snippet for CLI log lines (strips markdown clutter and
- * truncates cleanly on a word boundary instead of slicing mid-word).
- */
-function formatFindingSnippet(body, maxLen = 96) {
-  const plain = String(body || '')
-    .replace(/\*\*|__|`/g, '')
-    .replace(/^[\s\-*#]+/, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (plain.length <= maxLen) return plain;
-  const cut = plain.slice(0, maxLen);
-  const lastSpace = cut.lastIndexOf(' ');
-  return `${(lastSpace > maxLen * 0.6 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
-}
-
-function formatTriageSummaryLine({ prRef, triage, advisoryCount, deferredAdvisoryCount, includeAdvisory }) {
-  const parts = [];
-  if (triage.actionableThreads.length > 0) parts.push(`${triage.actionableThreads.length} actionable`);
-  if (triage.questionThreads.length > 0) parts.push(`${triage.questionThreads.length} question`);
-  if (triage.suggestionThreads.length > 0) parts.push(`${triage.suggestionThreads.length} suggestion`);
-  if ((triage.topComments?.length || 0) > 0) parts.push(`${triage.topComments.length} comment`);
-  if (advisoryCount > 0) {
-    if (includeAdvisory && deferredAdvisoryCount > 0) {
-      const fixableCount = Math.max(0, advisoryCount - deferredAdvisoryCount);
-      parts.push(`${advisoryCount} advisory (${fixableCount} to fix, ${deferredAdvisoryCount} deferred)`);
-    } else if (deferredAdvisoryCount > 0) {
-      parts.push(`${advisoryCount} advisory (${deferredAdvisoryCount} deferred)`);
-    } else {
-      parts.push(`${advisoryCount} advisory`);
-    }
-  }
-  const summary = parts.length > 0 ? parts.join(', ') : 'no open feedback';
-  return `[PR #${prRef}] Round ${triage.round}/${triage.maxRounds}: ${summary}`;
-}
-
-/**
- * Partition advisory review findings into in-envelope (fixable now) and
- * out-of-envelope (deferred until spec/Impact is amended). No project-specific
- * paths are hardcoded; the envelope comes from the change's proposal.md.
- */
-function partitionAdvisoryByImpact({ triage, impactPaths = null }) {
-  const findings = (triage?.advisoryFindings || []).map((f) => {
-    const paths = Array.isArray(f.paths) ? f.paths : [];
-    const outOfEnvelopePaths = Array.isArray(impactPaths) && impactPaths.length > 0
-      ? paths.filter((p) => !isScopeWithinEnvelope(p, impactPaths))
-      : [];
-    return { ...f, paths, outOfEnvelopePaths, fixable: outOfEnvelopePaths.length === 0 };
-  });
-  if (triage) triage.advisoryFindings = findings;
-  const deferredAdvisory = findings.filter((f) => !f.fixable);
-  const inScope = findings.filter((f) => f.fixable);
-  const authorByComment = new Map((triage?.advisoryComments || []).map((c) => [c.id, c.author || '']));
-  const groups = new Map();
-  for (const f of inScope) {
-    if (!groups.has(f.commentId)) groups.set(f.commentId, []);
-    groups.get(f.commentId).push(f);
-  }
-  const inScopeAdvisoryComments = [...groups.entries()].map(([commentId, list]) => {
-    const formatted = list
-      .map((f, idx) => `${idx + 1}. [${f.severity}] ${f.body}`)
-      .join('\n\n');
-    return {
-      id: commentId,
-      author: authorByComment.get(commentId) || '',
-      body: formatted,
-      isIssueComment: true,
-      advisoryOnly: true,
-      findings: list,
-      classification: {
-        category: 'A',
-        intent: 'ACTION_REQUIRED',
-        actionable: true,
-        requiresCodeOrSpecEdit: true,
-        suggestedText: null,
-        path: null,
-        line: null,
-        body: formatted,
-      },
-    };
-  });
-  return { deferredAdvisory, inScopeAdvisoryComments };
-}
-
-export const NON_AUTO_REPAIRABLE_VERIFY_CHECKS = new Set([
-  'human-gate',
-  'scope-creep-guard',
-  'risk-escape',
-  'evidence-binding',
-  'approved-sha',
-]);
-
-/**
- * Partition failed verification gates into auto-repairable (code/test/lint
- * issues an impl harness can fix within the Impact envelope) and non-repairable
- * (governance/approval/scope boundaries that require human or spec action).
- */
-export function selectAutoRepairableVerifyFailures(verifyResults = []) {
-  const failed = (Array.isArray(verifyResults) ? verifyResults : []).filter((r) => r && r.status === 'fail');
-  const repairable = failed.filter((r) => !NON_AUTO_REPAIRABLE_VERIFY_CHECKS.has(r.name));
-  const nonRepairable = failed.filter((r) => NON_AUTO_REPAIRABLE_VERIFY_CHECKS.has(r.name));
-  return { failed, repairable, nonRepairable };
-}
-
-/**
- * Build the goal-mode prompt used to repair failing verification gates without
- * allowing edits outside the declared Impact envelope or under openspec/.sdd.
- */
-export function buildVerifyRepairPrompt({ prRef, prSlug, failedChecks = [], impactPaths = null } = {}) {
-  const details = failedChecks
-    .map((r) => `- ${r.name}: ${r.detail || 'failed'}`)
-    .join('\n');
-  return [
-    `The following verification gate(s) failed after addressing PR #${prRef} review comments for change '${prSlug}':`,
-    '',
-    details,
-    '',
-    'Fix ONLY what is required for these verification gates to pass.',
-    '',
-    'Rules:',
-    '- Only modify implementation/test files required to resolve the failures; do not weaken tests.',
-    ...(Array.isArray(impactPaths) && impactPaths.length > 0 ? [
-      `- Allowed Scope (Impact envelope; strictly enforced): ${impactPaths.join(', ')}`,
-      '- Do NOT modify any file outside Allowed Scope (for example CI workflows or build configs).',
-    ] : []),
-    '- Do NOT modify ANY file under openspec/ or .sdd/ (specs, proposal, tasks.md, .openspec.yaml, risk files, tasks.yaml, ledger).',
-    '- Run relevant tests to verify your changes.',
-    '- Do NOT create git commits; leave changes uncommitted in the working tree so the tool enforces scope, commits with the required refs, and verifies.',
-  ].join('\n');
-}
-
-/**
- * Revert any PR-fix edits outside the declared Impact envelope. Prompting alone
- * is not a boundary; verification would otherwise fail after an agent edits an
- * out-of-envelope file (e.g. a CI workflow) suggested by an advisory finding.
- */
-export function revertOutOfScopeFixPaths({ repoRoot, preFixHead, impactPaths = [] } = {}) {
-  if (!repoRoot || !preFixHead || !Array.isArray(impactPaths) || impactPaths.length === 0) return [];
-  const split = (out) => String(out || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  const tracked = split(git(['diff', '--name-only', preFixHead], repoRoot, { allowFail: true }));
-  const untracked = split(git(['ls-files', '--others', '--exclude-standard'], repoRoot, { allowFail: true }));
-  const changed = [...new Set([...tracked, ...untracked].map((f) => f.replace(/\\/g, '/')))];
-  const outside = changed.filter((f) => !isScopeWithinEnvelope(f, impactPaths));
-  for (const rel of outside) {
-    const existsAtBase = git(['cat-file', '-e', `${preFixHead}:${rel}`], repoRoot, { allowFail: true }) !== null;
-    if (existsAtBase) {
-      git(['checkout', preFixHead, '--', rel], repoRoot, { allowFail: true });
-    } else {
-      git(['rm', '-f', '--ignore-unmatch', '--', rel], repoRoot, { allowFail: true });
-      git(['reset', '-q', preFixHead, '--', rel], repoRoot, { allowFail: true });
-      try { fs.rmSync(path.join(repoRoot, rel), { force: true }); } catch { /* ignore */ }
-    }
-  }
-  return outside;
 }
 
 // Guard before implementing: the spec must be APPROVED on the target branch
