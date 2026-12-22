@@ -325,3 +325,27 @@ test('parseStructuredTestReport treats TS missing-export error as valid TDD red 
   assert.equal(report.isValidRed, true);
   assert.equal(report.errorKind, 'assertion');
 });
+
+test('listDirtyManagedMetaFiles catches unstaged modifications without porcelain trim truncation', async () => {
+  const { listDirtyManagedMetaFiles } = await import('../src/commands/apply/metadata-sync.js');
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-dirty-meta-'));
+  try {
+    gitExec(['init', '-b', 'main'], repo);
+    gitExec(['config', 'user.email', 'test@example.com'], repo);
+    gitExec(['config', 'user.name', 'Test'], repo);
+    const metaRel = 'openspec/changes/demo/.openspec.yaml';
+    fs.mkdirSync(path.join(repo, 'openspec/changes/demo'), { recursive: true });
+    fs.writeFileSync(path.join(repo, metaRel), 'status: "draft"\n', 'utf8');
+    gitExec(['add', '.'], repo);
+    gitExec(['commit', '-m', 'init'], repo);
+
+    assert.equal(listDirtyManagedMetaFiles(repo, 'demo').size, 0);
+
+    // Unstaged modification produces leading-space ` M ` in `git status --porcelain`
+    fs.writeFileSync(path.join(repo, metaRel), 'status: "draft"\nnote: "user-edit"\n', 'utf8');
+    const dirty = listDirtyManagedMetaFiles(repo, 'demo');
+    assert.deepEqual([...dirty], [metaRel]);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

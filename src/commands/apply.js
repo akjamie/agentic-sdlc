@@ -37,6 +37,8 @@ import { createForgeAdapter } from '../lib/forge/index.js';
 import { createPR, stageImplementationChanges } from './pr.js';
 import { runVerify } from './verify.js';
 import {
+  managedChangeMetaPaths,
+  listDirtyManagedMetaFiles,
   syncChangeMetadataBeforeReview,
   prepareAutoPrWorkspace,
   snapshotChangeSddState,
@@ -764,18 +766,10 @@ export async function runV2ApplyPipeline({
     confidence,
     mandatoryHumanReview,
   });
-  const managedMetaFiles = [
-    `openspec/changes/${slug}/.openspec.yaml`,
-    `openspec/changes/${slug}/tasks.md`,
-  ];
+  const managedMetaFiles = managedChangeMetaPaths(slug);
   const preRunMetaDirty = opts._preRunMetaDirty instanceof Set
     ? opts._preRunMetaDirty
-    : new Set(
-      (git(['status', '--porcelain', '--', ...managedMetaFiles], repoRoot, { allowFail: true }) || '')
-        .split(/\r?\n/)
-        .filter(Boolean)
-        .map((line) => line.slice(3).trim().replace(/\\/g, '/'))
-    );
+    : listDirtyManagedMetaFiles(repoRoot, slug);
   // Record the effective runner mode so later `asdlc pr` calls can enforce
   // the auto+goal-only auto-merge matrix (auto+guided stays human merge).
   const changeMetaPath = path.join(changeDir(repoRoot, slug), '.openspec.yaml');
@@ -1582,16 +1576,7 @@ export async function executeApply(changeId, opts = {}) {
     });
   }
 
-  const managedMetaFiles = [
-    `openspec/changes/${slug}/.openspec.yaml`,
-    `openspec/changes/${slug}/tasks.md`,
-  ];
-  const preRunMetaDirty = new Set(
-    (git(['status', '--porcelain', '--', ...managedMetaFiles], repoRoot, { allowFail: true }) || '')
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => line.slice(3).trim().replace(/\\/g, '/'))
-  );
+  const preRunMetaDirty = listDirtyManagedMetaFiles(repoRoot, slug);
 
   const guardCode = applyGuard(changeId, { ...opts, v2Dag: true });
   if (guardCode !== 0) {

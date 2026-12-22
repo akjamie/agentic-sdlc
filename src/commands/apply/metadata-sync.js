@@ -13,6 +13,30 @@ export function changeMetadataPaths(slug) {
   ];
 }
 
+export function managedChangeMetaPaths(slug) {
+  return [
+    `openspec/changes/${slug}/.openspec.yaml`,
+    `openspec/changes/${slug}/tasks.md`,
+  ];
+}
+
+/**
+ * Return the set of managed metadata files (.openspec.yaml, tasks.md) that are
+ * dirty (modified/staged/untracked) in `repoRoot`. Uses diff + ls-files rather
+ * than `git status --porcelain` because `git()` trims stdout and can eat the
+ * leading space on unstaged-modified (` M `) lines.
+ */
+export function listDirtyManagedMetaFiles(repoRoot, slug) {
+  const paths = managedChangeMetaPaths(slug);
+  const split = (out) => String(out || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim().replace(/\\/g, '/'))
+    .filter(Boolean);
+  const tracked = split(git(['diff', '--name-only', 'HEAD', '--', ...paths], repoRoot, { allowFail: true }));
+  const untracked = split(git(['ls-files', '--others', '--exclude-standard', '--', ...paths], repoRoot, { allowFail: true }));
+  return new Set([...tracked, ...untracked]);
+}
+
 /**
  * Commit generated change metadata on the integration branch BEFORE the
  * independent review runs. Review credentials bind the exact integration HEAD;
