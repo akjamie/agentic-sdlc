@@ -28,6 +28,23 @@ export function writeJson(p, value) {
   return writeText(p, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+/**
+ * Safely upsert a top-level YAML key while preserving the file's EOL style
+ * and preventing mixed CRLF/CR concatenation bugs (e.g. `a: "1"\rb: "2"`).
+ */
+export function upsertYamlKey(text, key, value, { quote = true } = {}) {
+  const raw = String(text ?? '');
+  const eol = /\r\n/.test(raw) ? '\r\n' : '\n';
+  const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const serialized = quote ? JSON.stringify(String(value)) : String(value);
+  const rendered = `${key}: ${serialized}`;
+  const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
+  const updated = re.test(normalized)
+    ? normalized.replace(re, () => rendered)
+    : `${normalized.trimEnd()}\n${rendered}\n`;
+  return eol === '\r\n' ? updated.replace(/\n/g, '\r\n') : updated;
+}
+
 export function listDir(p) {
   if (!exists(p)) return [];
   return fs.readdirSync(p, { withFileTypes: true });

@@ -1396,6 +1396,7 @@ export async function invokeReviewSession({
     const prompt = [
       `You are an independent code reviewer (Player != Referee) for change '${slug}'.`,
       `Review the change for spec conformance, correctness, security, and test fidelity.`,
+      `Only report defects introduced by this diff and within the change's scope. Do NOT report pre-existing repo-level or out-of-scope infra/CI wiring gaps (e.g., .github/workflows/*, build configs) as blocking/actionable findings or request edits to them; note them briefly as non-blocking pre-existing tech debt if truly relevant.`,
       `You are in a read-only environment with NO shell/command execution permissions. Do NOT invoke Bash or any shell/command tool — base your review strictly on the diff below and read-only file reads in this worktree.`,
       `The complete diff is also available at ${fullDiffFilePath} (read it in chunks if needed).`,
       `End your response with a single JSON object {"verdict": "APPROVE"} or {"verdict": "REQUEST_CHANGES"}, or a standalone final line 'verdict: APPROVE' / 'verdict: REQUEST_CHANGES'.`,

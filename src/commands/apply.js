@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Option } from 'commander';
-import { exists, readText, writeText } from '../lib/fs.js';
+import { exists, readText, writeText, upsertYamlKey } from '../lib/fs.js';
 import { changeDir, openspecDir, resolveRepoRoot, resolveTasksYamlPath, sddRunDir } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, requireAgentRuntime, jsonOut } from '../lib/cliutil.js';
 import { lastCommitTouching, git, gitPush, resolveDefaultBranch, headSha } from '../lib/git.js';
@@ -16,7 +16,7 @@ import { changeLockedPaths, loadPolicy } from '../lib/policy.js';
 import { runChangeDag } from '../run/runner.js';
 import { createHarnessExecutor, runReviewFixLoop, probeHarness, invokeHarness, invokeHarnessWithTransientRetry, harnessQuotaPauseReason } from '../run/harness.js';
 import { DEFAULT_TASK_TIMEOUT_MS, DEFAULT_EXECUTOR_VERIFICATION_GRACE_MS } from '../run/process.js';
-import { parseTasksYaml, parseImpactPaths, renderTasksMdProjection, isScopeWithinEnvelope } from '../run/tasks-schema.js';
+import { parseTasksYaml, parseImpactPaths, renderTasksMdProjection } from '../run/tasks-schema.js';
 import { runTrustedTestInWorktree } from '../run/testing.js';
 import { createTaskWorktree, removeTaskWorktree, checkWorktreeScope, mergeTaskNoFf } from '../run/worktree.js';
 import { assertCleanWorktree } from '../lib/preflight.js';
@@ -36,211 +36,36 @@ import { parseTaskItems } from '../lib/tdd.js';
 import { createForgeAdapter } from '../lib/forge/index.js';
 import { createPR, stageImplementationChanges } from './pr.js';
 import { runVerify } from './verify.js';
+import {
+  managedChangeMetaPaths,
+  listDirtyManagedMetaFiles,
+  syncChangeMetadataBeforeReview,
+  prepareAutoPrWorkspace,
+  snapshotChangeSddState,
+  restoreChangeSddState,
+} from './apply/metadata-sync.js';
+import {
+  restoreProtectedPrFixPaths,
+  loadPrCommitMessages,
+  formatFindingSnippet,
+  formatTriageSummaryLine,
+  printTriageThreads,
+  partitionAdvisoryByImpact,
+  NON_AUTO_REPAIRABLE_VERIFY_CHECKS,
+  selectAutoRepairableVerifyFailures,
+  buildVerifyRepairPrompt,
+  revertOutOfScopeFixPaths,
+} from './apply/pr-fix-helpers.js';
 
-function changeMetadataPaths(slug) {
-  return [
-    `openspec/changes/${slug}/.openspec.yaml`,
-    `openspec/changes/${slug}/tasks.md`,
-    `openspec/changes/${slug}/risk-assessment.yaml`,
-    `openspec/changes/${slug}/risk-history.jsonl`,
-  ];
-}
-
-/**
- * Commit generated change metadata on the integration branch BEFORE the
- * independent review runs. Review credentials bind the exact integration HEAD;
- * leaving metadata (tasks checklist, .openspec.yaml, risk ledger) dirty until
- * auto-PR causes a post-review metadata commit and a permanently stale
- * review credential.
- *
- * Works in-place when the integration branch is already checked out; otherwise
- * uses a short-lived worktree so the user's current branch is untouched.
- */
-export function syncChangeMetadataBeforeReview({ repoRoot, slug, integrationBranch }) {
-  if (!integrationBranch) return null;
-  const rels = changeMetadataPaths(slug).filter((rel) => exists(path.join(repoRoot, rel)));
-  if (rels.length === 0) return null;
-
-  const commitMetadata = (treePath) => {
-    let changed = false;
-    if (path.resolve(treePath) !== path.resolve(repoRoot)) {
-      for (const rel of rels) {
-        const src = path.join(repoRoot, rel);
-        const dest = path.join(treePath, rel);
-        const buf = fs.readFileSync(src);
-        if (exists(dest) && Buffer.compare(fs.readFileSync(dest), buf) === 0) continue;
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, buf);
-        changed = true;
-      }
-      if (!changed) return null;
-    }
-    git(['add', '--', ...rels], treePath, { allowFail: true });
-    const staged = (git(['diff', '--cached', '--name-only'], treePath, { allowFail: true }) || '').trim();
-    if (!staged) return null;
-    git(['commit', '-m', `chore(${slug}): sync change metadata before review`], treePath, { allowFail: true });
-    return (git(['rev-parse', 'HEAD'], treePath, { allowFail: true }) || '').trim() || null;
-  };
-
-  const currentBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
-  if (currentBranch === integrationBranch) {
-    return commitMetadata(repoRoot);
-  }
-
-  const tmpWt = path.join(repoRoot, '.asdlc', 'worktrees', slug, `meta-sync-${process.pid}-${Date.now()}`);
-  const added = git(['worktree', 'add', tmpWt, integrationBranch], repoRoot, { allowFail: true });
-  if (added === null || !exists(tmpWt)) {
-    fail(`Failed to prepare integration branch '${integrationBranch}' for change metadata sync`, {
-      code: 'META_SYNC_WORKTREE_FAILED',
-      hint: 'Ensure no other worktree is holding the integration branch, then retry `asdlc go`.',
-    });
-  }
-  try {
-    return commitMetadata(tmpWt);
-  } finally {
-    git(['worktree', 'remove', '--force', tmpWt], repoRoot, { allowFail: true });
-    try { fs.rmSync(tmpWt, { recursive: true, force: true }); } catch { /* ignore cleanup */ }
-  }
-}
-
-function copyChangeSddState(repoRoot, targetRepoRoot, slug) {
-  const srcDir = path.join(repoRoot, '.sdd', 'changes', slug);
-  const dstDir = path.join(targetRepoRoot, '.sdd', 'changes', slug);
-  if (!exists(srcDir)) return;
-  fs.mkdirSync(dstDir, { recursive: true });
-  for (const name of ['runner-events.jsonl', 'dag-state.json', 'tasks.yaml']) {
-    const src = path.join(srcDir, name);
-    if (exists(src)) fs.copyFileSync(src, path.join(dstDir, name));
-  }
-}
-
-/**
- * Isolated workspace for auto-PR/verify. Never switches the user's dirty checkout.
- * For non-in-place runs, checks out the integration branch in a short-lived worktree,
- * copies ignored ledger state (review credential), and cleans up afterwards.
- */
-export function prepareAutoPrWorkspace({ repoRoot, slug, integrationBranch, inPlace = false }) {
-  if (inPlace) {
-    return { repoRoot, temporary: false, cleanup: () => {} };
-  }
-  const tmpWt = path.join(repoRoot, '.asdlc', 'worktrees', slug, `pr-${process.pid}-${Date.now()}`);
-  const added = git(['worktree', 'add', tmpWt, integrationBranch], repoRoot, { allowFail: true });
-  if (added === null || !exists(tmpWt)) {
-    fail(`Failed to create isolated PR worktree for integration branch '${integrationBranch}'`, {
-      code: 'AUTO_PR_WORKTREE_FAILED',
-      hint: 'Ensure the integration branch is not checked out in another worktree, then re-run `asdlc go <ID>`.',
-    });
-  }
-  copyChangeSddState(repoRoot, tmpWt, slug);
-  return {
-    repoRoot: tmpWt,
-    temporary: true,
-    cleanup: () => {
-      copyChangeSddState(tmpWt, repoRoot, slug);
-      git(['worktree', 'remove', '--force', tmpWt], repoRoot, { allowFail: true });
-      try { fs.rmSync(tmpWt, { recursive: true, force: true }); } catch { /* ignore cleanup */ }
-    },
-  };
-}
-
-function snapshotChangeSddState(repoRoot, slug) {
-  const dir = path.join(repoRoot, '.sdd', 'changes', slug);
-  const snap = new Map();
-  if (!exists(dir)) return snap;
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (ent.isFile()) snap.set(ent.name, fs.readFileSync(path.join(dir, ent.name)));
-  }
-  return snap;
-}
-
-function restoreChangeSddState(repoRoot, slug, snap) {
-  const dir = path.join(repoRoot, '.sdd', 'changes', slug);
-  if (!exists(dir)) fs.mkdirSync(dir, { recursive: true });
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (ent.isFile() && !snap.has(ent.name)) {
-      try { fs.rmSync(path.join(dir, ent.name), { force: true }); } catch { /* ignore */ }
-    }
-  }
-  for (const [name, buf] of snap) {
-    fs.writeFileSync(path.join(dir, name), buf);
-  }
-}
-
-/**
- * PR comment fixes are implementation/test fixes only. Any edits under
- * `openspec/` (specs, proposal, tasks.md projection, .openspec.yaml, risk
- * metadata) are out of scope and can corrupt task evidence/verification gates.
- * Restore that whole tree to the pre-fix commit after the fixer runs.
- */
-export function restoreProtectedPrFixPaths({ repoRoot, preFixHead }) {
-  const split = (out) => String(out || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  const ancestorCheck = git(['merge-base', '--is-ancestor', preFixHead, 'HEAD'], repoRoot, { allowFail: true });
-  if (ancestorCheck === null) {
-    fail(`Cannot restore protected openspec/ paths: pre-fix commit ${String(preFixHead).slice(0, 8)} is not an ancestor of current HEAD`, {
-      code: 'PR_FIX_HEAD_DIVERGED',
-      hint: 'The checkout branch/commit changed during PR auto-fix. Re-run `asdlc go --from-pr` from the PR head branch.',
-    });
-  }
-  const committed = split(git(['diff', '--name-only', preFixHead, '--', 'openspec'], repoRoot, { allowFail: true }));
-  const untracked = split(git(['ls-files', '--others', '--exclude-standard', '--', 'openspec'], repoRoot, { allowFail: true }));
-  const changed = [...new Set([...committed, ...untracked])];
-  if (changed.length === 0) return { restored: [] };
-
-  const rmResult = git(['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', 'openspec'], repoRoot, { allowFail: true });
-  if (rmResult === null) {
-    fail('Failed to reset protected openspec/ paths from the index', {
-      code: 'PR_FIX_RESTORE_FAILED',
-      hint: 'Ensure no other git process is holding the index lock, then re-run.',
-    });
-  }
-  const checkoutResult = git(['checkout', preFixHead, '--', 'openspec'], repoRoot, { allowFail: true });
-  if (checkoutResult === null) {
-    fail(`Failed to restore protected openspec/ paths from ${String(preFixHead).slice(0, 8)}`, {
-      code: 'PR_FIX_RESTORE_FAILED',
-      hint: 'Restore the working tree and re-run from the PR head branch.',
-    });
-  }
-  const leftover = split(git(['ls-files', '--others', '--exclude-standard', '--', 'openspec'], repoRoot, { allowFail: true }));
-  for (const rel of leftover) {
-    try { fs.rmSync(path.join(repoRoot, rel), { force: true }); } catch { /* ignore */ }
-  }
-  const verifyDiff = git(['diff', '--name-only', preFixHead, '--', 'openspec'], repoRoot, { allowFail: true });
-  const verifyUntracked = split(git(['ls-files', '--others', '--exclude-standard', '--', 'openspec'], repoRoot, { allowFail: true }));
-  if (verifyDiff === null || verifyDiff.trim() || verifyUntracked.length > 0) {
-    fail('Protected openspec/ paths still differ from the pre-fix baseline after restore', {
-      code: 'PR_FIX_RESTORE_FAILED',
-      hint: 'Aborting before committing to avoid corrupting spec history.',
-    });
-  }
-  return { restored: changed };
-}
-
-function loadPrCommitMessages(repoRoot, branch, emitWarn) {
-  let raw = git(['log', `${branch}..HEAD`, '--format=%B'], repoRoot, { allowFail: true });
-  if (raw === null) {
-    emitWarn(`commit range '${branch}..HEAD' unavailable; falling back to last 20 commits`);
-    raw = git(['log', '-n', '20', '--format=%B'], repoRoot, { allowFail: true }) || '';
-  }
-  return raw.split(/\r?\n\r?\n/).filter(Boolean);
-}
-
-function printTriageThreads(triage, prRef) {
-  const sections = [
-    ['SUGGESTION_BLOCK', triage.suggestionThreads],
-    ['ACTION_REQUIRED', triage.actionableThreads],
-    ['INFORMATIONAL_QUESTION', triage.questionThreads],
-  ];
-  for (const [label, threads] of sections) {
-    for (const t of threads) {
-      const loc = t.path ? `${t.path}${t.line ? `:${t.line}` : ''}` : 'PR';
-      const snippet = String(t.latestBody || t.body || '').replace(/\s+/g, ' ').slice(0, 140);
-      log.info(`  [${label}] ${t.id || 'n/a'} (${loc}) @${t.latestAuthor || 'reviewer'}: ${snippet}`);
-    }
-  }
-  if (triage.unaddressedCount > 0) {
-    log.info(`  -> After fixing & committing with '(ref: #<threadId>)', resolve via: asdlc fix ${prRef} --resolve-thread <threadId>`);
-  }
-}
+export {
+  syncChangeMetadataBeforeReview,
+  prepareAutoPrWorkspace,
+  restoreProtectedPrFixPaths,
+  NON_AUTO_REPAIRABLE_VERIFY_CHECKS,
+  selectAutoRepairableVerifyFailures,
+  buildVerifyRepairPrompt,
+  revertOutOfScopeFixPaths,
+};
 
 /**
  * M4 runtime risk escalation check (goal -> guided): re-assesses the change's risk tier
@@ -306,126 +131,6 @@ function createMidRunRiskCheck(repoRoot, slug, baseBranch) {
       return { escalate: false };
     }
   };
-}
-
-/**
- * Partition advisory review findings into in-envelope (fixable now) and
- * out-of-envelope (deferred until spec/Impact is amended). No project-specific
- * paths are hardcoded; the envelope comes from the change's proposal.md.
- */
-function partitionAdvisoryByImpact({ triage, impactPaths = null }) {
-  const findings = (triage?.advisoryFindings || []).map((f) => {
-    const paths = Array.isArray(f.paths) ? f.paths : [];
-    const outOfEnvelopePaths = Array.isArray(impactPaths) && impactPaths.length > 0
-      ? paths.filter((p) => !isScopeWithinEnvelope(p, impactPaths))
-      : [];
-    return { ...f, paths, outOfEnvelopePaths, fixable: outOfEnvelopePaths.length === 0 };
-  });
-  if (triage) triage.advisoryFindings = findings;
-  const deferredAdvisory = findings.filter((f) => !f.fixable);
-  const inScope = findings.filter((f) => f.fixable);
-  const authorByComment = new Map((triage?.advisoryComments || []).map((c) => [c.id, c.author || '']));
-  const groups = new Map();
-  for (const f of inScope) {
-    if (!groups.has(f.commentId)) groups.set(f.commentId, []);
-    groups.get(f.commentId).push(f);
-  }
-  const inScopeAdvisoryComments = [...groups.entries()].map(([commentId, list]) => {
-    const formatted = list
-      .map((f, idx) => `${idx + 1}. [${f.severity}] ${f.body}`)
-      .join('\n\n');
-    return {
-      id: commentId,
-      author: authorByComment.get(commentId) || '',
-      body: formatted,
-      isIssueComment: true,
-      advisoryOnly: true,
-      findings: list,
-      classification: {
-        category: 'A',
-        intent: 'ACTION_REQUIRED',
-        actionable: true,
-        requiresCodeOrSpecEdit: true,
-        suggestedText: null,
-        path: null,
-        line: null,
-        body: formatted,
-      },
-    };
-  });
-  return { deferredAdvisory, inScopeAdvisoryComments };
-}
-
-export const NON_AUTO_REPAIRABLE_VERIFY_CHECKS = new Set([
-  'human-gate',
-  'scope-creep-guard',
-  'risk-escape',
-  'evidence-binding',
-  'approved-sha',
-]);
-
-/**
- * Partition failed verification gates into auto-repairable (code/test/lint
- * issues an impl harness can fix within the Impact envelope) and non-repairable
- * (governance/approval/scope boundaries that require human or spec action).
- */
-export function selectAutoRepairableVerifyFailures(verifyResults = []) {
-  const failed = (Array.isArray(verifyResults) ? verifyResults : []).filter((r) => r && r.status === 'fail');
-  const repairable = failed.filter((r) => !NON_AUTO_REPAIRABLE_VERIFY_CHECKS.has(r.name));
-  const nonRepairable = failed.filter((r) => NON_AUTO_REPAIRABLE_VERIFY_CHECKS.has(r.name));
-  return { failed, repairable, nonRepairable };
-}
-
-/**
- * Build the goal-mode prompt used to repair failing verification gates without
- * allowing edits outside the declared Impact envelope or under openspec/.sdd.
- */
-export function buildVerifyRepairPrompt({ prRef, prSlug, failedChecks = [], impactPaths = null } = {}) {
-  const details = failedChecks
-    .map((r) => `- ${r.name}: ${r.detail || 'failed'}`)
-    .join('\n');
-  return [
-    `The following verification gate(s) failed after addressing PR #${prRef} review comments for change '${prSlug}':`,
-    '',
-    details,
-    '',
-    'Fix ONLY what is required for these verification gates to pass.',
-    '',
-    'Rules:',
-    '- Only modify implementation/test files required to resolve the failures; do not weaken tests.',
-    ...(Array.isArray(impactPaths) && impactPaths.length > 0 ? [
-      `- Allowed Scope (Impact envelope; strictly enforced): ${impactPaths.join(', ')}`,
-      '- Do NOT modify any file outside Allowed Scope (for example CI workflows or build configs).',
-    ] : []),
-    '- Do NOT modify ANY file under openspec/ or .sdd/ (specs, proposal, tasks.md, .openspec.yaml, risk files, tasks.yaml, ledger).',
-    '- Run relevant tests to verify your changes.',
-    '- Do NOT create git commits; leave changes uncommitted in the working tree so the tool enforces scope, commits with the required refs, and verifies.',
-  ].join('\n');
-}
-
-/**
- * Revert any PR-fix edits outside the declared Impact envelope. Prompting alone
- * is not a boundary; verification would otherwise fail after an agent edits an
- * out-of-envelope file (e.g. a CI workflow) suggested by an advisory finding.
- */
-export function revertOutOfScopeFixPaths({ repoRoot, preFixHead, impactPaths = [] } = {}) {
-  if (!repoRoot || !preFixHead || !Array.isArray(impactPaths) || impactPaths.length === 0) return [];
-  const split = (out) => String(out || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  const tracked = split(git(['diff', '--name-only', preFixHead], repoRoot, { allowFail: true }));
-  const untracked = split(git(['ls-files', '--others', '--exclude-standard'], repoRoot, { allowFail: true }));
-  const changed = [...new Set([...tracked, ...untracked].map((f) => f.replace(/\\/g, '/')))];
-  const outside = changed.filter((f) => !isScopeWithinEnvelope(f, impactPaths));
-  for (const rel of outside) {
-    const existsAtBase = git(['cat-file', '-e', `${preFixHead}:${rel}`], repoRoot, { allowFail: true }) !== null;
-    if (existsAtBase) {
-      git(['checkout', preFixHead, '--', rel], repoRoot, { allowFail: true });
-    } else {
-      git(['rm', '-f', '--ignore-unmatch', '--', rel], repoRoot, { allowFail: true });
-      git(['reset', '-q', preFixHead, '--', rel], repoRoot, { allowFail: true });
-      try { fs.rmSync(path.join(repoRoot, rel), { force: true }); } catch { /* ignore */ }
-    }
-  }
-  return outside;
 }
 
 // Guard before implementing: the spec must be APPROVED on the target branch
@@ -495,12 +200,8 @@ export function applyGuard(changeId, opts = {}) {
       effectiveLevel = assessedLevel;
       if (!opts.fromPr && exists(metaPath)) {
         let metaText = readText(metaPath);
-        const upsertKey = (text, key, val) => {
-          const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-          return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
-        };
-        metaText = upsertKey(metaText, 'level', effectiveLevel);
-        metaText = upsertKey(metaText, 'workflowMode', assessment.governance.workflow_mode);
+        metaText = upsertYamlKey(metaText, 'level', effectiveLevel);
+        metaText = upsertYamlKey(metaText, 'workflowMode', assessment.governance.workflow_mode);
         writeText(metaPath, metaText);
       }
     }
@@ -521,11 +222,7 @@ export function applyGuard(changeId, opts = {}) {
     if (meta.status !== 'ready_for_impl' && exists(metaPath)) {
       if (!opts.fromPr) {
         let metaText = readText(metaPath);
-        const upsertKey = (text, key, val) => {
-          const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-          return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
-        };
-        metaText = upsertKey(metaText, 'status', 'ready_for_impl');
+        metaText = upsertYamlKey(metaText, 'status', 'ready_for_impl');
         writeText(metaPath, metaText);
       }
       emit(log.ok, `${slug}: marked status=ready_for_impl (no separate Spec PR in Single-PR mode; human sign-off happens on the final PR)`);
@@ -570,15 +267,11 @@ export function applyGuard(changeId, opts = {}) {
     if (meta.status !== 'ready_for_impl' || meta.specSha !== approvedSha) {
       if (exists(metaPath) && !opts.fromPr) {
         let metaText = readText(metaPath);
-        const upsertKey = (text, key, val) => {
-          const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-          return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
-        };
-        metaText = upsertKey(metaText, 'specSha', approvedSha);
-        metaText = upsertKey(metaText, 'status', 'ready_for_impl');
+        metaText = upsertYamlKey(metaText, 'specSha', approvedSha);
+        metaText = upsertYamlKey(metaText, 'status', 'ready_for_impl');
         if (effectiveLevel && effectiveLevel !== meta.level) {
-          metaText = upsertKey(metaText, 'level', effectiveLevel);
-          metaText = upsertKey(metaText, 'workflowMode', 'spec-first');
+          metaText = upsertYamlKey(metaText, 'level', effectiveLevel);
+          metaText = upsertYamlKey(metaText, 'workflowMode', 'spec-first');
         }
         writeText(metaPath, metaText);
       }
@@ -589,21 +282,13 @@ export function applyGuard(changeId, opts = {}) {
   // 6. Explicit Auto-PR Delegation Handling
   if (!opts.fromPr && opts.autoPr !== undefined && exists(metaPath)) {
     let metaText = readText(metaPath);
-    const upsertKey = (text, key, val) => {
-      const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-      return re.test(text) ? text.replace(re, `${key}: ${val}`) : `${text.trimEnd()}\n${key}: ${val}\n`;
-    };
-    metaText = upsertKey(metaText, 'autoPr', opts.autoPr ? 'true' : 'false');
+    metaText = upsertYamlKey(metaText, 'autoPr', opts.autoPr ? 'true' : 'false', { quote: false });
     writeText(metaPath, metaText);
   }
 
   if (!opts.fromPr && opts.targetBranch && exists(metaPath)) {
     let metaText = readText(metaPath);
-    const upsertKey = (text, key, val) => {
-      const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-      return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
-    };
-    metaText = upsertKey(metaText, 'targetBranch', opts.targetBranch);
+    metaText = upsertYamlKey(metaText, 'targetBranch', opts.targetBranch);
     writeText(metaPath, metaText);
   }
 
@@ -756,8 +441,19 @@ export function applyGuard(changeId, opts = {}) {
 
     const advisoryCount = (triage.advisoryFindings || []).length;
     const deferredAdvisoryCount = advisoryScope.deferredAdvisory.length;
-    log.info(`[PR #${prRef}] Triaged review feedback (Round ${triage.round}/${triage.maxRounds}): ${triage.actionableThreads.length} actionable, ${triage.questionThreads.length} question(s), ${triage.suggestionThreads.length} suggestion(s), ${triage.topComments?.length || 0} PR comment(s)${advisoryCount ? `, ${advisoryCount} advisory finding(s)` : ''}${deferredAdvisoryCount ? ` (${deferredAdvisoryCount} out-of-envelope deferred)` : ''}.`);
-    printTriageThreads(triage, prRef);
+    if (!opts.quiet) {
+      log.step(formatTriageSummaryLine({
+        prRef,
+        triage,
+        advisoryCount,
+        deferredAdvisoryCount,
+        includeAdvisory: Boolean(opts.includeAdvisory),
+      }));
+    }
+    printTriageThreads(triage, prRef, {
+      verbose: Boolean(opts.verbose),
+      showManualHint: !opts.includeAdvisory || Boolean(opts.dryRun),
+    });
     if (opts._triageOut && typeof opts._triageOut === 'object') {
       opts._triageOut.prRef = prRef;
       opts._triageOut.branch = branch;
@@ -778,11 +474,13 @@ export function applyGuard(changeId, opts = {}) {
     }
     if (opts.includeAdvisory && (triage.advisoryFindings || []).length > 0 && !opts.json && !opts.quiet) {
       for (const f of triage.advisoryFindings) {
-        const snippet = String(f.body || '').replace(/\s+/g, ' ').slice(0, 140);
         if (f.outOfEnvelopePaths?.length > 0) {
-          log.warn(`  [DEFERRED:${f.severity}] ${snippet} (outside Impact envelope: ${f.outOfEnvelopePaths.join(', ')}; requires spec/Impact update or follow-up PR)`);
-        } else {
-          log.info(`  [ADVISORY:${f.severity}] ${snippet}`);
+          log.warn(`  [DEFERRED:${f.severity}] ${f.outOfEnvelopePaths.join(', ')} (outside Impact; update spec or follow-up PR)`);
+          if (opts.verbose) {
+            log.info(`    ${formatFindingSnippet(f.body, 140)}`);
+          }
+        } else if (opts.verbose) {
+          log.info(`  [ADVISORY:${f.severity}] ${formatFindingSnippet(f.body, 120)}`);
         }
       }
     }
@@ -1068,17 +766,17 @@ export async function runV2ApplyPipeline({
     confidence,
     mandatoryHumanReview,
   });
+  const managedMetaFiles = managedChangeMetaPaths(slug);
+  const preRunMetaDirty = opts._preRunMetaDirty instanceof Set
+    ? opts._preRunMetaDirty
+    : listDirtyManagedMetaFiles(repoRoot, slug);
   // Record the effective runner mode so later `asdlc pr` calls can enforce
   // the auto+goal-only auto-merge matrix (auto+guided stays human merge).
   const changeMetaPath = path.join(changeDir(repoRoot, slug), '.openspec.yaml');
   if (exists(changeMetaPath)) {
     try {
       let metaText = readText(changeMetaPath);
-      const upsert = (text, key, val) => {
-        const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-        return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
-      };
-      metaText = upsert(metaText, 'runnerMode', runnerMode);
+      metaText = upsertYamlKey(metaText, 'runnerMode', runnerMode);
       writeText(changeMetaPath, metaText);
     } catch { /* metadata update is advisory */ }
   }
@@ -1447,6 +1145,22 @@ export async function runV2ApplyPipeline({
         } catch (checkpointErr) {
           if (!opts.json && !opts.quiet) log.warn(`[${slug}] phase checkpoint 'pr_created' not recorded: ${checkpointErr.message}`);
         }
+        // When auto-PR ran in a separate integration worktree, the main checkout
+        // still carries copies of .openspec.yaml / tasks.md generated before
+        // branching. Clean only files that were clean prior to this run so we
+        // never overwrite unrelated local user edits.
+        if (!opts.inPlace) {
+          for (const rel of managedMetaFiles) {
+            if (preRunMetaDirty.has(rel)) continue;
+            const existsAtHead = git(['cat-file', '-e', `HEAD:${rel}`], repoRoot, { allowFail: true }) !== null;
+            if (existsAtHead) {
+              git(['checkout', 'HEAD', '--', rel], repoRoot, { allowFail: true });
+            } else if (res.integrationBranch && git(['cat-file', '-e', `${res.integrationBranch}:${rel}`], repoRoot, { allowFail: true }) !== null) {
+              git(['rm', '-f', '--ignore-unmatch', '--', rel], repoRoot, { allowFail: true });
+              try { fs.rmSync(path.join(repoRoot, rel), { force: true }); } catch { /* ignore */ }
+            }
+          }
+        }
       }
     } else if (!opts.json && !opts.quiet) {
       log.info(`  Next: run \`asdlc verify ${slug}\` and \`asdlc pr ${slug}\` (or pass \`--auto-pr\`).`);
@@ -1546,10 +1260,11 @@ export async function executeApply(changeId, opts = {}) {
     }
     if (fixTargets.length === 0) {
       if (deferredAdvisory.length > 0) {
-        log.warn(`[PR #${prRef}] No in-envelope actionable review comments to fix; ${deferredAdvisory.length} finding(s) require a spec/Impact update or follow-up PR:`);
+        log.warn(`[PR #${prRef}] No in-envelope actionable review comments to fix; ${deferredAdvisory.length} deferred finding(s) require a spec/Impact update or follow-up PR.`);
         for (const f of deferredAdvisory) {
-          const snippet = String(f.body || '').replace(/\s+/g, ' ').slice(0, 160);
-          log.warn(`  [DEFERRED:${f.severity}] ${snippet}${f.outOfEnvelopePaths?.length ? ` (outside Impact: ${f.outOfEnvelopePaths.join(', ')})` : ''}`);
+          const where = f.outOfEnvelopePaths?.length ? f.outOfEnvelopePaths.join(', ') : 'outside Impact';
+          log.warn(`  [DEFERRED:${f.severity}] ${where}`);
+          if (opts.verbose) log.info(`    ${formatFindingSnippet(f.body, 140)}`);
         }
         return 0;
       }
@@ -1576,7 +1291,8 @@ export async function executeApply(changeId, opts = {}) {
       return `${i + 1}. [id: ${t.id}] (${loc})\n   ${String(t.body || '').trim()}`;
     }).join('\n\n');
 
-    log.step(`[PR #${prRef}] Goal mode: invoking ${hCfg.harness} (${hCfg.implModel || 'default'}) to fix ${fixTargets.length} review comment(s)...`);
+    const fixItemCount = fixTargets.reduce((sum, t) => sum + (Array.isArray(t.findings) && t.findings.length > 0 ? t.findings.length : 1), 0);
+    log.step(`[PR #${prRef}] Fixing ${fixItemCount} item(s) via ${hCfg.harness} (${hCfg.implModel || 'default'})...`);
     const preFixHead = startHead;
     const preFixBranch = startBranch;
     const sddSnapshot = snapshotChangeSddState(prRepoRoot, prSlug);
@@ -1804,7 +1520,7 @@ export async function executeApply(changeId, opts = {}) {
       try {
         const refs = addressedIssueComments.map((id) => `\`${id}\``).join(', ');
         const deferredNote = deferredAdvisory.length > 0
-          ? `\n\nDeferred out-of-envelope finding(s) (require spec/Impact update or follow-up PR):\n${deferredAdvisory.map((f) => `- [${f.severity}] ${String(f.body || '').replace(/\s+/g, ' ').slice(0, 180)}${f.outOfEnvelopePaths?.length ? ` (touches: ${f.outOfEnvelopePaths.join(', ')})` : ''}`).join('\n')}`
+          ? `\n\nDeferred out-of-envelope finding(s) (require spec/Impact update or follow-up PR):\n${deferredAdvisory.map((f) => `- [${f.severity}] ${formatFindingSnippet(f.body, 140)}${f.outOfEnvelopePaths?.length ? ` (touches: ${f.outOfEnvelopePaths.join(', ')})` : ''}`).join('\n')}`
           : '';
         forge.postComment({
           pr: prRef,
@@ -1860,6 +1576,8 @@ export async function executeApply(changeId, opts = {}) {
     });
   }
 
+  const preRunMetaDirty = listDirtyManagedMetaFiles(repoRoot, slug);
+
   const guardCode = applyGuard(changeId, { ...opts, v2Dag: true });
   if (guardCode !== 0) {
     return guardCode;
@@ -1881,7 +1599,7 @@ export async function executeApply(changeId, opts = {}) {
     repoRoot,
     slug,
     tasksYamlPath: dagPrep.path,
-    opts,
+    opts: { ...opts, _preRunMetaDirty: preRunMetaDirty },
   });
   return out.exitCode;
 }

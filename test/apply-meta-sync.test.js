@@ -297,3 +297,55 @@ console.log(JSON.stringify({ sessionId: 'impl-1', result: 'ok', text: 'done' }))
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('upsertYamlKey preserves CRLF/LF cleanly, escapes quotes, and avoids $-interpolation', async () => {
+  const { upsertYamlKey } = await import('../src/lib/fs.js');
+  const crlf = 'schema: agentic-repo-change\r\nstatus: "draft"\r\nsourceBranch: "main"\r\n';
+  const updated = upsertYamlKey(upsertYamlKey(crlf, 'status', 'ready_for_impl'), 'targetBranch', 'feat/$&"test"');
+  assert.equal(updated.includes('\r\n'), true);
+  assert.equal(/(?<!\r)\n|\r(?!\n)/.test(updated), false, 'must not contain bare CR or mixed LF');
+  assert.match(updated, /status: "ready_for_impl"\r\nsourceBranch: "main"\r\ntargetBranch: "feat\/\$&\\"test\\""\r\n$/);
+  const replaced = upsertYamlKey(updated, 'targetBranch', 'fix/$$$&\'x');
+  assert.ok(replaced.includes('targetBranch: "fix/$$$&\'x"'), `unexpected replacement: ${replaced}`);
+});
+
+test('DEFAULT_STALL_TIMEOUT_MS is raised to 10 minutes to prevent false stalls on reasoning models', async () => {
+  const { DEFAULT_STALL_TIMEOUT_MS } = await import('../src/run/process.js');
+  assert.equal(DEFAULT_STALL_TIMEOUT_MS, 600000);
+});
+
+test('parseStructuredTestReport treats TS missing-export error as valid TDD red when allowUnstructured is enabled', async () => {
+  const { parseStructuredTestReport } = await import('../src/run/testing.js');
+  const report = parseStructuredTestReport(
+    'error TS2305: Module "./decision.js" has no exported member "decideConservative".\n',
+    '',
+    1,
+    { allowUnstructured: true }
+  );
+  assert.equal(report.isValidRed, true);
+  assert.equal(report.errorKind, 'assertion');
+});
+
+test('listDirtyManagedMetaFiles catches unstaged modifications without porcelain trim truncation', async () => {
+  const { listDirtyManagedMetaFiles } = await import('../src/commands/apply/metadata-sync.js');
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-dirty-meta-'));
+  try {
+    gitExec(['init', '-b', 'main'], repo);
+    gitExec(['config', 'user.email', 'test@example.com'], repo);
+    gitExec(['config', 'user.name', 'Test'], repo);
+    const metaRel = 'openspec/changes/demo/.openspec.yaml';
+    fs.mkdirSync(path.join(repo, 'openspec/changes/demo'), { recursive: true });
+    fs.writeFileSync(path.join(repo, metaRel), 'status: "draft"\n', 'utf8');
+    gitExec(['add', '.'], repo);
+    gitExec(['commit', '-m', 'init'], repo);
+
+    assert.equal(listDirtyManagedMetaFiles(repo, 'demo').size, 0);
+
+    // Unstaged modification produces leading-space ` M ` in `git status --porcelain`
+    fs.writeFileSync(path.join(repo, metaRel), 'status: "draft"\nnote: "user-edit"\n', 'utf8');
+    const dirty = listDirtyManagedMetaFiles(repo, 'demo');
+    assert.deepEqual([...dirty], [metaRel]);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

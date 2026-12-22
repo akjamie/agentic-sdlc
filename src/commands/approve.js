@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { exists, readText, writeText } from '../lib/fs.js';
+import { exists, readText, writeText, upsertYamlKey } from '../lib/fs.js';
 import { changeDir } from '../lib/paths.js';
 import { requireRepo, toChangeSlug } from '../lib/cliutil.js';
 import { headSha, git, isGitRepo, lastCommitTouching, changeOnRef, safeCommit, resolveDefaultBranch, commitInfo } from '../lib/git.js';
@@ -12,10 +12,7 @@ import { resolveTopology } from '../lib/level.js';
 import { recordEvent } from '../lib/telemetry.js';
 
 function upsertKey(text, key, value) {
-  const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-  const line = `${key}: ${value}`;
-  if (re.test(text)) return text.replace(re, line);
-  return `${text.trimEnd()}\n${line}\n`;
+  return upsertYamlKey(text, key, value, { quote: false });
 }
 
 function ensureApprovedReview(repoRoot, slug, approvedSha, mergeSha) {
