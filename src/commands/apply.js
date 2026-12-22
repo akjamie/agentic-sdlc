@@ -1502,6 +1502,21 @@ export async function runV2ApplyPipeline({
         } catch (checkpointErr) {
           if (!opts.json && !opts.quiet) log.warn(`[${slug}] phase checkpoint 'pr_created' not recorded: ${checkpointErr.message}`);
         }
+        // When auto-PR ran in a separate integration worktree, the main checkout
+        // still carries uncommitted copies of .openspec.yaml / tasks.md written
+        // before branching. Restore them so the next `asdlc new` starts clean.
+        if (!opts.inPlace) {
+          const leftoverFiles = [
+            `openspec/changes/${slug}/.openspec.yaml`,
+            `openspec/changes/${slug}/tasks.md`,
+          ];
+          for (const rel of leftoverFiles) {
+            const existsAtHead = git(['cat-file', '-e', `HEAD:${rel}`], repoRoot, { allowFail: true }) !== null;
+            if (existsAtHead) {
+              git(['checkout', 'HEAD', '--', rel], repoRoot, { allowFail: true });
+            }
+          }
+        }
       }
     } else if (!opts.json && !opts.quiet) {
       log.info(`  Next: run \`asdlc verify ${slug}\` and \`asdlc pr ${slug}\` (or pass \`--auto-pr\`).`);
