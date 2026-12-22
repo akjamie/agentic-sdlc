@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Option } from 'commander';
-import { exists, readText, writeText } from '../lib/fs.js';
+import { exists, readText, writeText, upsertYamlKey } from '../lib/fs.js';
 import { changeDir, openspecDir, resolveRepoRoot, resolveTasksYamlPath, sddRunDir } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, requireAgentRuntime, jsonOut } from '../lib/cliutil.js';
 import { lastCommitTouching, git, gitPush, resolveDefaultBranch, headSha } from '../lib/git.js';
@@ -537,12 +537,8 @@ export function applyGuard(changeId, opts = {}) {
       effectiveLevel = assessedLevel;
       if (!opts.fromPr && exists(metaPath)) {
         let metaText = readText(metaPath);
-        const upsertKey = (text, key, val) => {
-          const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-          return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
-        };
-        metaText = upsertKey(metaText, 'level', effectiveLevel);
-        metaText = upsertKey(metaText, 'workflowMode', assessment.governance.workflow_mode);
+        metaText = upsertYamlKey(metaText, 'level', effectiveLevel);
+        metaText = upsertYamlKey(metaText, 'workflowMode', assessment.governance.workflow_mode);
         writeText(metaPath, metaText);
       }
     }
@@ -563,11 +559,7 @@ export function applyGuard(changeId, opts = {}) {
     if (meta.status !== 'ready_for_impl' && exists(metaPath)) {
       if (!opts.fromPr) {
         let metaText = readText(metaPath);
-        const upsertKey = (text, key, val) => {
-          const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-          return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
-        };
-        metaText = upsertKey(metaText, 'status', 'ready_for_impl');
+        metaText = upsertYamlKey(metaText, 'status', 'ready_for_impl');
         writeText(metaPath, metaText);
       }
       emit(log.ok, `${slug}: marked status=ready_for_impl (no separate Spec PR in Single-PR mode; human sign-off happens on the final PR)`);
@@ -612,15 +604,11 @@ export function applyGuard(changeId, opts = {}) {
     if (meta.status !== 'ready_for_impl' || meta.specSha !== approvedSha) {
       if (exists(metaPath) && !opts.fromPr) {
         let metaText = readText(metaPath);
-        const upsertKey = (text, key, val) => {
-          const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-          return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
-        };
-        metaText = upsertKey(metaText, 'specSha', approvedSha);
-        metaText = upsertKey(metaText, 'status', 'ready_for_impl');
+        metaText = upsertYamlKey(metaText, 'specSha', approvedSha);
+        metaText = upsertYamlKey(metaText, 'status', 'ready_for_impl');
         if (effectiveLevel && effectiveLevel !== meta.level) {
-          metaText = upsertKey(metaText, 'level', effectiveLevel);
-          metaText = upsertKey(metaText, 'workflowMode', 'spec-first');
+          metaText = upsertYamlKey(metaText, 'level', effectiveLevel);
+          metaText = upsertYamlKey(metaText, 'workflowMode', 'spec-first');
         }
         writeText(metaPath, metaText);
       }
@@ -631,21 +619,13 @@ export function applyGuard(changeId, opts = {}) {
   // 6. Explicit Auto-PR Delegation Handling
   if (!opts.fromPr && opts.autoPr !== undefined && exists(metaPath)) {
     let metaText = readText(metaPath);
-    const upsertKey = (text, key, val) => {
-      const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-      return re.test(text) ? text.replace(re, `${key}: ${val}`) : `${text.trimEnd()}\n${key}: ${val}\n`;
-    };
-    metaText = upsertKey(metaText, 'autoPr', opts.autoPr ? 'true' : 'false');
+    metaText = upsertYamlKey(metaText, 'autoPr', opts.autoPr ? 'true' : 'false', { quote: false });
     writeText(metaPath, metaText);
   }
 
   if (!opts.fromPr && opts.targetBranch && exists(metaPath)) {
     let metaText = readText(metaPath);
-    const upsertKey = (text, key, val) => {
-      const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-      return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
-    };
-    metaText = upsertKey(metaText, 'targetBranch', opts.targetBranch);
+    metaText = upsertYamlKey(metaText, 'targetBranch', opts.targetBranch);
     writeText(metaPath, metaText);
   }
 
@@ -1129,11 +1109,7 @@ export async function runV2ApplyPipeline({
   if (exists(changeMetaPath)) {
     try {
       let metaText = readText(changeMetaPath);
-      const upsert = (text, key, val) => {
-        const re = new RegExp(`^\\s*${key}:\\s*.*$`, 'm');
-        return re.test(text) ? text.replace(re, `${key}: "${val}"`) : `${text.trimEnd()}\n${key}: "${val}"\n`;
-      };
-      metaText = upsert(metaText, 'runnerMode', runnerMode);
+      metaText = upsertYamlKey(metaText, 'runnerMode', runnerMode);
       writeText(changeMetaPath, metaText);
     } catch { /* metadata update is advisory */ }
   }

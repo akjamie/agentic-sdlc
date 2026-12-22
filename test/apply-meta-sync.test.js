@@ -297,3 +297,29 @@ console.log(JSON.stringify({ sessionId: 'impl-1', result: 'ok', text: 'done' }))
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('upsertYamlKey preserves CRLF/LF cleanly and prevents mixed CR concatenation', async () => {
+  const { upsertYamlKey } = await import('../src/lib/fs.js');
+  const crlf = 'schema: agentic-repo-change\r\nstatus: "draft"\r\nsourceBranch: "main"\r\n';
+  const updated = upsertYamlKey(upsertYamlKey(crlf, 'status', 'ready_for_impl'), 'targetBranch', 'main');
+  assert.equal(updated.includes('\r\n'), true);
+  assert.equal(/(?<!\r)\n|\r(?!\n)/.test(updated), false, 'must not contain bare CR or mixed LF');
+  assert.match(updated, /status: "ready_for_impl"\r\nsourceBranch: "main"\r\ntargetBranch: "main"\r\n$/);
+});
+
+test('DEFAULT_STALL_TIMEOUT_MS is raised to 10 minutes to prevent false stalls on reasoning models', async () => {
+  const { DEFAULT_STALL_TIMEOUT_MS } = await import('../src/run/process.js');
+  assert.equal(DEFAULT_STALL_TIMEOUT_MS, 600000);
+});
+
+test('parseStructuredTestReport treats TS missing-export error as valid TDD red when allowUnstructured is enabled', async () => {
+  const { parseStructuredTestReport } = await import('../src/run/testing.js');
+  const report = parseStructuredTestReport(
+    'error TS2305: Module "./decision.js" has no exported member "decideConservative".\n',
+    '',
+    1,
+    { allowUnstructured: true }
+  );
+  assert.equal(report.isValidRed, true);
+  assert.equal(report.errorKind, 'assertion');
+});

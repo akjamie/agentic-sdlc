@@ -65,8 +65,15 @@ export function humanizeReason(reason = '') {
   if (r === 'invalid_red_report:runner_scope_mismatch') {
     return 'trusted test runner does not cover changed test files (will auto-retry on resume)';
   }
+  if (r === 'invalid_red_report:not_assertion_failure') {
+    return 'TDD red phase failed without an assertion failure (check test runner output / missing export)';
+  }
   if (r.startsWith('invalid_red_report:')) {
     return `invalid TDD red phase (${r.slice('invalid_red_report:'.length)})`;
+  }
+  if (r.startsWith('green_modified_test_files:')) {
+    const files = r.slice('green_modified_test_files:'.length).trim();
+    return `green phase modified test file(s) (${files}) — keep assertions unchanged in green or move test edits to red`;
   }
   if (r.startsWith('No trusted test runner configured')) {
     return 'no trusted test runner configured yet (will auto-retry on resume)';
@@ -94,7 +101,7 @@ export function humanizeReason(reason = '') {
     const sep = rest.indexOf(':');
     const taskId = sep >= 0 ? rest.slice(0, sep) : rest;
     const why = sep >= 0 ? rest.slice(sep + 1) : 'blocked';
-    return `${taskId} failed after retry (${why}) — paused`;
+    return `${taskId} failed after retry (${humanizeReason(why)}) — paused`;
   }
   if (r === 'goal_rounds_exhausted' || r.startsWith('goal_rounds_exhausted:')) {
     return `goal retry rounds exhausted (${r.slice('goal_rounds_exhausted:'.length)}) — paused`;
@@ -634,7 +641,14 @@ export function createApplyTui({
       writeLine(`  ${c.yellow('Retryable')} (${summary.retryable.length}): ${formatIdList(summary.retryable)}`);
     }
     if (summary.blocked.length > 0) {
-      writeLine(`  ${c.red('Blocked')} (${summary.blocked.length}):   ${formatIdList(summary.blocked)}`);
+      const rootBlocked = summary.blocked.filter((t) => t.reason !== 'upstream_dependency_blocked');
+      const upstreamCount = summary.blocked.length - rootBlocked.length;
+      if (rootBlocked.length > 0) {
+        const suffix = upstreamCount > 0 ? c.dim(` (+${upstreamCount} waiting on upstream)`) : '';
+        writeLine(`  ${c.red('Blocked')} (${rootBlocked.length}):   ${formatIdList(rootBlocked)}${suffix}`);
+      } else {
+        writeLine(`  ${c.red('Blocked')} (${summary.blocked.length}):   ${formatIdList(summary.blocked)}`);
+      }
     }
     if (summary.pending.length > 0) {
       writeLine(`  ${c.dim('Pending')} (${summary.pending.length}):   ${formatIdList(summary.pending)}`);

@@ -424,3 +424,35 @@ test('createPlanTui renders ASDLC header with level/track and round progress', (
   assert.match(compactOut, /'opencode' is still working \(no output 130s/);
   assert.match(compactOut, /round 1\/3 completed in 45\.0s/);
 });
+
+test('createApplyTui separates root-cause blocked tasks from upstream_dependency_blocked noise in summary', () => {
+  const stream = makeBufferStream(false);
+  const tui = createApplyTui({
+    slug: 'demo-blocked',
+    tasksDoc: {
+      tasks: [
+        { id: 'T1', title: 'Upstream' },
+        { id: 'T2', title: 'Downstream A' },
+        { id: 'T3', title: 'Downstream B' },
+      ],
+    },
+    stream,
+  });
+  tui.printSummary({
+    status: 'paused',
+    pausedReason: 'goal_retry_failed:T1:green_modified_test_files: packages/bot/test/performance.test.ts',
+    durationMs: 12000,
+    state: {
+      phase: 'planned',
+      tasks: {
+        T1: { status: 'blocked', reason: 'green_modified_test_files: packages/bot/test/performance.test.ts' },
+        T2: { status: 'blocked', reason: 'upstream_dependency_blocked' },
+        T3: { status: 'blocked', reason: 'upstream_dependency_blocked' },
+      },
+    },
+  });
+  const out = stream.text();
+  assert.match(out, /Blocked \(1\):\s+T1/);
+  assert.match(out, /Retryable \(2\):\s+T2, T3/);
+  assert.match(out, /green phase modified test file\(s\)/);
+});

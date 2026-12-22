@@ -12,7 +12,7 @@ export const DEFAULT_TASK_TIMEOUT_MS = 900000;
  * task may emit periodic events/file changes for much longer; only the hard
  * `DEFAULT_TASK_TIMEOUT_MS` caps total duration.
  */
-export const DEFAULT_STALL_TIMEOUT_MS = 300000;
+export const DEFAULT_STALL_TIMEOUT_MS = 600000;
 
 /**
  * Extra watchdog grace for deterministic verification/self-heal work that happens

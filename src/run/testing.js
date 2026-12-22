@@ -306,7 +306,7 @@ export function parseStructuredTestReport(stdout = '', stderr = '', exitCode = 0
 
   // Unstructured output: reject missing structured report unless policy explicitly allows exit-code-only
   const combinedText = `${out}\n${err}`;
-  const isMissingTargetImport = /(?:ERR_MODULE_NOT_FOUND|Cannot find module|Failed to resolve import|Failed to load url|TS2307)/i.test(combinedText);
+  const isMissingTargetImport = /(?:ERR_MODULE_NOT_FOUND|Cannot find module|Failed to resolve import|Failed to load url|does not provide an export named|TS2307|TS2305|TS2724)/i.test(combinedText);
   const hasHardSyntaxOrPermErr = /\b(?:SyntaxError|EACCES)\b/.test(combinedText) || /\bspawn\b.*\bENOENT\b/i.test(combinedText);
   const hasCompileOrEnvErr = (COMPILE_OR_ENV_RE.test(combinedText) || ENV_SPAWN_RE.test(combinedText))
     && !(allowUnstructured && exitCode !== 0 && isMissingTargetImport && !hasHardSyntaxOrPermErr);
