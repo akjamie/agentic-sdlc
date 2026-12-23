@@ -90,6 +90,7 @@ export function resolveWorkspaceTestCommands(repoRoot, uniqueTestPaths = []) {
         workspace: g.workspace,
         cwd: g.cwd,
         kind: g.kind,
+        tests: g.tests,
         command: `npx --no-install playwright test ${quoted}`,
       };
     }
@@ -97,6 +98,7 @@ export function resolveWorkspaceTestCommands(repoRoot, uniqueTestPaths = []) {
       workspace: g.workspace,
       cwd: g.cwd,
       kind: g.kind,
+      tests: g.tests,
       command: `npm test -- ${quoted}`,
     };
   });
