@@ -105,6 +105,18 @@ export function copyChangeSddState(repoRoot, targetRepoRoot, slug) {
   }
 }
 
+export function copyChangeSddRuns(srcRoot, dstRoot, slug, { prefix = '' } = {}) {
+  const srcRuns = path.join(srcRoot, '.sdd', 'changes', slug, 'runs');
+  const dstRuns = path.join(dstRoot, '.sdd', 'changes', slug, 'runs');
+  if (!exists(srcRuns)) return;
+  fs.mkdirSync(dstRuns, { recursive: true });
+  for (const ent of fs.readdirSync(srcRuns, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue;
+    if (prefix && !ent.name.startsWith(prefix)) continue;
+    fs.cpSync(path.join(srcRuns, ent.name), path.join(dstRuns, ent.name), { recursive: true, force: true });
+  }
+}
+
 /**
  * Isolated workspace for auto-PR/verify. Never switches the user's dirty checkout.
  * For non-in-place runs, checks out the integration branch in a short-lived worktree,
@@ -128,6 +140,7 @@ export function prepareAutoPrWorkspace({ repoRoot, slug, integrationBranch, inPl
     temporary: true,
     cleanup: () => {
       copyChangeSddState(tmpWt, repoRoot, slug);
+      copyChangeSddRuns(tmpWt, repoRoot, slug, { prefix: 'pr-fix-' });
       git(['worktree', 'remove', '--force', tmpWt], repoRoot, { allowFail: true });
       try { fs.rmSync(tmpWt, { recursive: true, force: true }); } catch { /* ignore cleanup */ }
     },
@@ -185,6 +198,7 @@ export function preparePrFixWorktree({ repoRoot, slug, prRef, prHeadBranch, prHe
     detached: true,
     cleanup: () => {
       copyChangeSddState(tmpWt, repoRoot, slug);
+      copyChangeSddRuns(tmpWt, repoRoot, slug, { prefix: 'pr-fix-' });
       git(['worktree', 'remove', '--force', tmpWt], repoRoot, { allowFail: true });
       try { fs.rmSync(tmpWt, { recursive: true, force: true }); } catch { /* ignore cleanup */ }
     },

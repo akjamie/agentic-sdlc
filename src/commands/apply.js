@@ -1388,6 +1388,7 @@ export async function executeApply(changeId, opts = {}) {
 
     const prTasksYamlPath = resolveTasksYamlPath(prRepoRoot, prSlug);
     const parsedPrTasks = exists(prTasksYamlPath) ? parseTasksYaml(readText(prTasksYamlPath)) : { ok: false };
+    const prFixRunId = `pr-fix-${Date.now()}`;
     log.step(`[PR #${prRef}] Running independent review via ${hCfg.reviewHarness} (${hCfg.reviewModel || 'default'})...`);
     const reviewLoop = await runReviewFixLoop({
       implHarness: hCfg.harness,
@@ -1396,14 +1397,31 @@ export async function executeApply(changeId, opts = {}) {
       reviewModel: hCfg.reviewModel,
       repoRoot: prRepoRoot,
       slug: prSlug,
-      runId: `pr-fix-${Date.now()}`,
+      runId: prFixRunId,
       integrationBranch: (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim(),
       baseRef: branch,
       tasksDoc: parsedPrTasks.ok ? parsedPrTasks.doc : null,
       inPlace: true,
+      onProgress: (opts.json || opts.quiet) ? null : (ev) => {
+        if (ev?.type === 'review_done') {
+          log.info(`  [PR #${prRef}] Review verdict: ${ev.verdict}${ev.afterFixRound ? ` (after fix ${ev.afterFixRound})` : ''}`);
+        } else if (ev?.type === 'review_fix_start') {
+          log.step(`[PR #${prRef}] [review-fix ${ev.round}/${ev.maxRounds}] ${ev.harness}${ev.model ? ` (${ev.model})` : ''}...`);
+        } else if (ev?.type === 'review_fix_done') {
+          if (ev.ok) log.ok(`  [PR #${prRef}] [review-fix ${ev.round}/${ev.maxRounds}] merged`);
+          else log.warn(`  [PR #${prRef}] [review-fix ${ev.round}/${ev.maxRounds}] failed: ${ev.reason || 'unknown'}`);
+        }
+      },
     });
     if (reviewLoop.review?.verdict !== 'APPROVE') {
-      fail(`[PR #${prRef}] Independent review did not approve fixes (${reviewLoop.review?.verdict || 'unknown'})`);
+      const reasonSuffix = reviewLoop.reason ? ` — ${reviewLoop.reason}` : '';
+      const dirtySuffix = Array.isArray(reviewLoop.dirtyPaths) && reviewLoop.dirtyPaths.length > 0
+        ? ` (dirty: ${reviewLoop.dirtyPaths.slice(0, 5).join(', ')})`
+        : '';
+      fail(`[PR #${prRef}] Independent review did not approve fixes (${reviewLoop.review?.verdict || 'unknown'})${reasonSuffix}${dirtySuffix}`, {
+        code: 'PR_FIX_REVIEW_REJECTED',
+        hint: `Inspect logs under .sdd/changes/${prSlug}/runs/${prFixRunId}/ for details.`,
+      });
     }
 
     // Re-enforce Impact envelope after independent review-fix loop in case its
