@@ -664,3 +664,25 @@ test('resolveTrustedTestCommand: greenfield fallback uses allowlisted worktree t
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('revertNewOutsideChangeDir removes .gitkeep cheat files and prunes empty dirs while keeping spec changes', async () => {
+  const { revertNewOutsideChangeDir } = await import('../src/run/planner.js');
+  const repo = tmpRepo();
+  try {
+    const specFile = path.join(repo, 'openspec', 'changes', 'mvp-1', 'proposal.md');
+    fs.mkdirSync(path.dirname(specFile), { recursive: true });
+    fs.writeFileSync(specFile, '# spec\n', 'utf8');
+
+    const gitkeep = path.join(repo, 'apps', 'server', '.gitkeep');
+    fs.mkdirSync(path.dirname(gitkeep), { recursive: true });
+    fs.writeFileSync(gitkeep, '', 'utf8');
+
+    const reverted = revertNewOutsideChangeDir(repo, 'mvp-1', new Set());
+    assert.deepEqual(reverted, ['apps/server/.gitkeep']);
+    assert.equal(fs.existsSync(gitkeep), false);
+    assert.equal(fs.existsSync(path.join(repo, 'apps')), false);
+    assert.equal(fs.existsSync(specFile), true);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

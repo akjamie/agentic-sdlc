@@ -12,8 +12,50 @@ import { parseSpecAcceptanceCriteria, generateTasksFromSpecs } from '../lib/task
 import { parseImpactPaths, validateTasksDag } from './tasks-schema.js';
 import { probeHarness, invokeHarness } from './harness.js';
 import { stringifyYaml } from '../lib/yaml.js';
+import { git } from '../lib/git.js';
 import { resolveTopology } from '../lib/level.js';
 import { createPlanTui } from '../lib/tui.js';
+
+function listDirtyOutsideChangeDir(repoRoot, slug) {
+  const prefix = `openspec/changes/${slug}/`;
+  const split = (out) => String(out || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim().replace(/\\/g, '/'))
+    .filter((s) => s && !s.startsWith(prefix) && !s.startsWith('.sdd/'));
+  const tracked = split(git(['diff', '--name-only', 'HEAD'], repoRoot, { allowFail: true }));
+  const untracked = split(git(['ls-files', '--others', '--exclude-standard'], repoRoot, { allowFail: true }));
+  return new Set([...tracked, ...untracked]);
+}
+
+export function revertNewOutsideChangeDir(repoRoot, slug, preDirty = new Set()) {
+  const after = listDirtyOutsideChangeDir(repoRoot, slug);
+  const reverted = [];
+  for (const rel of after) {
+    if (preDirty.has(rel)) continue;
+    const existsAtHead = git(['cat-file', '-e', `HEAD:${rel}`], repoRoot, { allowFail: true }) !== null;
+    if (existsAtHead) {
+      git(['checkout', 'HEAD', '--', rel], repoRoot, { allowFail: true });
+    } else {
+      git(['rm', '-f', '--ignore-unmatch', '--', rel], repoRoot, { allowFail: true });
+      const abs = path.join(repoRoot, rel);
+      try { fs.rmSync(abs, { force: true }); } catch { /* ignore */ }
+      // Prune empty parent directories left behind (e.g. apps/server after deleting .gitkeep).
+      let dir = path.dirname(abs);
+      const stopRoot = path.resolve(repoRoot);
+      while (path.resolve(dir) !== stopRoot && path.resolve(dir).startsWith(stopRoot + path.sep)) {
+        try {
+          if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+          else break;
+        } catch {
+          break;
+        }
+        dir = path.dirname(dir);
+      }
+    }
+    reverted.push(rel);
+  }
+  return reverted;
+}
 
 /**
  * Extract `- [OPEN] <question>` lines from clarifications.md.
@@ -631,9 +673,11 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
       `Rules:`,
       `- For R5-scenario-coverage: ensure every \`#### Scenario:\` block has a corresponding Acceptance Criterion in the same \`spec.md\` file (1:1 coverage).`,
       `- For Impact envelope: ensure every path in \`proposal.md\` \`## Impact\` resides under an existing parent directory or is a valid root file.`,
+      `- Do NOT create, modify, or delete ANY file outside \`openspec/changes/${slug}/\` (never create \`.gitkeep\` or placeholder directories to satisfy Impact envelope — fix the paths in \`proposal.md\` instead).`,
       `- Do NOT modify or auto-settle \`[OPEN]\` questions in \`clarifications.md\`.`,
     ].join('\n');
 
+    const preRepairOutside = listDirtyOutsideChangeDir(repoRoot, slug);
     const repairInvocation = await invokePlanningHarnessWithRetry({
       opts,
       pol,
@@ -650,6 +694,10 @@ export async function repairLintWithHarness({ repoRoot, slug, initialResults = [
         adapterOverride: opts.adapterOverride,
       },
     });
+    const revertedOutside = revertNewOutsideChangeDir(repoRoot, slug, preRepairOutside);
+    if (revertedOutside.length > 0 && !opts.json && !opts.quiet) {
+      log.warn(`[standalone] lint auto-repair touched out-of-spec path(s); reverted: ${revertedOutside.slice(0, 6).join(', ')}`);
+    }
     if (repairInvocation?.aborted) {
       if (!opts.json) log.warn('[standalone] lint auto-repair aborted by interrupt.');
       return 130;
