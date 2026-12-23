@@ -14,10 +14,7 @@ export function changeMetadataPaths(slug) {
 }
 
 export function managedChangeMetaPaths(slug) {
-  return [
-    `openspec/changes/${slug}/.openspec.yaml`,
-    `openspec/changes/${slug}/tasks.md`,
-  ];
+  return changeMetadataPaths(slug);
 }
 
 /**
