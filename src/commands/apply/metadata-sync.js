@@ -204,3 +204,67 @@ export function preparePrFixWorktree({ repoRoot, slug, prRef, prHeadBranch, prHe
     },
   };
 }
+
+/**
+ * Resolve the latest recorded integration branch for `slug` from
+ * `.sdd/changes/<slug>/dag-state.json`, if that ref exists locally or on origin.
+ * Single shared branch/worktree contract for `verify`, `test`, and `review`.
+ */
+export function resolveIntegrationBranch(repoRoot, slug) {
+  const statePath = path.join(repoRoot, '.sdd', 'changes', slug, 'dag-state.json');
+  if (!exists(statePath)) return null;
+  let branch = null;
+  try {
+    const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    branch = state?.run?.integrationBranch || null;
+  } catch {
+    return null;
+  }
+  if (!branch) return null;
+  if (git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repoRoot, { allowFail: true })) {
+    return { branch, ref: branch };
+  }
+  if (git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`], repoRoot, { allowFail: true })) {
+    return { branch, ref: `origin/${branch}` };
+  }
+  return null;
+}
+
+/**
+ * Run a read-only operation (`verify`, `test`, `review`) against the change's
+ * recorded integration branch when the user's current checkout is on another
+ * branch. Leaves the user's checkout completely untouched and always cleans up
+ * the temporary detached worktree.
+ */
+export function withIntegrationWorktree({ repoRoot, slug, label = 'check', quiet = false, json = false }, fn) {
+  const resolved = resolveIntegrationBranch(repoRoot, slug);
+  const currentBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+  if (!resolved || currentBranch === resolved.branch) {
+    return fn(repoRoot, { switched: false, integrationBranch: resolved?.branch || null });
+  }
+  const tmpWt = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${label}-${process.pid}-${Date.now()}`);
+  fs.mkdirSync(path.dirname(tmpWt), { recursive: true });
+  const added = git(['worktree', 'add', '--detach', tmpWt, resolved.ref], repoRoot, { allowFail: true });
+  if (added === null || !exists(tmpWt)) {
+    return fn(repoRoot, { switched: false, integrationBranch: resolved.branch });
+  }
+  if (!quiet && !json) {
+    process.stdout.write(`• [${slug}] Using integration branch '${resolved.branch}' (current branch '${currentBranch || 'detached'}' left untouched)\n`);
+  }
+  copyChangeSddState(repoRoot, tmpWt, slug);
+  const cleanup = () => {
+    git(['worktree', 'remove', '--force', tmpWt], repoRoot, { allowFail: true });
+    try { fs.rmSync(tmpWt, { recursive: true, force: true }); } catch { /* ignore cleanup */ }
+  };
+  let isAsync = false;
+  try {
+    const out = fn(tmpWt, { switched: true, integrationBranch: resolved.branch });
+    if (out && typeof out.then === 'function') {
+      isAsync = true;
+      return out.finally(cleanup);
+    }
+    return out;
+  } finally {
+    if (!isAsync) cleanup();
+  }
+}

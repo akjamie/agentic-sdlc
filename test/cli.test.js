@@ -13,15 +13,24 @@ test('asdlc --version prints the package version', () => {
   assert.match(out, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
 });
 
-test('asdlc is a minimal surface: 7 stages + navigation + health + skills + assess + config', () => {
+test('asdlc is a minimal surface: 7 stages + review + navigation + health + skills + assess + config', () => {
   const names = buildCli().commands.map((c) => c.name());
-  const expected = ['init', 'new', 'lint', 'pr', 'fix', 'approve', 'apply', 'test', 'verify', 'archive', 'status', 'doctor', 'update', 'upgrade', 'skills', 'assess', 'config'];
+  const expected = ['init', 'new', 'lint', 'pr', 'fix', 'approve', 'apply', 'review', 'test', 'verify', 'archive', 'status', 'doctor', 'update', 'upgrade', 'skills', 'assess', 'config'];
   for (const cmd of expected) assert.ok(names.includes(cmd), `missing command: ${cmd}`);
   // Folded / removed commands must not resurface (note: no raw `openspec` escape hatch).
-  for (const bad of ['explore', 'propose', 'review', 'gate', 'gap', 'supersede', 'schema', 'graph', 'merge', 'change', 'openspec']) {
+  for (const bad of ['explore', 'propose', 'gate', 'gap', 'supersede', 'schema', 'graph', 'merge', 'change', 'openspec']) {
     assert.ok(!names.includes(bad), `must not expose '${bad}'`);
   }
   assert.equal(names.length, expected.length, `unexpected extra commands: ${names.join(', ')}`);
+});
+
+test('asdlc --help shows only CLI commands (no [Agent] slash commands)', () => {
+  const out = execFileSync(process.execPath, [bin, '--help'], { encoding: 'utf8' });
+  assert.match(out, /asdlc review <ID\|PR>/);
+  assert.doesNotMatch(out, /\[Agent\]/);
+  assert.doesNotMatch(out, /\/asdlc-new/);
+  assert.doesNotMatch(out, /\/asdlc-impl-review/);
+  assert.doesNotMatch(out, /\/asdlc-spec-review/);
 });
 
 test('deriveChangeSlug: derives clean slug from natural language requirement', async () => {
@@ -136,7 +145,6 @@ test('CLI subprocess: hard-blocks agent-only subcommands with concise Agent guid
   const cases = [
     { args: ['impl-review', '#44'], errRe: /'asdlc impl-review' cannot run in a terminal/, hintRe: /\/asdlc-impl-review/ },
     { args: ['spec-review', 'my-id'], errRe: /'asdlc spec-review' cannot run in a terminal/, hintRe: /\/asdlc-spec-review/ },
-    { args: ['review'], errRe: /'asdlc review' cannot run in a terminal/, hintRe: /\/asdlc-impl-review/ },
     { args: ['grill-me'], errRe: /'asdlc grill-me' cannot run in a terminal/, hintRe: /\/grill-me/ },
     { args: ['intake'], errRe: /'asdlc intake' cannot run standalone in a terminal/, hintRe: /\/asdlc-new/ },
     { args: ['run'], errRe: /'asdlc run' is not a standalone CLI command/, hintRe: /asdlc verify <changeId>/ },
