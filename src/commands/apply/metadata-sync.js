@@ -239,7 +239,9 @@ export function resolveIntegrationBranch(repoRoot, slug) {
 export function withIntegrationWorktree({ repoRoot, slug, label = 'check', quiet = false, json = false }, fn) {
   const resolved = resolveIntegrationBranch(repoRoot, slug);
   const currentBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
-  if (!resolved || currentBranch === resolved.branch) {
+  const resolvedSha = resolved ? git(['rev-parse', resolved.ref], repoRoot, { allowFail: true }) : null;
+  const currentSha = git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true });
+  if (!resolved || currentBranch === resolved.branch || (currentBranch === 'HEAD' && resolvedSha && currentSha === resolvedSha)) {
     return fn(repoRoot, { switched: false, integrationBranch: resolved?.branch || null });
   }
   const tmpWt = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${label}-${process.pid}-${Date.now()}`);

@@ -842,7 +842,7 @@ export function runVerify(changeId, opts = {}) {
       if (hasMappedAcs) {
         try {
           const capture = {};
-          const testExit = runTests(slug, { repoRoot, silent: true, captureOutput: capture });
+          const testExit = runTests(slug, { repoRoot, silent: true, captureOutput: capture, _inIntegrationWt: true });
           const rawDetail = (capture.stderr || capture.stdout || '').trim();
           const lines = rawDetail.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
           const meaningful = lines.filter((l) => !/^[\s│|⎯─\-[\]\d/]+$/.test(l));
