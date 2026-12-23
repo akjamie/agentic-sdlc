@@ -349,3 +349,40 @@ test('listDirtyManagedMetaFiles catches unstaged modifications without porcelain
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('preparePrFixWorktree opens isolated detached worktree without touching current branch', async () => {
+  const { preparePrFixWorktree } = await import('../src/commands/apply/metadata-sync.js');
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-pr-fix-wt-'));
+  try {
+    gitExec(['init', '-b', 'main'], repo);
+    gitExec(['config', 'user.email', 'test@example.com'], repo);
+    gitExec(['config', 'user.name', 'Test'], repo);
+    fs.writeFileSync(path.join(repo, 'README.md'), 'init\n', 'utf8');
+    gitExec(['add', '.'], repo);
+    gitExec(['commit', '-m', 'init'], repo);
+
+    gitExec(['checkout', '-b', 'asdlc/int/demo/run-1'], repo);
+    fs.writeFileSync(path.join(repo, 'README.md'), 'pr-head\n', 'utf8');
+    gitExec(['commit', '-am', 'pr commit'], repo);
+    const prHeadOid = gitExec(['rev-parse', 'HEAD'], repo);
+
+    gitExec(['checkout', 'main'], repo);
+    const wt = preparePrFixWorktree({
+      repoRoot: repo,
+      slug: 'demo',
+      prRef: '63',
+      prHeadBranch: 'asdlc/int/demo/run-1',
+      prHeadOid,
+    });
+    try {
+      assert.equal(wt.detached, true);
+      assert.equal(gitExec(['rev-parse', 'HEAD'], wt.repoRoot), prHeadOid);
+      assert.equal(gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], repo), 'main');
+    } finally {
+      wt.cleanup();
+    }
+    assert.equal(fs.existsSync(wt.repoRoot), false);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

@@ -37,10 +37,12 @@ import { createForgeAdapter } from '../lib/forge/index.js';
 import { createPR, stageImplementationChanges } from './pr.js';
 import { runVerify } from './verify.js';
 import {
+  changeMetadataPaths,
   managedChangeMetaPaths,
   listDirtyManagedMetaFiles,
   syncChangeMetadataBeforeReview,
   prepareAutoPrWorkspace,
+  preparePrFixWorktree,
   snapshotChangeSddState,
   restoreChangeSddState,
 } from './apply/metadata-sync.js';
@@ -1217,7 +1219,7 @@ export async function executeApply(changeId, opts = {}) {
     ) {
       return guardExit;
     }
-    const {
+    let {
       prRef,
       branch,
       slug: prSlug,
@@ -1235,14 +1237,30 @@ export async function executeApply(changeId, opts = {}) {
     if (requestedRunnerMode !== 'goal' && opts.fix !== true) {
       return guardExit;
     }
-    const startBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
-    const startHead = headSha(prRepoRoot);
+    let startBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
+    let startHead = headSha(prRepoRoot);
+    let prFixWt = null;
     if (prHeadBranch && startBranch !== prHeadBranch) {
-      fail(`[PR #${prRef}] Cannot auto-fix review comments from branch '${startBranch || 'detached'}': PR head branch is '${prHeadBranch}'`, {
-        code: 'PR_FIX_WRONG_BRANCH',
-        hint: `Run \`git checkout ${prHeadBranch}\` (or use a worktree checked out at the PR head) and re-run \`asdlc fix ${prRef}\`.`,
+      if (requestedRunnerMode !== 'goal') {
+        fail(`[PR #${prRef}] Cannot auto-fix review comments from branch '${startBranch || 'detached'}': PR head branch is '${prHeadBranch}'`, {
+          code: 'PR_FIX_WRONG_BRANCH',
+          hint: `Run \`git checkout ${prHeadBranch}\` (or use a worktree checked out at the PR head) and re-run \`asdlc fix ${prRef}\`.`,
+        });
+      }
+      log.step(`[PR #${prRef}] Switching to isolated worktree on '${prHeadBranch}' (current branch '${startBranch || 'detached'}' left untouched)...`);
+      prFixWt = preparePrFixWorktree({
+        repoRoot: prRepoRoot,
+        slug: prSlug,
+        prRef,
+        prHeadBranch,
+        prHeadOid,
       });
+      prRepoRoot = prFixWt.repoRoot;
+      startBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
+      startHead = headSha(prRepoRoot);
     }
+    // Wrap remaining work in finally so any auto-created PR-fix worktree is cleaned up.
+    try {
     if (prHeadOid) {
       const headMatches = git(['merge-base', '--is-ancestor', prHeadOid, 'HEAD'], prRepoRoot, { allowFail: true });
       if (headMatches === null) {
@@ -1370,6 +1388,7 @@ export async function executeApply(changeId, opts = {}) {
 
     const prTasksYamlPath = resolveTasksYamlPath(prRepoRoot, prSlug);
     const parsedPrTasks = exists(prTasksYamlPath) ? parseTasksYaml(readText(prTasksYamlPath)) : { ok: false };
+    const prFixRunId = `pr-fix-${Date.now()}`;
     log.step(`[PR #${prRef}] Running independent review via ${hCfg.reviewHarness} (${hCfg.reviewModel || 'default'})...`);
     const reviewLoop = await runReviewFixLoop({
       implHarness: hCfg.harness,
@@ -1378,14 +1397,31 @@ export async function executeApply(changeId, opts = {}) {
       reviewModel: hCfg.reviewModel,
       repoRoot: prRepoRoot,
       slug: prSlug,
-      runId: `pr-fix-${Date.now()}`,
+      runId: prFixRunId,
       integrationBranch: (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim(),
       baseRef: branch,
       tasksDoc: parsedPrTasks.ok ? parsedPrTasks.doc : null,
       inPlace: true,
+      onProgress: (opts.json || opts.quiet) ? null : (ev) => {
+        if (ev?.type === 'review_done') {
+          log.info(`  [PR #${prRef}] Review verdict: ${ev.verdict}${ev.afterFixRound ? ` (after fix ${ev.afterFixRound})` : ''}`);
+        } else if (ev?.type === 'review_fix_start') {
+          log.step(`[PR #${prRef}] [review-fix ${ev.round}/${ev.maxRounds}] ${ev.harness}${ev.model ? ` (${ev.model})` : ''}...`);
+        } else if (ev?.type === 'review_fix_done') {
+          if (ev.ok) log.ok(`  [PR #${prRef}] [review-fix ${ev.round}/${ev.maxRounds}] merged`);
+          else log.warn(`  [PR #${prRef}] [review-fix ${ev.round}/${ev.maxRounds}] failed: ${ev.reason || 'unknown'}`);
+        }
+      },
     });
     if (reviewLoop.review?.verdict !== 'APPROVE') {
-      fail(`[PR #${prRef}] Independent review did not approve fixes (${reviewLoop.review?.verdict || 'unknown'})`);
+      const reasonSuffix = reviewLoop.reason ? ` — ${reviewLoop.reason}` : '';
+      const dirtySuffix = Array.isArray(reviewLoop.dirtyPaths) && reviewLoop.dirtyPaths.length > 0
+        ? ` (dirty: ${reviewLoop.dirtyPaths.slice(0, 5).join(', ')})`
+        : '';
+      fail(`[PR #${prRef}] Independent review did not approve fixes (${reviewLoop.review?.verdict || 'unknown'})${reasonSuffix}${dirtySuffix}`, {
+        code: 'PR_FIX_REVIEW_REJECTED',
+        hint: `Inspect logs under .sdd/changes/${prSlug}/runs/${prFixRunId}/ for details.`,
+      });
     }
 
     // Re-enforce Impact envelope after independent review-fix loop in case its
@@ -1477,7 +1513,8 @@ export async function executeApply(changeId, opts = {}) {
     }
 
     log.step(`[PR #${prRef}] Pushing updated commits to origin...`);
-    const pushArgs = ['-c', 'http.postBuffer=524288000', 'push', 'origin', 'HEAD'];
+    const pushRef = prFixWt && prHeadBranch ? `HEAD:refs/heads/${prHeadBranch}` : 'HEAD';
+    const pushArgs = ['-c', 'http.postBuffer=524288000', 'push', 'origin', pushRef];
     let push = gitPush(pushArgs, prRepoRoot);
     if (!push.ok) {
       log.warn(`[PR #${prRef}] git push failed (${push.detail}); retrying once...`);
@@ -1556,6 +1593,9 @@ export async function executeApply(changeId, opts = {}) {
         }
       }
       throw prFixErr;
+    }
+    } finally {
+      prFixWt?.cleanup();
     }
   }
 
