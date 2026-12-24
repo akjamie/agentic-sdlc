@@ -565,7 +565,18 @@ export function runVerify(changeId, opts = {}) {
     return finish(results, DEFAULT_POLICY);
   }
 
-  const branch = opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
+  const rawBranch = opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
+  const preferRemoteIfAhead = (ref) => {
+    if (!ref || ref.includes('/')) return ref;
+    const remoteRef = `origin/${ref}`;
+    const hasRemote = git(['rev-parse', '--verify', '--quiet', remoteRef], repoRoot, { allowFail: true });
+    if (!hasRemote) return ref;
+    const hasLocal = git(['rev-parse', '--verify', '--quiet', ref], repoRoot, { allowFail: true });
+    if (!hasLocal) return remoteRef;
+    const isBehindOrEqual = git(['merge-base', '--is-ancestor', ref, remoteRef], repoRoot, { allowFail: true });
+    return isBehindOrEqual !== null ? remoteRef : ref;
+  };
+  const branch = preferRemoteIfAhead(rawBranch);
 
   const slug = toChangeSlug(changeId);
   const iteration = getChangeIteration(repoRoot, slug);
@@ -574,7 +585,7 @@ export function runVerify(changeId, opts = {}) {
     const recentLog = git(['log', '-n', '20', '--format=%B'], repoRoot, { allowFail: true }) || '';
     addressedThreadIds = Array.from(extractAddressedThreadIds(recentLog.split(/\r?\n\r?\n/)));
   } catch { /* fail-silent */ }
-  const base = opts.base ?? branch;
+  const base = opts.base ? preferRemoteIfAhead(opts.base) : branch;
   const head = opts.head ?? 'HEAD';
   const policy = loadPolicy(repoRoot, { baseRef: base });
 
