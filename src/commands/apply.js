@@ -826,13 +826,16 @@ export async function runV2ApplyPipeline({
   process.on('SIGINT', onSig);
   process.on('SIGTERM', onSig);
 
+  const useInPlace = opts.inPlace !== undefined
+    ? Boolean(opts.inPlace)
+    : (!opts.worktree && (opts.concurrency ?? 1) === 1);
   let res;
   let reviewLoopResult = null;
   try {
     res = await runChangeDag(changeId, {
       repoRoot,
       concurrency: opts.concurrency,
-      inPlace: Boolean(opts.inPlace),
+      inPlace: useInPlace,
       baseRef: baseBranch,
       mode: runnerMode,
       guidedCheckpoints: runnerMode === 'guided',
@@ -925,7 +928,7 @@ export async function runV2ApplyPipeline({
           baseRef: baseBranch,
           tasksDoc: parsedTasks.ok ? parsedTasks.doc : null,
           signal: ac.signal,
-          inPlace: Boolean(opts.inPlace),
+          inPlace: useInPlace,
           implAdapterOverride: adapterOverride,
           reviewAdapterOverride: adapterOverride,
           onProgress: opts.json ? null : (ev) => tui.handleReviewProgress(ev),
@@ -1007,7 +1010,7 @@ export async function runV2ApplyPipeline({
         repoRoot,
         slug,
         integrationBranch: res.integrationBranch,
-        inPlace: Boolean(opts.inPlace),
+        inPlace: useInPlace,
       });
       const prRoot = prWorkspace.repoRoot;
       try {
@@ -1151,7 +1154,7 @@ export async function runV2ApplyPipeline({
         // still carries copies of .openspec.yaml / tasks.md generated before
         // branching. Clean only files that were clean prior to this run so we
         // never overwrite unrelated local user edits.
-        if (!opts.inPlace) {
+        if (!useInPlace) {
           for (const rel of managedMetaFiles) {
             if (preRunMetaDirty.has(rel)) continue;
             const existsAtHead = git(['cat-file', '-e', `HEAD:${rel}`], repoRoot, { allowFail: true }) !== null;
@@ -1660,7 +1663,8 @@ export function register(program) {
     .option('--model <model>', 'override implementation model for the harness')
     .option('--review-model <model>', 'override review model (defaults to --model)')
     .option('--concurrency <n>', 'max concurrent DAG worker tasks (default: 1)', (v) => (/^\d+$/.test(String(v).trim()) ? Number(v) : NaN), 1)
-    .option('--in-place', 'execute serial tasks directly in the main workspace root instead of .asdlc/worktrees (CLI only; requires concurrency=1)')
+    .option('--in-place', 'execute serial tasks directly in the main workspace root (default when concurrency=1)')
+    .option('--worktree', 'run in an isolated git worktree under .asdlc/worktrees (implied when concurrency > 1)')
     .option('--from-pr <pr>', 'triage review comments from a GitHub PR number or #N')
     .option('--resolve-thread <threadId>', 'reply and resolve a PR review thread (or escalate via --dispute)')
     .option('--commit <sha>', 'commit SHA to cite when resolving a review thread')
