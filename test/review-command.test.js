@@ -46,7 +46,6 @@ test('runReviewCommand uses forge.fetchThreads (not fetchPullRequest) for PR tar
     process.chdir(repoRoot);
     const code = await runReviewCommand('68', {
       forge: mockForge,
-      json: true,
       quiet: true,
       adapterOverride: {
         id: 'mock-review',
@@ -74,7 +73,6 @@ test('runReviewCommand prints next-step hint on REQUEST_CHANGES and stays silent
   const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
   const prevCwd = process.cwd();
   const origErrWrite = process.stderr.write.bind(process.stderr);
-  const origOutWrite = process.stdout.write.bind(process.stdout);
 
   const mockForge = {
     fetchThreads: () => ({
@@ -103,7 +101,6 @@ test('runReviewCommand prints next-step hint on REQUEST_CHANGES and stays silent
 
     let errBuf = '';
     process.stderr.write = (chunk) => { errBuf += String(chunk); return true; };
-    process.stdout.write = () => true;
     const rcCode = await runReviewCommand('68', {
       forge: mockForge,
       adapterOverride: makeAdapter('REQUEST_CHANGES'),
@@ -133,7 +130,6 @@ test('runReviewCommand prints next-step hint on REQUEST_CHANGES and stays silent
     assert.doesNotMatch(errBuf, /hint:/);
   } finally {
     process.stderr.write = origErrWrite;
-    process.stdout.write = origOutWrite;
     process.chdir(prevCwd);
     fs.rmSync(repoRoot, { recursive: true, force: true });
   }

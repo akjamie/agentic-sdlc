@@ -838,9 +838,9 @@ export async function runV2ApplyPipeline({
   process.on('SIGINT', onSig);
   process.on('SIGTERM', onSig);
 
-  const useInPlace = opts.inPlace !== undefined
-    ? Boolean(opts.inPlace)
-    : (!opts.worktree && (opts.concurrency ?? 1) === 1);
+  const useInPlace = opts.worktree || (opts.concurrency ?? 1) > 1
+    ? false
+    : opts.inPlace !== false;
   let res;
   let reviewLoopResult = null;
   try {
@@ -1676,6 +1676,7 @@ export function register(program) {
     .option('--review-model <model>', 'override review model (defaults to --model)')
     .option('--concurrency <n>', 'max concurrent DAG worker tasks (default: 1)', (v) => (/^\d+$/.test(String(v).trim()) ? Number(v) : NaN), 1)
     .option('--in-place', 'execute serial tasks directly in the main workspace root (default when concurrency=1)')
+    .option('--no-in-place', 'disable in-place execution and use an isolated git worktree')
     .option('--worktree', 'run in an isolated git worktree under .asdlc/worktrees (implied when concurrency > 1)')
     .option('--from-pr <pr>', 'triage review comments from a GitHub PR number or #N')
     .option('--resolve-thread <threadId>', 'reply and resolve a PR review thread (or escalate via --dispute)')
