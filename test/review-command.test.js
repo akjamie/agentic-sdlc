@@ -68,3 +68,73 @@ test('runReviewCommand uses forge.fetchThreads (not fetchPullRequest) for PR tar
     fs.rmSync(repoRoot, { recursive: true, force: true });
   }
 });
+
+test('runReviewCommand prints next-step hint on REQUEST_CHANGES and stays silent on APPROVE', async () => {
+  const repoRoot = makeTempRepo();
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+  const prevCwd = process.cwd();
+  const origErrWrite = process.stderr.write.bind(process.stderr);
+  const origOutWrite = process.stdout.write.bind(process.stdout);
+
+  const mockForge = {
+    fetchThreads: () => ({
+      headRefName: 'asdlc/int/demo-change/run-abc',
+      headRefOid: headSha,
+      baseRefName: 'main',
+      threads: [],
+      reviewThreads: [],
+    }),
+  };
+
+  const makeAdapter = (verdict) => ({
+    id: `mock-review-${verdict}`,
+    command: process.execPath,
+    useStdin: true,
+    probeArgs: ['-e', 'console.log("mock-review 1.0.0")'],
+    buildArgs: () => ['-e', `console.log(JSON.stringify({ sessionId: "rev-${verdict}", text: "Finding.\\n\\nverdict: ${verdict}\\n" }))`],
+    parseOutput: (stdout) => {
+      const parsed = JSON.parse(stdout.trim());
+      return { text: parsed.text, sessionId: parsed.sessionId };
+    },
+  });
+
+  try {
+    process.chdir(repoRoot);
+
+    let errBuf = '';
+    process.stderr.write = (chunk) => { errBuf += String(chunk); return true; };
+    process.stdout.write = () => true;
+    const rcCode = await runReviewCommand('68', {
+      forge: mockForge,
+      adapterOverride: makeAdapter('REQUEST_CHANGES'),
+    });
+    assert.equal(rcCode, 1);
+    assert.match(errBuf, /hint: next: run `asdlc fix 68`/);
+    assert.match(errBuf, /--verbose/);
+
+    errBuf = '';
+    fs.writeFileSync(path.join(repoRoot, 'README.md'), 'updated\n', 'utf8');
+    execFileSync('git', ['add', 'README.md'], { cwd: repoRoot, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'fix finding'], { cwd: repoRoot, stdio: 'ignore' });
+    const newHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+    const okCode = await runReviewCommand('68', {
+      forge: {
+        fetchThreads: () => ({
+          headRefName: 'asdlc/int/demo-change/run-abc',
+          headRefOid: newHeadSha,
+          baseRefName: 'main',
+          threads: [],
+          reviewThreads: [],
+        }),
+      },
+      adapterOverride: makeAdapter('APPROVE'),
+    });
+    assert.equal(okCode, 0);
+    assert.doesNotMatch(errBuf, /hint:/);
+  } finally {
+    process.stderr.write = origErrWrite;
+    process.stdout.write = origOutWrite;
+    process.chdir(prevCwd);
+    fs.rmSync(repoRoot, { recursive: true, force: true });
+  }
+});

@@ -1,3 +1,5 @@
+import path from 'node:path';
+import fs from 'node:fs';
 import { requireRepo, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { resolveDefaultBranch, git } from '../lib/git.js';
 import { resolveHarnessConfig } from '../lib/config.js';
@@ -92,6 +94,14 @@ export async function runReviewCommand(target, opts = {}) {
         if (opts.verbose && result.text) {
           process.stdout.write(`${result.text}\n`);
         }
+        const relLog = path.join('.sdd', 'changes', slug, 'runs', runId, 'independent-review.log');
+        const absLog = path.join(repoRoot, relLog);
+        if (fs.existsSync(absLog)) {
+          log.hint(`log: ${relLog}`);
+        }
+        const nextCmd = prRef ? `asdlc fix ${prRef}` : `asdlc apply ${slug}`;
+        const verboseHint = opts.verbose ? '' : ' (or re-run with --verbose to print full findings)';
+        log.hint(`next: run \`${nextCmd}\` to auto-fix and re-review${verboseHint}`);
       }
     }
     return result.verdict === 'APPROVE' ? 0 : 1;

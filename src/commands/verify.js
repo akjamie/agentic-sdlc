@@ -214,7 +214,16 @@ ${tableRows}
     return failed ? 1 : 0;
   }
 
-  return printGateReport({ title: 'verify', results: processed, verbose: Boolean(opts.verbose) });
+  const code = printGateReport({ title: 'verify', results: processed, verbose: Boolean(opts.verbose) });
+  if (code !== 0 && opts.changeId) {
+    const failedNames = new Set(processed.filter((r) => r.status === 'fail').map((r) => r.name));
+    if (failedNames.has('review-credential') && failedNames.size === 1) {
+      log.hint(`next: run \`asdlc review ${opts.changeId}\` to re-run independent review, or \`asdlc apply ${opts.changeId}\` to fix`);
+    } else {
+      log.hint(`next: run \`asdlc apply ${opts.changeId}\` to fix failing gates, or \`asdlc status ${opts.changeId}\` for details`);
+    }
+  }
+  return code;
 }
 
 function intent(cdir) {

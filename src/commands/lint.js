@@ -128,7 +128,11 @@ ${tableRows}
     jsonOut({ changeId, pass: blockers.length === 0, results });
     return blockers.length ? 1 : 0;
   }
-  return printGateReport({ title: 'lint', results, verbose: Boolean(verbose) });
+  const code = printGateReport({ title: 'lint', results, verbose: Boolean(verbose) });
+  if (code !== 0 && changeId) {
+    log.hint(`next: run \`asdlc lint ${changeId} --fix\` to auto-repair spec blockers`);
+  }
+  return code;
 }
 
 export function runLint(changeId, opts = {}) {
