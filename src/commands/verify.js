@@ -24,6 +24,7 @@ import { log } from '../lib/log.js';
 import { printGateReport } from '../lib/tui.js';
 import { recordEvent, getChangeIteration, writeGitHubStepSummary } from '../lib/telemetry.js';
 import { extractAddressedThreadIds } from '../lib/triage.js';
+import { withIntegrationWorktree } from './apply/metadata-sync.js';
 
 // THE implementation check (v10: gate absorbed verify). Deterministic checks
 // first, then - if a verifier is configured - independent AI verification
@@ -531,6 +532,17 @@ export function checkTestFidelity(repoRoot, base, head, changedFiles = [], opts 
 }
 
 export function runVerify(changeId, opts = {}) {
+  if (!opts.openingPr && !opts.head && !opts.inPlace && !opts._inIntegrationWt) {
+    let resolvedRoot = null;
+    try { resolvedRoot = requireRepo(opts); } catch { /* handled inside inner runVerify */ }
+    if (resolvedRoot) {
+      const slug = toChangeSlug(changeId);
+      return withIntegrationWorktree(
+        { repoRoot: resolvedRoot, slug, label: 'verify', quiet: Boolean(opts.quiet), json: Boolean(opts.json) },
+        (wtRoot) => runVerify(changeId, { ...opts, repoRoot: wtRoot, _inIntegrationWt: true }),
+      );
+    }
+  }
   const startTime = Date.now();
   const results = [];
   const add = (name, status, detail) => results.push({ name, status, detail });
@@ -830,7 +842,7 @@ export function runVerify(changeId, opts = {}) {
       if (hasMappedAcs) {
         try {
           const capture = {};
-          const testExit = runTests(slug, { repoRoot, silent: true, captureOutput: capture });
+          const testExit = runTests(slug, { repoRoot, silent: true, captureOutput: capture, _inIntegrationWt: true });
           const rawDetail = (capture.stderr || capture.stdout || '').trim();
           const lines = rawDetail.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
           const meaningful = lines.filter((l) => !/^[\s│|⎯─\-[\]\d/]+$/.test(l));

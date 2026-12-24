@@ -386,3 +386,43 @@ test('preparePrFixWorktree opens isolated detached worktree without touching cur
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('withIntegrationWorktree runs read-only checks on recorded integration branch and leaves current branch untouched', async () => {
+  const { resolveIntegrationBranch, withIntegrationWorktree } = await import('../src/commands/apply/metadata-sync.js');
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-int-wt-'));
+  try {
+    gitExec(['init', '-b', 'main'], repo);
+    gitExec(['config', 'user.email', 'test@example.com'], repo);
+    gitExec(['config', 'user.name', 'Test'], repo);
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 0;\n', 'utf8');
+    gitExec(['add', '.'], repo);
+    gitExec(['commit', '-m', 'init'], repo);
+
+    gitExec(['checkout', '-b', 'asdlc/int/demo/run-99'], repo);
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 42;\n', 'utf8');
+    gitExec(['commit', '-am', 'impl'], repo);
+
+    gitExec(['checkout', 'main'], repo);
+    const stateDir = path.join(repo, '.sdd', 'changes', 'demo');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'dag-state.json'), JSON.stringify({ run: { integrationBranch: 'asdlc/int/demo/run-99' } }), 'utf8');
+
+    const resolved = resolveIntegrationBranch(repo, 'demo');
+    assert.deepEqual(resolved, { branch: 'asdlc/int/demo/run-99', ref: 'asdlc/int/demo/run-99' });
+
+    let seenContent = '';
+    let seenSwitched = false;
+    let seenRoot = '';
+    withIntegrationWorktree({ repoRoot: repo, slug: 'demo', label: 'verify', quiet: true }, (wtRoot, info) => {
+      seenRoot = wtRoot;
+      seenSwitched = info.switched;
+      seenContent = fs.readFileSync(path.join(wtRoot, 'app.js'), 'utf8');
+    });
+    assert.equal(seenSwitched, true);
+    assert.equal(seenContent.replace(/\r\n/g, '\n'), 'export const v = 42;\n');
+    assert.equal(fs.existsSync(seenRoot), false);
+    assert.equal(gitExec(['rev-parse', '--abbrev-ref', 'HEAD'], repo), 'main');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

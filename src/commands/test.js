@@ -5,6 +5,7 @@ import { requireRepo, toChangeSlug } from '../lib/cliutil.js';
 import { runShell } from '../lib/exec.js';
 import { fail } from '../lib/errors.js';
 import { log, dim, bold, cyan, green, red } from '../lib/log.js';
+import { withIntegrationWorktree } from './apply/metadata-sync.js';
 import { readYaml } from '../lib/yaml.js';
 import { parseSpecAcceptanceCriteria } from '../lib/tasks-gen.js';
 
@@ -89,6 +90,7 @@ export function resolveWorkspaceTestCommands(repoRoot, uniqueTestPaths = []) {
         workspace: g.workspace,
         cwd: g.cwd,
         kind: g.kind,
+        tests: g.tests,
         command: `npx --no-install playwright test ${quoted}`,
       };
     }
@@ -96,12 +98,21 @@ export function resolveWorkspaceTestCommands(repoRoot, uniqueTestPaths = []) {
       workspace: g.workspace,
       cwd: g.cwd,
       kind: g.kind,
+      tests: g.tests,
       command: `npm test -- ${quoted}`,
     };
   });
 }
 
 export function runTests(changeId, opts = {}) {
+  if (!opts.inPlace && !opts._inIntegrationWt) {
+    const preRoot = requireRepo(opts);
+    const preSlug = toChangeSlug(changeId);
+    return withIntegrationWorktree(
+      { repoRoot: preRoot, slug: preSlug, label: 'test', quiet: Boolean(opts.quiet), json: Boolean(opts.json) },
+      (wtRoot) => runTests(changeId, { ...opts, repoRoot: wtRoot, _inIntegrationWt: true }),
+    );
+  }
   const repoRoot = requireRepo(opts);
   const slug = toChangeSlug(changeId);
   const cdir = changeDir(repoRoot, slug);

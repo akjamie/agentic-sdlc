@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -1405,13 +1406,17 @@ export async function invokeReviewSession({
   const truncated = previewDiff.length > REVIEW_INLINE_DIFF_MAX_CHARS;
 
   const logPath = path.join(sddRunDir(repoRoot, slug, runId || 'review'), 'independent-review.log');
-  const reviewWtPath = path.join(repoRoot, '.asdlc', 'worktrees', slug, `${runId || 'review'}-review-${Date.now().toString(36)}`);
-  fs.mkdirSync(path.dirname(reviewWtPath), { recursive: true });
+  const reviewRef = (integrationBranch === 'HEAD' && headSha) ? headSha : integrationBranch;
+  const reviewWtPath = path.join(os.tmpdir(), `asdlc-rev-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
   let out;
   try {
-    git(['worktree', 'add', '--detach', reviewWtPath, integrationBranch], repoRoot, { allowFail: true });
-    if (!fs.existsSync(reviewWtPath)) {
-      fail(`Failed to create isolated review worktree for '${integrationBranch}'`, {
+    const wtRes = spawnSync('git', ['worktree', 'add', '--detach', reviewWtPath, reviewRef], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    if (wtRes.status !== 0 || !fs.existsSync(reviewWtPath)) {
+      const detail = String(wtRes.stderr || wtRes.stdout || '').trim();
+      fail(`Failed to create isolated review worktree for '${reviewRef}'${detail ? `: ${detail}` : ''}`, {
         code: 'REVIEW_WORKTREE_FAILED',
       });
     }
