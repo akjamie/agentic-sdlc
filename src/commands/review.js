@@ -31,17 +31,21 @@ export async function runReviewCommand(target, opts = {}) {
 
   let slug = null;
   let reviewRef = null;
+  let effectiveBaseRef = baseRef;
   let cleanup = null;
   let effectiveRoot = repoRoot;
 
   if (prRef) {
     const forge = opts.forge || createForgeAdapter({ repoRoot });
-    const pr = forge.fetchPullRequest({ pr: prRef });
+    const pr = await forge.fetchThreads({ pr: prRef });
     if (!pr || !pr.headRefName) {
       fail(`Could not resolve head branch for PR #${prRef}`, { code: 'PR_FETCH_FAILED' });
     }
     const slugMatch = pr.headRefName.match(/asdlc\/int\/([^/]+)\//);
     slug = opts.change ? toChangeSlug(opts.change) : (slugMatch ? slugMatch[1] : `pr-${prRef}`);
+    if (!opts.base && pr.baseRefName) {
+      effectiveBaseRef = pr.baseRefName;
+    }
     git(['fetch', 'origin', pr.headRefName], repoRoot, { allowFail: true });
     reviewRef = pr.headRefOid && git(['cat-file', '-e', `${pr.headRefOid}^{commit}`], repoRoot, { allowFail: true }) !== null
       ? pr.headRefOid
@@ -74,7 +78,7 @@ export async function runReviewCommand(target, opts = {}) {
       slug,
       runId,
       integrationBranch: reviewRef,
-      baseRef: opts.base || baseRef,
+      baseRef: effectiveBaseRef,
       adapterOverride: opts.adapterOverride || null,
     });
     if (opts.json) {
