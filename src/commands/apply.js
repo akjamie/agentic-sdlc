@@ -1390,6 +1390,7 @@ export async function executeApply(changeId, opts = {}) {
     const parsedPrTasks = exists(prTasksYamlPath) ? parseTasksYaml(readText(prTasksYamlPath)) : { ok: false };
     const prFixRunId = `pr-fix-${Date.now()}`;
     log.step(`[PR #${prRef}] Running independent review via ${hCfg.reviewHarness} (${hCfg.reviewModel || 'default'})...`);
+    const currentFixRef = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
     const reviewLoop = await runReviewFixLoop({
       implHarness: hCfg.harness,
       implModel: hCfg.implModel,
@@ -1398,7 +1399,7 @@ export async function executeApply(changeId, opts = {}) {
       repoRoot: prRepoRoot,
       slug: prSlug,
       runId: prFixRunId,
-      integrationBranch: (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim(),
+      integrationBranch: (!currentFixRef || currentFixRef === 'HEAD') ? headSha(prRepoRoot) : currentFixRef,
       baseRef: branch,
       tasksDoc: parsedPrTasks.ok ? parsedPrTasks.doc : null,
       inPlace: true,
@@ -1474,6 +1475,7 @@ export async function executeApply(changeId, opts = {}) {
         }
         if (headSha(prRepoRoot) !== shaBeforeRepair) {
           log.step(`[PR #${prRef}] Re-running independent review after verify-repair via ${hCfg.reviewHarness} (${hCfg.reviewModel || 'default'})...`);
+          const currentRepairRef = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
           const repairReview = await runReviewFixLoop({
             implHarness: hCfg.harness,
             implModel: hCfg.implModel,
@@ -1482,7 +1484,7 @@ export async function executeApply(changeId, opts = {}) {
             repoRoot: prRepoRoot,
             slug: prSlug,
             runId: `pr-verify-repair-${Date.now()}`,
-            integrationBranch: (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim(),
+            integrationBranch: (!currentRepairRef || currentRepairRef === 'HEAD') ? headSha(prRepoRoot) : currentRepairRef,
             baseRef: branch,
             tasksDoc: parsedPrTasks.ok ? parsedPrTasks.doc : null,
             inPlace: true,
