@@ -204,6 +204,7 @@ Evaluate the diff against all five dimensions, informed by `REVIEW.md` and spec 
 - **Resource leaks**: Are HTTP connections, file handles, and streams properly closed?
 - **Retry / timeout**: Are upstream HTTP calls wrapped with timeouts to prevent hanging?
 - **Observability**: Are structured log statements present at entry and exit of key operations? Are PII fields excluded from logs?
+- **CI out of scope**: Do NOT mark D4 as `⚠️` or `❌` for pre-existing repository CI status / `.github/workflows/*` failures unless this PR directly modifies CI configuration.
 
 #### D5 — Security & Secret Hygiene
 - Are there any hard-coded credentials, API keys, or tokens in the diff?
