@@ -21,7 +21,7 @@ import {
 //   - required artifacts (explore.md + proposal.md + >=1 spec delta)
 //   - the review record (review.md) exists, verdict APPROVE, no blocking findings
 //   - BDD + Acceptance-Criteria quality
-export const TASK_COUNT_WARN_THRESHOLD = 15;
+export const TASK_COUNT_WARN_THRESHOLD = 8;
 
 export function verdictOf(text) {
   const s = String(text ?? '');
