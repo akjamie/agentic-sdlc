@@ -8,6 +8,7 @@ export const log = {
   ok: (msg) => process.stdout.write(`${paint(32, '\u2713')} ${msg}\n`),
   warn: (msg) => process.stderr.write(`${paint(33, '!')} ${msg}\n`),
   error: (msg) => process.stderr.write(`${paint(31, '\u00d7')} ${msg}\n`),
+  hint: (msg) => process.stderr.write(`  ${paint(90, `hint: ${msg}`)}\n`),
   plain: (msg) => process.stdout.write(`${msg}\n`),
 };
 

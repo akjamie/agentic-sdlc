@@ -654,7 +654,7 @@ export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], depe
     '3. Follow TDD: commit ALL failing tests first in one RED commit — including adapting existing tests/fixtures affected by the behavior change — then commit implementation only in GREEN with zero test-file changes. Never create a test-file commit after GREEN; if existing tests need updates, move them into the RED commit (or reset and redo RED -> GREEN).',
     '4. Do NOT edit openspec/changes/*/proposal.md, specs/**, or tasks.yaml.',
     '5. Do NOT inspect .asdlc/ or .sdd/ directories (worktrees, run logs, tasks.yaml, or ledger).',
-    '6. Work efficiently: all AC text you need is in the Locked Spec Slice above; do NOT read design.md or spec.md unless the slice is genuinely ambiguous. Read only files directly needed for this task\'s ACs/scope; avoid reading unrelated test suites. Do NOT run coverage or full workspace suites during iteration — use targeted test files, then run the trusted unit suite once after implementation. Stop exploring once tests pass; keep your final response concise.'
+    '6. Work efficiently: all AC text you need is in the Locked Spec Slice above; do NOT read design.md or spec.md unless the slice is genuinely ambiguous. Read only files directly needed for this task\'s ACs/scope; batch independent reads/edits in the same step. Do NOT run `npm view`, `npm search`, or network version probes when packages are already declared or installed. Do NOT run coverage or full workspace suites during iteration — use targeted test files, then run the trusted unit suite once after implementation. Stop exploring once tests pass; keep your final response concise.'
   );
   return lines.join('\n');
 }

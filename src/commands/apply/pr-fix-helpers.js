@@ -192,6 +192,8 @@ export const NON_AUTO_REPAIRABLE_VERIFY_CHECKS = new Set([
   'risk-escape',
   'evidence-binding',
   'approved-sha',
+  'approved-spec',
+  'pr-type',
 ]);
 
 /**

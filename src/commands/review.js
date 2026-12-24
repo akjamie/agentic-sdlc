@@ -1,3 +1,5 @@
+import path from 'node:path';
+import fs from 'node:fs';
 import { requireRepo, toChangeSlug, jsonOut } from '../lib/cliutil.js';
 import { resolveDefaultBranch, git } from '../lib/git.js';
 import { resolveHarnessConfig } from '../lib/config.js';
@@ -31,17 +33,21 @@ export async function runReviewCommand(target, opts = {}) {
 
   let slug = null;
   let reviewRef = null;
+  let effectiveBaseRef = baseRef;
   let cleanup = null;
   let effectiveRoot = repoRoot;
 
   if (prRef) {
     const forge = opts.forge || createForgeAdapter({ repoRoot });
-    const pr = forge.fetchPullRequest({ pr: prRef });
+    const pr = await forge.fetchThreads({ pr: prRef });
     if (!pr || !pr.headRefName) {
       fail(`Could not resolve head branch for PR #${prRef}`, { code: 'PR_FETCH_FAILED' });
     }
     const slugMatch = pr.headRefName.match(/asdlc\/int\/([^/]+)\//);
     slug = opts.change ? toChangeSlug(opts.change) : (slugMatch ? slugMatch[1] : `pr-${prRef}`);
+    if (!opts.base && pr.baseRefName) {
+      effectiveBaseRef = pr.baseRefName;
+    }
     git(['fetch', 'origin', pr.headRefName], repoRoot, { allowFail: true });
     reviewRef = pr.headRefOid && git(['cat-file', '-e', `${pr.headRefOid}^{commit}`], repoRoot, { allowFail: true }) !== null
       ? pr.headRefOid
@@ -74,7 +80,7 @@ export async function runReviewCommand(target, opts = {}) {
       slug,
       runId,
       integrationBranch: reviewRef,
-      baseRef: opts.base || baseRef,
+      baseRef: effectiveBaseRef,
       adapterOverride: opts.adapterOverride || null,
     });
     if (opts.json) {
@@ -88,6 +94,14 @@ export async function runReviewCommand(target, opts = {}) {
         if (opts.verbose && result.text) {
           process.stdout.write(`${result.text}\n`);
         }
+        const relLog = path.join('.sdd', 'changes', slug, 'runs', runId, 'independent-review.log');
+        const absLog = path.join(repoRoot, relLog);
+        if (fs.existsSync(absLog)) {
+          log.hint(`log: ${relLog}`);
+        }
+        const nextCmd = prRef ? `asdlc fix ${prRef}` : `asdlc apply ${slug}`;
+        const verboseHint = opts.verbose ? '' : ' (or re-run with --verbose to print full findings)';
+        log.hint(`next: run \`${nextCmd}\` to auto-fix and re-review${verboseHint}`);
       }
     }
     return result.verdict === 'APPROVE' ? 0 : 1;

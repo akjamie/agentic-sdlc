@@ -266,6 +266,9 @@ export function runTests(changeId, opts = {}) {
         ? ` at ${failedStep.kind === 'playwright' ? `${failedStep.workspace} (e2e)` : failedStep.workspace}`
         : '';
       log.error(`acceptance test run failed${where} (exit code ${res.status})${opts.quiet ? '' : ` · ${elapsedSec}s`}`);
+      if (!opts.quiet) {
+        log.hint(`next: run \`asdlc apply ${slug}\` to fix failing tests, or \`asdlc status ${slug}\` for details`);
+      }
     }
   }
 

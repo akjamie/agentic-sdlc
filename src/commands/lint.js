@@ -21,7 +21,7 @@ import {
 //   - required artifacts (explore.md + proposal.md + >=1 spec delta)
 //   - the review record (review.md) exists, verdict APPROVE, no blocking findings
 //   - BDD + Acceptance-Criteria quality
-export const TASK_COUNT_WARN_THRESHOLD = 15;
+export const TASK_COUNT_WARN_THRESHOLD = 8;
 
 export function verdictOf(text) {
   const s = String(text ?? '');
@@ -128,7 +128,11 @@ ${tableRows}
     jsonOut({ changeId, pass: blockers.length === 0, results });
     return blockers.length ? 1 : 0;
   }
-  return printGateReport({ title: 'lint', results, verbose: Boolean(verbose) });
+  const code = printGateReport({ title: 'lint', results, verbose: Boolean(verbose) });
+  if (code !== 0 && changeId) {
+    log.hint(`next: run \`asdlc lint ${changeId} --fix\` to auto-repair spec blockers`);
+  }
+  return code;
 }
 
 export function runLint(changeId, opts = {}) {
@@ -296,6 +300,12 @@ export function runLint(changeId, opts = {}) {
     }
   } else if (impact.sectionFound) {
     add('Impact envelope', 'warn', '## Impact has no fenced ```yaml paths: block (V1 legacy mode; V2 DAG runner requires yaml paths:)');
+  }
+
+  const specAcsForCount = parseSpecAcceptanceCriteria(combinedSpecText);
+  const reqCount = new Set(specAcsForCount.map((a) => a.requirement || 'General')).size;
+  if (!exists(tasksYamlPath) && reqCount > TASK_COUNT_WARN_THRESHOLD) {
+    add('task count', 'warn', `${reqCount} Requirement(s) will compile to ${reqCount} task(s) (exceeds soft limit ${TASK_COUNT_WARN_THRESHOLD}); merge closely related behaviors into fewer vertical-slice Requirements`);
   }
 
   if (opts.genTasks && blockers === 0) {
