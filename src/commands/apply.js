@@ -235,6 +235,14 @@ export function applyGuard(changeId, opts = {}) {
     // 2. Multi-tenant path-isolated approval detection
     // Query ONLY commits touching this change's own directory on target branch
     approvedSha = lastCommitTouching(repoRoot, branch, locked);
+    if (!approvedSha && !opts.fromPr && branch.includes('/')) {
+      const [remote, ...rest] = branch.split('/');
+      const remoteBranch = rest.join('/');
+      if (remote && remoteBranch) {
+        git(['fetch', '--quiet', remote, remoteBranch], repoRoot, { allowFail: true });
+        approvedSha = lastCommitTouching(repoRoot, branch, locked);
+      }
+    }
 
     if (!approvedSha) {
       fail(`'${slug}' is not approved yet (no Spec PR for this change merged into ${branch})`, {
