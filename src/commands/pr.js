@@ -410,11 +410,19 @@ export async function createPR(changeId, targetBranch, opts = {}) {
     log.ok(isDraftSpec ? 'spec lint pre-flight passed (draft mode: [OPEN] questions deferred to PR)' : 'spec lint pre-flight passed');
   } else {
     log.step(`running implementation verify pre-flight for ${slug}...`);
+    let verifyBaseRef = targetBranch;
+    if (targetBranch && !targetBranch.includes('/')) {
+      const remoteRef = `origin/${targetBranch}`;
+      git(['fetch', '--quiet', 'origin', targetBranch], repoRoot, { allowFail: true });
+      if (git(['rev-parse', '--verify', '--quiet', remoteRef], repoRoot, { allowFail: true })) {
+        verifyBaseRef = remoteRef;
+      }
+    }
     const verifyResults = [];
     const verifyExit = runVerify(slug, {
       repoRoot,
-      base: targetBranch,
-      protectedBranch: targetBranch,
+      base: verifyBaseRef,
+      protectedBranch: verifyBaseRef,
       openingPr: true,
       mode: resolvedMode,
       ...opts,

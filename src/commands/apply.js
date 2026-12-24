@@ -1453,8 +1453,8 @@ export async function executeApply(changeId, opts = {}) {
     const verifyResults = [];
     let verifyExit = runVerify(prSlug, {
       repoRoot: prRepoRoot,
-      base: cleanTarget,
-      protectedBranch: cleanTarget,
+      base: branch,
+      protectedBranch: branch,
       openingPr: true,
       json: true,
       quiet: true,
@@ -1506,8 +1506,8 @@ export async function executeApply(changeId, opts = {}) {
           verifyResults.length = 0;
           verifyExit = runVerify(prSlug, {
             repoRoot: prRepoRoot,
-            base: cleanTarget,
-            protectedBranch: cleanTarget,
+            base: branch,
+            protectedBranch: branch,
             openingPr: true,
             json: true,
             quiet: true,
