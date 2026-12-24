@@ -302,6 +302,12 @@ export function runLint(changeId, opts = {}) {
     add('Impact envelope', 'warn', '## Impact has no fenced ```yaml paths: block (V1 legacy mode; V2 DAG runner requires yaml paths:)');
   }
 
+  const specAcsForCount = parseSpecAcceptanceCriteria(combinedSpecText);
+  const reqCount = new Set(specAcsForCount.map((a) => a.requirement || 'General')).size;
+  if (!exists(tasksYamlPath) && reqCount > TASK_COUNT_WARN_THRESHOLD) {
+    add('task count', 'warn', `${reqCount} Requirement(s) will compile to ${reqCount} task(s) (exceeds soft limit ${TASK_COUNT_WARN_THRESHOLD}); merge closely related behaviors into fewer vertical-slice Requirements`);
+  }
+
   if (opts.genTasks && blockers === 0) {
     const gen = generateTasksFromSpecs(repoRoot, slug);
     if (gen.generated && !opts.json) {
