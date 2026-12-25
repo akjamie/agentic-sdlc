@@ -809,7 +809,18 @@ export async function syncSpecFromPr(changeId, opts = {}) {
       log.info(`  Amend openspec/changes/${slug}/, run \`asdlc lint ${slug}\`, then commit & push.`);
     } else if (fixTargets.length === 0) {
       for (const c of humanIssueComments) {
-        log.info(`  [PR Comment] @${c.author?.login}: ${String(c.body || '').replace(/\s+/g, ' ').slice(0, 140)}`);
+        const body = String(c.body || '');
+        const verdictMatch = body.match(/\*\*Verdict\*\*:\s*[^\n]*?\b(APPROVE|REQUEST_CHANGES)\b/i);
+        if (/<!--\s*asdlc:review-round:\d+\s*-->/i.test(body) && verdictMatch) {
+          const v = verdictMatch[1].toUpperCase();
+          if (v === 'APPROVE') {
+            log.ok(`  [AI Spec Review] verdict: APPROVE — no actionable fixes needed (ready to merge PR #${prRef}).`);
+          } else {
+            log.info(`  [AI Spec Review] verdict: ${v} — inspect PR #${prRef} for details.`);
+          }
+        } else {
+          log.info(`  [PR Comment] @${c.author?.login}: ${body.replace(/\s+/g, ' ').slice(0, 140)}`);
+        }
       }
     }
     if (lintChecked && lintExit !== 0 && !autoFixEnabled) {
