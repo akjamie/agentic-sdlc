@@ -729,7 +729,10 @@ export async function syncSpecFromPr(changeId, opts = {}) {
       .map((line) => line.replace(/^\s*\S+\s+/, '').trim().replace(/^"(.*)"$/, '$1'))
       .filter(Boolean)
       .filter((f) => !f.replace(/\\/g, '/').startsWith('.sdd/') && !f.replace(/\\/g, '/').startsWith('.asdlc/'));
-    const outside = changedFiles.filter((f) => !f.replace(/\\/g, '/').startsWith(`openspec/changes/${slug}/`));
+    const outside = changedFiles.filter((f) => {
+      const norm = f.replace(/\\/g, '/');
+      return !norm.startsWith(`openspec/changes/${slug}/`) && !norm.startsWith('openspec/specs/');
+    });
     if (outside.length > 0) {
       fail(`Spec review fix modified files outside openspec/changes/${slug}/:\n${outside.map((f) => `  - ${f}`).join('\n')}`, {
         code: 'SPEC_FIX_SCOPE_VIOLATION',
@@ -764,7 +767,8 @@ export async function syncSpecFromPr(changeId, opts = {}) {
         });
       }
 
-      git(['add', '-A', '--', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
+      const addPaths = [`openspec/changes/${slug}`, 'openspec/specs'].filter((p) => exists(path.join(repoRoot, p)));
+      git(['add', '-A', '--', ...addPaths], repoRoot, { allowFail: true });
       const staged = (git(['diff', '--cached', '--name-only'], repoRoot, { allowFail: true }) || '').trim();
       let commitSha = beforeHead;
       let pushed = false;
