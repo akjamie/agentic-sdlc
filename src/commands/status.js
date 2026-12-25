@@ -280,8 +280,15 @@ export function statusPortfolio(opts = {}) {
     } else {
       // Spec-first mode (L2 / L3)
       if (!approvedSha && recordedStatus !== 'ready_for_impl') {
-        stage = 'Spec Review';
-        next = `asdlc lint ${slug} && asdlc pr ${slug}`;
+        const prNumMatch = metaText.match(/^\s*prUrl:\s*['"]?.*?\/(?:pull|merge_requests)\/(\d+)/mi);
+        const openPrNum = prNumMatch ? prNumMatch[1] : null;
+        if (openPrNum) {
+          stage = `Spec PR #${openPrNum}`;
+          next = `asdlc fix ${openPrNum}`;
+        } else {
+          stage = 'Spec Review';
+          next = `asdlc pr ${slug}`;
+        }
       } else if (unchecked === null) {
         stage = 'Spec Approved';
         next = `asdlc apply ${slug}`;
@@ -341,14 +348,24 @@ export function statusPortfolio(opts = {}) {
   const colSlug = Math.max(6, ...active.map((a) => a.slug.length));
   const colLevel = 5;
   const colStage = Math.max(5, ...active.map((a) => a.stage.length));
+  const maxNext = Math.max(12, ...active.map((a) => a.next.length));
+  const termWidth = process.stdout.columns || 100;
+  const tableWidth = 2 + colSlug + 2 + colLevel + 2 + colStage + 2 + maxNext;
 
   const pad = (str, len) => str + ' '.repeat(Math.max(0, len - str.length));
 
-  log.plain(`  ${pad('CHANGE', colSlug)}  ${pad('LEVEL', colLevel)}  ${pad('STAGE', colStage)}  NEXT COMMAND`);
-  log.plain(`  ${'-'.repeat(colSlug)}  ${'-'.repeat(colLevel)}  ${'-'.repeat(colStage)}  ${'-'.repeat(24)}`);
+  if (tableWidth > termWidth) {
+    for (const a of active) {
+      log.plain(`  ${a.slug}  [${a.level}]  ${a.stage}`);
+      log.plain(`    next: ${a.next}`);
+    }
+  } else {
+    log.plain(`  ${pad('CHANGE', colSlug)}  ${pad('LEVEL', colLevel)}  ${pad('STAGE', colStage)}  NEXT COMMAND`);
+    log.plain(`  ${'-'.repeat(colSlug)}  ${'-'.repeat(colLevel)}  ${'-'.repeat(colStage)}  ${'-'.repeat(Math.max(12, maxNext))}`);
 
-  for (const a of active) {
-    log.plain(`  ${pad(a.slug, colSlug)}  ${pad(a.level, colLevel)}  ${pad(a.stage, colStage)}  ${a.next}`);
+    for (const a of active) {
+      log.plain(`  ${pad(a.slug, colSlug)}  ${pad(a.level, colLevel)}  ${pad(a.stage, colStage)}  ${a.next}`);
+    }
   }
   if (readyForReview.length > 0) {
     const reminder = formatReviewReadyReminders(readyForReview, { targetRef });

@@ -246,7 +246,7 @@ export function findReviewReadyChanges(repoRoot, { targetBranch = null, fetchPrS
 export function formatReviewReadyReminders(reminders = [], { targetRef = 'target branch' } = {}) {
   if (!Array.isArray(reminders) || reminders.length === 0) return '';
   const lines = [
-    `Reminder: ${reminders.length} change(s) are ready for review but not merged yet (archive will run automatically after merge into ${targetRef}):`,
+    `Awaiting review/merge (${reminders.length}, auto-archives after merge into ${targetRef}):`,
   ];
   for (const r of reminders) {
     const pr = r.prNumber ? `PR #${r.prNumber}` : (r.prUrl ? 'PR' : 'no PR');
