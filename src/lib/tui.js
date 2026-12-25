@@ -319,9 +319,36 @@ export function createApplyTui({
     panelLines = 0;
   };
 
+  const clipVisible = (str, maxCols) => {
+    const limit = Math.max(20, maxCols);
+    let visible = 0;
+    let out = '';
+    let i = 0;
+    let hadAnsi = false;
+    while (i < str.length) {
+      if (str[i] === '\u001b' && str[i + 1] === '[') {
+        const end = str.indexOf('m', i);
+        if (end !== -1) {
+          out += str.slice(i, end + 1);
+          i = end + 1;
+          hadAnsi = true;
+          continue;
+        }
+      }
+      if (visible >= limit) {
+        return hadAnsi ? `${out}\u001b[0m` : out;
+      }
+      out += str[i];
+      visible += 1;
+      i += 1;
+    }
+    return out;
+  };
+
   const renderPanel = () => {
     if (!c.isTTY || !panelEnabled) return;
     clearSpinner();
+    const maxCols = Math.max(40, (stream.columns || 80) - 1);
     const counts = getLiveCounts();
     const elapsedTotal = formatDuration(Date.now() - runStartedAt);
     const bar = renderProgressBar(counts.done, counts.total, 12, { stream });
@@ -338,12 +365,12 @@ export function createApplyTui({
       const frame = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
       spinnerTick += 1;
       const elapsedTask = Math.max(0, Math.round((Date.now() - activeStartedAt) / 1000));
-      const top = `${c.cyan('╭─')} ${c.bold(`Overall (${slug})`)}  ${bar} ${c.dim(`· ${parts}`)}`;
-      const bottom = `${c.cyan('╰─')} ${c.dim(`${frame} [${activeTaskId}] ${activeTaskLabel} (${elapsedTask}s)`)}`;
+      const top = clipVisible(`${c.cyan('╭─')} ${c.bold(`Overall (${slug})`)}  ${bar} ${c.dim(`· ${parts}`)}`, maxCols);
+      const bottom = clipVisible(`${c.cyan('╰─')} ${c.dim(`${frame} [${activeTaskId}] ${activeTaskLabel} (${elapsedTask}s)`)}`, maxCols);
       stream.write(`${top}\n${bottom}`);
       panelLines = 2;
     } else {
-      const top = `${c.cyan('──')} ${c.bold(`Overall (${slug})`)}  ${bar} ${c.dim(`· ${parts}`)}`;
+      const top = clipVisible(`${c.cyan('──')} ${c.bold(`Overall (${slug})`)}  ${bar} ${c.dim(`· ${parts}`)}`, maxCols);
       stream.write(top);
       panelLines = 1;
     }
