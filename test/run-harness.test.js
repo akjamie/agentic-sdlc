@@ -11,6 +11,7 @@ import {
   getHarnessAdapter,
   invokeHarness,
   buildTaskPrompt,
+  buildScopeContextDigest,
   createHarnessExecutor,
   invokeReviewSession,
   parseReviewVerdict,
@@ -556,4 +557,35 @@ test('Harness Probe: probeHarnessSync passes for real binary and fails for missi
   });
   assert.equal(failRes.ok, false);
   assert.ok(failRes.error);
+});
+
+test('buildScopeContextDigest extracts files and top-level exports, ignoring node_modules', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-scope-digest-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'src', 'table'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'src', 'table', 'node_modules', 'pkg'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'src', 'table', 'view.ts'),
+      'export interface TableProps { id: string }\nexport function renderTable() {}\nexport const MAX_SEATS = 4;\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(dir, 'src', 'table', 'node_modules', 'pkg', 'index.js'),
+      'export const IGNORED = true;\n',
+      'utf8'
+    );
+    const lines = buildScopeContextDigest(dir, ['src/table/**']);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^src\/table\/view\.ts \(TableProps, renderTable, MAX_SEATS\)$/);
+
+    const prompt = buildTaskPrompt({
+      slug: 'demo',
+      task: { id: 'T1', title: 'Table', ac: ['AC1'], scope: ['src/table/**'] },
+      worktreePath: dir,
+    });
+    assert.match(prompt, /Existing Scope Context \(files & exports\):/);
+    assert.match(prompt, /renderTable/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

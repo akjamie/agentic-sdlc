@@ -693,7 +693,7 @@ export function runVerify(changeId, opts = {}) {
     changedFiles,
     repoRoot,
     mode: resolvedMode,
-    persist: Boolean(repoRoot && changeId && exists(cdir) && !opts.openingPr && !isCI)
+    persist: Boolean(opts.persist && repoRoot && changeId && exists(cdir) && !opts.openingPr && !isCI)
   });
 
   const effectiveLevel = assessment.risk.level;
