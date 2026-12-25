@@ -1005,6 +1005,7 @@ export function createHarnessExecutor({
         signal,
         commandOverride: testCommandOverride,
         requireClean: true,
+        ignorePrefixes: inPlaceIgnore,
       });
       if (baselineTestRun?.report?.passed) {
         return {
