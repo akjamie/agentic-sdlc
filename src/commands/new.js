@@ -640,12 +640,32 @@ export async function syncSpecFromPr(changeId, opts = {}) {
     body: t.latestBody || t.latestComment?.body || t.body || '',
     isIssueComment: Boolean(t.isIssueComment),
   });
+  const nonAdvisoryFindings = (triage.advisoryFindings || []).filter((f) => f.severity !== 'advisory');
+  const opportunisticAdvisory = nonAdvisoryFindings.length > 0
+    ? (triage.advisoryFindings || []).filter((f) => f.severity === 'advisory')
+    : [];
   const fixTargets = [
     ...(triage.actionableThreads || []).map((t, i) => toFixTarget(t, `actionable-${i + 1}`)),
     ...(triage.suggestionThreads || []).map((t, i) => toFixTarget(t, `suggestion-${i + 1}`)),
     ...(triage.topComments || [])
       .filter((c) => c?.classification?.requiresCodeOrSpecEdit || c?.classification?.actionable)
       .map((c, i) => toFixTarget(c, `comment-${i + 1}`)),
+    ...nonAdvisoryFindings.map((f, i) => ({
+      id: f.commentId ? `${f.commentId}-${f.severity}-${f.index}` : `${f.severity}-${i + 1}`,
+      path: null,
+      line: null,
+      author: null,
+      body: `[${f.severity}] ${f.body}`,
+      isIssueComment: true,
+    })),
+    ...opportunisticAdvisory.map((f, i) => ({
+      id: f.commentId ? `${f.commentId}-advisory-${f.index}` : `advisory-${i + 1}`,
+      path: null,
+      line: null,
+      author: null,
+      body: `[advisory — fix opportunistically] ${f.body}`,
+      isIssueComment: true,
+    })),
   ].filter((t) => String(t.body || '').trim().length > 0);
 
   const explicitAgent = Boolean(
