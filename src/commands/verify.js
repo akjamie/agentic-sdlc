@@ -693,7 +693,7 @@ export function runVerify(changeId, opts = {}) {
     changedFiles,
     repoRoot,
     mode: resolvedMode,
-    persist: Boolean(repoRoot && changeId && exists(cdir) && !opts.openingPr && !isCI)
+    persist: Boolean(opts.persist && repoRoot && changeId && exists(cdir) && !opts.openingPr && !isCI)
   });
 
   const effectiveLevel = assessment.risk.level;
@@ -959,6 +959,7 @@ export function register(program) {
     .option('--required', 'require AI verification gate to pass')
     .option('--skip-openspec', 'skip openspec validation')
     .option('--skip-external', 'skip external checks from config')
+    .option('--persist', 'persist risk assessment metadata to openspec/changes/<id>/ (default: read-only)')
     .option('--report <path>', 'export verification audit report to a Markdown file')
     .option('--verbose', 'print all checks instead of compact summary')
     .option('--json', 'print output in structured JSON')

@@ -616,6 +616,102 @@ export async function invokeHarness({
   };
 }
 
+const DIGEST_IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', '.sdd', '.asdlc', '.next', '.turbo']);
+
+function extractTopLevelExports(filePath, content) {
+  const ext = path.extname(filePath).toLowerCase();
+  const names = [];
+  const add = (n) => { if (n && !names.includes(n)) names.push(n); };
+  if (['.js', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'].includes(ext)) {
+    const re = /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var|interface|type|enum)\s+([A-Za-z_$][\w$]*)/gm;
+    let m;
+    while ((m = re.exec(content)) && names.length < 8) add(m[1]);
+  } else if (ext === '.py') {
+    const re = /^(?:def|class)\s+([A-Za-z_]\w*)/gm;
+    let m;
+    while ((m = re.exec(content)) && names.length < 8) add(m[1]);
+  } else if (ext === '.go') {
+    const re = /^(?:func|type)\s+(?:\([^)]+\)\s+)?([A-Z]\w*)/gm;
+    let m;
+    while ((m = re.exec(content)) && names.length < 8) add(m[1]);
+  }
+  return names;
+}
+
+/**
+ * Scan existing files under `task.scope` prefixes and return compact
+ * repo-relative lines with top-level exported symbols. Helps the harness skip
+ * dozens of blind glob/grep/read round-trips at task start.
+ */
+export function buildScopeContextDigest(worktreePath, scope = [], { maxFiles = 24, maxChars = 1800 } = {}) {
+  if (!worktreePath || !Array.isArray(scope) || scope.length === 0) return [];
+  if (!fs.existsSync(worktreePath)) return [];
+
+  const seen = new Set();
+  const files = [];
+  const walkLimited = (dir) => {
+    if (files.length >= maxFiles) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (files.length >= maxFiles) return;
+      if (ent.isDirectory()) {
+        if (DIGEST_IGNORE_DIRS.has(ent.name)) continue;
+        walkLimited(path.join(dir, ent.name));
+      } else if (ent.isFile()) {
+        const full = path.join(dir, ent.name);
+        const rel = path.relative(worktreePath, full).replace(/\\/g, '/');
+        if (!seen.has(rel)) {
+          seen.add(rel);
+          files.push({ full, rel });
+        }
+      }
+    }
+  };
+
+  for (const raw of scope) {
+    if (files.length >= maxFiles) break;
+    const pat = String(raw || '').replace(/\\/g, '/').trim();
+    if (!pat) continue;
+    const staticPrefix = pat.split(/[*?[{]/)[0].replace(/\/+$/, '');
+    if (!staticPrefix) continue;
+    const rootResolved = path.resolve(worktreePath);
+    const abs = path.resolve(worktreePath, staticPrefix);
+    const relFromRoot = path.relative(rootResolved, abs);
+    if (relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) continue;
+    if (!fs.existsSync(abs)) continue;
+    try {
+      const st = fs.statSync(abs);
+      if (st.isFile()) {
+        const rel = path.relative(worktreePath, abs).replace(/\\/g, '/');
+        if (!seen.has(rel)) {
+          seen.add(rel);
+          files.push({ full: abs, rel });
+        }
+      } else if (st.isDirectory()) {
+        walkLimited(abs);
+      }
+    } catch { /* ignore unreadable paths */ }
+  }
+
+  const lines = [];
+  let chars = 0;
+  for (const { full, rel } of files) {
+    let exports = [];
+    try {
+      const st = fs.statSync(full);
+      if (st.size <= 64 * 1024) {
+        exports = extractTopLevelExports(rel, fs.readFileSync(full, 'utf8'));
+      }
+    } catch { /* ignore */ }
+    const line = exports.length > 0 ? `${rel} (${exports.join(', ')})` : rel;
+    if (chars + line.length + 2 > maxChars) break;
+    lines.push(line);
+    chars += line.length + 2;
+  }
+  return lines;
+}
+
 export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], dependencySummary = [], retryContext = null }) {
   const lines = [
     `You are executing task ${task.id} for OpenSpec change '${slug}' inside isolated worktree: ${worktreePath}.`,
@@ -623,6 +719,12 @@ export function buildTaskPrompt({ slug, task, worktreePath, specSlice = [], depe
     `Acceptance Criteria: ${(task.ac || []).join(', ')}`,
     `Allowed Scope (strictly enforced): ${(task.scope || []).join(', ')}`,
   ];
+
+  const scopeDigest = buildScopeContextDigest(worktreePath, task.scope);
+  if (scopeDigest.length > 0) {
+    lines.push('', 'Existing Scope Context (files & exports):');
+    for (const entry of scopeDigest) lines.push(`- ${entry}`);
+  }
 
   if (specSlice.length > 0) {
     lines.push('', 'Locked Spec Slice:');
@@ -1005,6 +1107,7 @@ export function createHarnessExecutor({
         signal,
         commandOverride: testCommandOverride,
         requireClean: true,
+        ignorePrefixes: inPlaceIgnore,
       });
       if (baselineTestRun?.report?.passed) {
         return {

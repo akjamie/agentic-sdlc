@@ -223,6 +223,8 @@ Every finding must follow a structured schema with explicit defect attribution s
 - **⚪ [Tech Debt: Pre-existing]** — Existing legacy codebase flaw, repo-level CI/tooling gap (e.g., `.github/workflows/*` not yet wiring a new workspace), or code smell **not introduced by this PR** or **outside the PR's declared Impact envelope**. **DOES NOT block merge.** Documented separately for backlog tracking — **never** emit as `🔴 Blocking` or `🟡 Major (Introduced)`, and **never** carry it over from a previous PR as `R1-#1` on an unrelated feature PR.
 - **🟢 [Advisory]** — Non-blocking suggestions for readability, naming clarity, or optional polish within the PR's scope.
 
+> **Verdict consistency rule**: If **any** unresolved `🔴 [Blocker: Introduced]` or `🟡 [Major: Introduced]` finding exists, verdict MUST be `REQUEST_CHANGES` (never emit `APPROVE` with open Majors).
+
 ---
 
 ### Step 5: Deliver Review (Post PR Comment or Print Locally)

@@ -640,12 +640,32 @@ export async function syncSpecFromPr(changeId, opts = {}) {
     body: t.latestBody || t.latestComment?.body || t.body || '',
     isIssueComment: Boolean(t.isIssueComment),
   });
+  const nonAdvisoryFindings = (triage.advisoryFindings || []).filter((f) => f.severity !== 'advisory');
+  const opportunisticAdvisory = nonAdvisoryFindings.length > 0
+    ? (triage.advisoryFindings || []).filter((f) => f.severity === 'advisory')
+    : [];
   const fixTargets = [
     ...(triage.actionableThreads || []).map((t, i) => toFixTarget(t, `actionable-${i + 1}`)),
     ...(triage.suggestionThreads || []).map((t, i) => toFixTarget(t, `suggestion-${i + 1}`)),
     ...(triage.topComments || [])
       .filter((c) => c?.classification?.requiresCodeOrSpecEdit || c?.classification?.actionable)
       .map((c, i) => toFixTarget(c, `comment-${i + 1}`)),
+    ...nonAdvisoryFindings.map((f, i) => ({
+      id: f.commentId ? `${f.commentId}-${f.severity}-${f.index}` : `${f.severity}-${i + 1}`,
+      path: null,
+      line: null,
+      author: null,
+      body: `[${f.severity}] ${f.body}`,
+      isIssueComment: true,
+    })),
+    ...opportunisticAdvisory.map((f, i) => ({
+      id: f.commentId ? `${f.commentId}-advisory-${f.index}` : `advisory-${i + 1}`,
+      path: null,
+      line: null,
+      author: null,
+      body: `[advisory — fix opportunistically] ${f.body}`,
+      isIssueComment: true,
+    })),
   ].filter((t) => String(t.body || '').trim().length > 0);
 
   const explicitAgent = Boolean(
@@ -709,7 +729,10 @@ export async function syncSpecFromPr(changeId, opts = {}) {
       .map((line) => line.replace(/^\s*\S+\s+/, '').trim().replace(/^"(.*)"$/, '$1'))
       .filter(Boolean)
       .filter((f) => !f.replace(/\\/g, '/').startsWith('.sdd/') && !f.replace(/\\/g, '/').startsWith('.asdlc/'));
-    const outside = changedFiles.filter((f) => !f.replace(/\\/g, '/').startsWith(`openspec/changes/${slug}/`));
+    const outside = changedFiles.filter((f) => {
+      const norm = f.replace(/\\/g, '/');
+      return !norm.startsWith(`openspec/changes/${slug}/`) && !norm.startsWith('openspec/specs/');
+    });
     if (outside.length > 0) {
       fail(`Spec review fix modified files outside openspec/changes/${slug}/:\n${outside.map((f) => `  - ${f}`).join('\n')}`, {
         code: 'SPEC_FIX_SCOPE_VIOLATION',
@@ -744,7 +767,8 @@ export async function syncSpecFromPr(changeId, opts = {}) {
         });
       }
 
-      git(['add', '-A', '--', `openspec/changes/${slug}`], repoRoot, { allowFail: true });
+      const addPaths = [`openspec/changes/${slug}`, 'openspec/specs'].filter((p) => exists(path.join(repoRoot, p)));
+      git(['add', '-A', '--', ...addPaths], repoRoot, { allowFail: true });
       const staged = (git(['diff', '--cached', '--name-only'], repoRoot, { allowFail: true }) || '').trim();
       let commitSha = beforeHead;
       let pushed = false;
@@ -770,6 +794,11 @@ export async function syncSpecFromPr(changeId, opts = {}) {
       if (!opts.json && fixResult.fixed) {
         log.ok(`[PR #${prRef}] Addressed ${fixTargets.length} spec review finding(s) at ${commitSha.slice(0, 7)}${pushed ? ' (pushed)' : ''}.`);
         log.ok('spec lint pre-flight passed');
+        if (pushed) {
+          log.hint(`next: wait for re-review on PR #${prRef}, then merge and run \`asdlc go ${slug}\``);
+        } else {
+          log.hint(`next: run \`git push origin HEAD\` to update PR #${prRef}`);
+        }
       }
     }
   }
@@ -797,7 +826,7 @@ export async function syncSpecFromPr(changeId, opts = {}) {
       fix: fixResult,
       lint: lintChecked ? { pass: lintExit === 0 } : null,
     });
-  } else {
+  } else if (!fixResult?.fixed) {
     log.ok(`[PR #${prRef}] Found ${humanThreadReplies.length + humanIssueComments.length + humanReviews.length} human reply/review item(s) for '${slug}' (round ${triage.round}/${triage.maxRounds}).`);
     if (fixTargets.length > 0 && !fixResult?.fixed) {
       log.warn(`[PR #${prRef}] ${fixTargets.length} actionable finding(s) require spec amendments:`);
@@ -809,7 +838,28 @@ export async function syncSpecFromPr(changeId, opts = {}) {
       log.info(`  Amend openspec/changes/${slug}/, run \`asdlc lint ${slug}\`, then commit & push.`);
     } else if (fixTargets.length === 0) {
       for (const c of humanIssueComments) {
-        log.info(`  [PR Comment] @${c.author?.login}: ${String(c.body || '').replace(/\s+/g, ' ').slice(0, 140)}`);
+        const body = String(c.body || '');
+        const verdictMatch = body.match(/\*\*Verdict\*\*:\s*[^\n]*?\b(APPROVE|REQUEST_CHANGES|NEEDS_REVISION)\b/i);
+        if (/<!--\s*asdlc:review-round:\d+\s*-->/i.test(body) && verdictMatch) {
+          const v = verdictMatch[1].toUpperCase();
+          const majorSec = body.match(/###\s*[^\n]*Major Findings[^\n]*\r?\n([\s\S]*?)(?:\r?\n###\s|\r?\n---|$)/i);
+          const majorLines = majorSec
+            ? majorSec[1].split(/\r?\n/).map((l) => l.trim()).filter((l) => /^(?:\d+\.|[-*])\s+/.test(l))
+            : [];
+          if (v === 'APPROVE' && majorLines.length === 0) {
+            log.ok(`  [AI Spec Review] verdict: APPROVE — no actionable fixes needed (ready to merge PR #${prRef}).`);
+          } else if (v === 'APPROVE' && majorLines.length > 0) {
+            log.warn(`  [AI Spec Review] verdict: APPROVE, but ${majorLines.length} open Major finding(s) were listed:`);
+            for (const ml of majorLines.slice(0, 5)) {
+              log.plain(`    ${ml.slice(0, 160)}`);
+            }
+            log.hint(`next: address these Major finding(s) on PR #${prRef} before merging, or acknowledge them as non-blocking.`);
+          } else {
+            log.warn(`  [AI Spec Review] verdict: ${v} — inspect PR #${prRef} for details.`);
+          }
+        } else {
+          log.info(`  [PR Comment] @${c.author?.login}: ${body.replace(/\s+/g, ' ').slice(0, 140)}`);
+        }
       }
     }
     if (lintChecked && lintExit !== 0 && !autoFixEnabled) {
