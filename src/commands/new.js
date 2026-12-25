@@ -810,13 +810,23 @@ export async function syncSpecFromPr(changeId, opts = {}) {
     } else if (fixTargets.length === 0) {
       for (const c of humanIssueComments) {
         const body = String(c.body || '');
-        const verdictMatch = body.match(/\*\*Verdict\*\*:\s*[^\n]*?\b(APPROVE|REQUEST_CHANGES)\b/i);
+        const verdictMatch = body.match(/\*\*Verdict\*\*:\s*[^\n]*?\b(APPROVE|REQUEST_CHANGES|NEEDS_REVISION)\b/i);
         if (/<!--\s*asdlc:review-round:\d+\s*-->/i.test(body) && verdictMatch) {
           const v = verdictMatch[1].toUpperCase();
-          if (v === 'APPROVE') {
+          const majorSec = body.match(/###\s*[^\n]*Major Findings[^\n]*\r?\n([\s\S]*?)(?:\r?\n###\s|\r?\n---|$)/i);
+          const majorLines = majorSec
+            ? majorSec[1].split(/\r?\n/).map((l) => l.trim()).filter((l) => /^(?:\d+\.|[-*])\s+/.test(l))
+            : [];
+          if (v === 'APPROVE' && majorLines.length === 0) {
             log.ok(`  [AI Spec Review] verdict: APPROVE — no actionable fixes needed (ready to merge PR #${prRef}).`);
+          } else if (v === 'APPROVE' && majorLines.length > 0) {
+            log.warn(`  [AI Spec Review] verdict: APPROVE, but ${majorLines.length} open Major finding(s) were listed:`);
+            for (const ml of majorLines.slice(0, 5)) {
+              log.plain(`    ${ml.slice(0, 160)}`);
+            }
+            log.hint(`next: address these Major finding(s) on PR #${prRef} before merging, or acknowledge them as non-blocking.`);
           } else {
-            log.info(`  [AI Spec Review] verdict: ${v} — inspect PR #${prRef} for details.`);
+            log.warn(`  [AI Spec Review] verdict: ${v} — inspect PR #${prRef} for details.`);
           }
         } else {
           log.info(`  [PR Comment] @${c.author?.login}: ${body.replace(/\s+/g, ' ').slice(0, 140)}`);
