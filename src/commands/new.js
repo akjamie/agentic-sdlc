@@ -794,6 +794,11 @@ export async function syncSpecFromPr(changeId, opts = {}) {
       if (!opts.json && fixResult.fixed) {
         log.ok(`[PR #${prRef}] Addressed ${fixTargets.length} spec review finding(s) at ${commitSha.slice(0, 7)}${pushed ? ' (pushed)' : ''}.`);
         log.ok('spec lint pre-flight passed');
+        if (pushed) {
+          log.hint(`next: wait for re-review on PR #${prRef}, then merge and run \`asdlc go ${slug}\``);
+        } else {
+          log.hint(`next: run \`git push origin HEAD\` to update PR #${prRef}`);
+        }
       }
     }
   }
@@ -821,7 +826,7 @@ export async function syncSpecFromPr(changeId, opts = {}) {
       fix: fixResult,
       lint: lintChecked ? { pass: lintExit === 0 } : null,
     });
-  } else {
+  } else if (!fixResult?.fixed) {
     log.ok(`[PR #${prRef}] Found ${humanThreadReplies.length + humanIssueComments.length + humanReviews.length} human reply/review item(s) for '${slug}' (round ${triage.round}/${triage.maxRounds}).`);
     if (fixTargets.length > 0 && !fixResult?.fixed) {
       log.warn(`[PR #${prRef}] ${fixTargets.length} actionable finding(s) require spec amendments:`);
