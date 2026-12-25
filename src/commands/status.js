@@ -280,11 +280,10 @@ export function statusPortfolio(opts = {}) {
     } else {
       // Spec-first mode (L2 / L3)
       if (!approvedSha && recordedStatus !== 'ready_for_impl') {
-        const prNumMatch = metaText.match(/^\s*prUrl:\s*['"]?.*?\/(?:pull|merge_requests)\/(\d+)/mi);
-        const openPrNum = prNumMatch ? prNumMatch[1] : null;
-        if (openPrNum) {
-          stage = `Spec PR #${openPrNum}`;
-          next = `asdlc fix ${openPrNum}`;
+        const prHint = readPrHint(metaText);
+        if (prHint?.number) {
+          stage = `Spec PR #${prHint.number}`;
+          next = prHint.fixCommand;
         } else {
           stage = 'Spec Review';
           next = `asdlc pr ${slug}`;

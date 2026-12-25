@@ -675,8 +675,10 @@ export function buildScopeContextDigest(worktreePath, scope = [], { maxFiles = 2
     if (!pat) continue;
     const staticPrefix = pat.split(/[*?[{]/)[0].replace(/\/+$/, '');
     if (!staticPrefix) continue;
+    const rootResolved = path.resolve(worktreePath);
     const abs = path.resolve(worktreePath, staticPrefix);
-    if (!abs.startsWith(path.resolve(worktreePath))) continue;
+    const relFromRoot = path.relative(rootResolved, abs);
+    if (relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) continue;
     if (!fs.existsSync(abs)) continue;
     try {
       const st = fs.statSync(abs);

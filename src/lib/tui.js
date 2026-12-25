@@ -320,6 +320,7 @@ export function createApplyTui({
   };
 
   const clipVisible = (str, maxCols) => {
+    if (!Number.isFinite(maxCols) || maxCols <= 0) return str;
     const limit = Math.max(20, maxCols);
     let visible = 0;
     let out = '';
@@ -327,10 +328,11 @@ export function createApplyTui({
     let hadAnsi = false;
     while (i < str.length) {
       if (str[i] === '\u001b' && str[i + 1] === '[') {
-        const end = str.indexOf('m', i);
-        if (end !== -1) {
-          out += str.slice(i, end + 1);
-          i = end + 1;
+        let j = i + 2;
+        while (j < str.length && !/[@-~]/.test(str[j])) j += 1;
+        if (j < str.length) {
+          out += str.slice(i, j + 1);
+          i = j + 1;
           hadAnsi = true;
           continue;
         }
@@ -348,7 +350,7 @@ export function createApplyTui({
   const renderPanel = () => {
     if (!c.isTTY || !panelEnabled) return;
     clearSpinner();
-    const maxCols = Math.max(40, (stream.columns || 80) - 1);
+    const maxCols = Number.isFinite(stream.columns) && stream.columns > 0 ? Math.max(40, stream.columns - 1) : null;
     const counts = getLiveCounts();
     const elapsedTotal = formatDuration(Date.now() - runStartedAt);
     const bar = renderProgressBar(counts.done, counts.total, 12, { stream });

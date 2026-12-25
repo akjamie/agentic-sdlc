@@ -234,7 +234,7 @@ test('Phase1 E2E: auto-PR runs in isolated worktree from dirty user checkout and
       tasksYamlPath: prep.path,
       adapterOverride: adapter,
       prCreator,
-      opts: { protectedBranch: 'main', runnerMode: 'goal', json: true, autoPr: true },
+      opts: { protectedBranch: 'main', runnerMode: 'goal', worktree: true, json: true, autoPr: true },
     });
     assert.equal(out.exitCode, 0, JSON.stringify({ reason: out.res?.pausedReason, review: out.reviewLoopResult?.review?.verdict }));
     assert.equal(out.res.pr.number, 77);
@@ -272,7 +272,7 @@ test('Phase1 E2E: auto-PR runs in isolated worktree from dirty user checkout and
         tasksYamlPath: prep2.path,
         adapterOverride: adapterB,
         prCreator: prCreatorFaulty,
-        opts: { protectedBranch: 'main', runnerMode: 'goal', json: true, autoPr: true },
+        opts: { protectedBranch: 'main', runnerMode: 'goal', worktree: true, json: true, autoPr: true },
       }), /simulated transient PR failure/);
       const runsAfterFirst = fs.readFileSync(path.join(art2, 'task-runs.txt'), 'utf8').trim().split(/\r?\n/).length;
       assert.equal(runsAfterFirst, 1);
@@ -284,7 +284,7 @@ test('Phase1 E2E: auto-PR runs in isolated worktree from dirty user checkout and
         tasksYamlPath: prep2.path,
         adapterOverride: { ...adapterB, buildArgs: () => ['-e', 'process.exit(99)'] },
         prCreator: prCreatorFaulty,
-        opts: { protectedBranch: 'main', runnerMode: 'goal', json: true, autoPr: true },
+        opts: { protectedBranch: 'main', runnerMode: 'goal', worktree: true, json: true, autoPr: true },
       });
       assert.equal(out2.exitCode, 0);
       assert.equal(out2.res.pr.number, 78);

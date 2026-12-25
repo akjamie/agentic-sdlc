@@ -133,7 +133,7 @@ test('review-ready reminders: open non-draft PR reported; draft skipped; closed 
     assert.ok(!reminders.some((r) => r.slug === 'draft-change'));
     assert.ok(!reminders.some((r) => r.slug === 'in-progress'));
     const text = formatReviewReadyReminders(reminders, { targetRef: 'origin/main' });
-    assert.match(text, /Reminder: 3 change\(s\) are ready for review/);
+    assert.match(text, /Awaiting review\/merge \(3, auto-archives after merge into origin\/main\):/);
     assert.match(text, /open-ready\s+PR #11/);
     assert.match(text, /closed-change\s+PR #13.*closed unmerged/);
     assert.match(text, /unverified-change.*state unverified/);

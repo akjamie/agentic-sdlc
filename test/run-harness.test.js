@@ -585,6 +585,17 @@ test('buildScopeContextDigest extracts files and top-level exports, ignoring nod
     });
     assert.match(prompt, /Existing Scope Context \(files & exports\):/);
     assert.match(prompt, /renderTable/);
+
+    // Traversal and sibling-prefix paths must be rejected (Major 2 regression)
+    const sibling = `${dir}-evil`;
+    fs.mkdirSync(sibling, { recursive: true });
+    try {
+      fs.writeFileSync(path.join(sibling, 'secret.ts'), 'export const SECRET = 1;\n', 'utf8');
+      const evilLines = buildScopeContextDigest(dir, [`../${path.basename(sibling)}/**`, '../../etc/**']);
+      assert.deepEqual(evilLines, []);
+    } finally {
+      fs.rmSync(sibling, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
