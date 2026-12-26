@@ -796,6 +796,9 @@ ${proposalText}
                   break;
                 } catch (pushErr) {
                   lastPushErr = pushErr;
+                  if (attempt === 1) {
+                    try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000); } catch { /* ignore */ }
+                  }
                 }
               }
               if (!pushedMeta) {

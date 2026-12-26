@@ -12,7 +12,7 @@ const DEFAULT_AGENT_LOGINS = [
 
 const THREAD_TRAILER_RE = /\bref:\s*#([A-Za-z0-9_=-]+)/g;
 export const REVIEW_ROUND_ANCHOR_RE = /<!--\s*asdlc:review-round:(\d+)\s*-->/i;
-export const ASDLC_EVENT_ANCHOR_RE = /<!--\s*asdlc:event:[a-z0-9_-]+(?:\s[^>]*)?-->/i;
+export const ASDLC_EVENT_ANCHOR_RE = /^\s*<!--\s*asdlc:event:[a-z0-9_-]+(?:\s[^>]*)?-->/i;
 const SUGGESTION_BLOCK_RE = /```suggestion\r?\n([\s\S]*?)```/;
 
 const ACTION_IMPERATIVE_RE = /\b(please|fix|add|remove|delete|rename|change|update|handle|refactor|avoid|should|must|need to|needs to|missing|bug|error|broken|fail|invalid|nullable|null check|throw|catch|test)\b/i;

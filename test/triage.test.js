@@ -184,11 +184,16 @@ test('triagePullRequest: ignores structured asdlc:event self-acks without keywor
         author: { login: 'akjamie' },
         body: 'Addressed PR review findings earlier, please also fix the null check.',
       },
+      {
+        id: 'IC_human_quote',
+        author: { login: 'reviewer' },
+        body: '> <!-- asdlc:event:fix-applied sha=397350e5 -->\n> Addressed PR review findings\n\nPlease also fix the edge case.',
+      },
     ],
     reviewThreads: [],
   });
-  assert.equal(triage.topComments.length, 1);
-  assert.equal(triage.topComments[0].id, 'IC_human');
+  assert.equal(triage.topComments.length, 2);
+  assert.deepEqual(triage.topComments.map((c) => c.id), ['IC_human', 'IC_human_quote']);
 });
 
 test('triagePullRequest: flags hasHumanFeedback even when reviewDecision is COMMENTED (never missed)', () => {
