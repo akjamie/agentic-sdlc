@@ -1,0 +1,364 @@
+import path from 'node:path';
+import { exists, readText, writeText, ensureDir, walkFiles } from '../lib/fs.js';
+import { changeDir, sddChangeDir, sddRunDir } from '../lib/paths.js';
+import { git } from '../lib/git.js';
+import { log } from '../lib/log.js';
+import { jsonOut } from '../lib/cliutil.js';
+import { parseImpactPaths } from './tasks-schema.js';
+import {
+  buildScopeContextDigest,
+  invokeHarness,
+  runReviewFixLoop,
+} from './harness.js';
+import { runTrustedTestInWorktree } from './testing.js';
+import { stageImplementationChanges } from '../commands/pr.js';
+
+const MAX_SPEC_PROMPT_CHARS = 16000;
+const PROTECTED_BRANCH_NAMES = new Set(['main', 'master', 'v2', 'HEAD']);
+
+function ensureSingleSessionBranch(repoRoot, slug, baseRef) {
+  const cur = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+  const cleanTarget = String(baseRef || 'main').replace(/^origin\//, '');
+  if (cur && !PROTECTED_BRANCH_NAMES.has(cur) && cur !== cleanTarget) {
+    return cur;
+  }
+  const target = `impl/${slug}`;
+  const existsLocal = git(['rev-parse', '--verify', '--quiet', `refs/heads/${target}`], repoRoot, { allowFail: true });
+  if (existsLocal) {
+    git(['checkout', target], repoRoot, { allowFail: true });
+  } else {
+    git(['checkout', '-b', target], repoRoot, { allowFail: true });
+  }
+  return (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || target).trim();
+}
+
+function restoreLockedSpecFiles(repoRoot, slug) {
+  const lockedPrefixes = [
+    `openspec/changes/${slug}/proposal.md`,
+    `openspec/changes/${slug}/specs/`,
+    `openspec/changes/${slug}/.openspec.yaml`,
+  ];
+  const raw = (git(['diff', '--name-only', 'HEAD'], repoRoot, { allowFail: true }) || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim().replace(/\\/g, '/'))
+    .filter(Boolean);
+  const touched = raw.filter((f) => lockedPrefixes.some((p) => (p.endsWith('/') ? f.startsWith(p) : f === p)));
+  if (touched.length > 0) {
+    git(['checkout', 'HEAD', '--', ...touched], repoRoot, { allowFail: true });
+  }
+  return touched;
+}
+
+function markTasksComplete(repoRoot, slug, runId) {
+  const tasksPath = path.join(changeDir(repoRoot, slug), 'tasks.md');
+  if (!exists(tasksPath)) return false;
+  const orig = readText(tasksPath);
+  const updated = orig.replace(/^(\s*-\s*)\[\s\]/gm, '$1[x]');
+  const note = `\n> Verified via single-session run \`${runId}\`: trusted test suite passed (exit 0) -> PASS\n`;
+  const next = updated.includes(`single-session run \`${runId}\``) ? updated : `${updated.trimEnd()}\n${note}`;
+  if (next === orig) return false;
+  writeText(tasksPath, next);
+  git(['add', '--', `openspec/changes/${slug}/tasks.md`], repoRoot, { allowFail: true });
+  const staged = (git(['diff', '--cached', '--name-only', '--', `openspec/changes/${slug}/tasks.md`], repoRoot, { allowFail: true }) || '').trim();
+  if (staged) {
+    git(['commit', '-m', `chore(${slug}): check off tasks after single-session trusted tests`], repoRoot, { allowFail: true });
+    return true;
+  }
+  return false;
+}
+
+function commitCleanImplementation(repoRoot, message) {
+  const dirtyRaw = (git(['status', '--porcelain'], repoRoot, { allowFail: true }) || '').trim();
+  if (!dirtyRaw) return false;
+  stageImplementationChanges(repoRoot);
+  const staged = (git(['diff', '--cached', '--name-only'], repoRoot, { allowFail: true }) || '').trim();
+  if (!staged) return false;
+  git(['commit', '-m', message], repoRoot, { allowFail: true });
+  return true;
+}
+
+/**
+ * Build a single continuous implementation prompt containing the entire
+ * change's locked specs, tasks.md checklist, Impact envelope, and a compact
+ * scope digest (files + top-level exports) so one strong session can finish
+ * the whole change without cold-starting per task.
+ */
+export function buildSingleSessionPrompt({
+  slug,
+  repoRoot,
+  specsText = '',
+  tasksText = '',
+  impactPaths = [],
+  scopeDigest = [],
+}) {
+  const lines = [
+    `You are implementing OpenSpec change '${slug}' end-to-end inside repository: ${repoRoot}.`,
+    'Work continuously in this single session through ALL tasks in tasks.md — do NOT stop after one task.',
+  ];
+
+  if (impactPaths.length > 0) {
+    lines.push('', `Allowed Impact Envelope (strictly enforced): ${impactPaths.join(', ')}`);
+  }
+
+  if (scopeDigest.length > 0) {
+    lines.push('', 'Existing Scope Context (files & exports):');
+    for (const entry of scopeDigest) lines.push(`- ${entry}`);
+  }
+
+  if (tasksText.trim()) {
+    lines.push('', 'Tasks Checklist (`tasks.md`):', tasksText.trim());
+  }
+
+  if (specsText.trim()) {
+    const trimmed = specsText.length > MAX_SPEC_PROMPT_CHARS
+      ? `${specsText.slice(0, MAX_SPEC_PROMPT_CHARS)}\n... [truncated; read openspec/changes/${slug}/specs/ for the remainder]`
+      : specsText;
+    lines.push('', 'Locked Spec Deltas (read-only):', trimmed);
+  }
+
+  lines.push(
+    '',
+    'Instructions:',
+    '1. Implement ALL tasks and acceptance criteria listed above cleanly in one continuous flow.',
+    '2. Keep changes strictly within the Allowed Impact Envelope. Do NOT modify openspec/changes/*/proposal.md, specs/**, .openspec.yaml, or .sdd/**.',
+    '3. Write focused tests covering every new/changed behavior and failure path; never weaken or delete existing tests.',
+    '4. Work efficiently: batch independent reads/edits in the same step. Do NOT run `npm view`, `npm search`, or network version probes when packages are already declared/installed.',
+    '5. Run targeted tests while iterating, then run the relevant suite once when done.',
+    '6. Commit your completed implementation cleanly on the current branch before finishing. Keep your final response concise.',
+  );
+
+  return lines.join('\n');
+}
+
+function collectChangeContext(repoRoot, slug) {
+  const cdir = changeDir(repoRoot, slug);
+  const proposalPath = path.join(cdir, 'proposal.md');
+  const impact = exists(proposalPath)
+    ? parseImpactPaths(readText(proposalPath))
+    : { found: false, paths: [] };
+  const impactPaths = impact.found && !impact.error ? impact.paths : [];
+
+  const tasksPath = path.join(cdir, 'tasks.md');
+  const tasksText = exists(tasksPath) ? readText(tasksPath) : '';
+
+  const specsDir = path.join(cdir, 'specs');
+  const specParts = [];
+  if (exists(specsDir)) {
+    for (const rel of walkFiles(specsDir).filter((f) => f.endsWith('.md')).sort()) {
+      const content = readText(path.join(specsDir, rel)).trim();
+      if (content) specParts.push(`### specs/${rel.replace(/\\/g, '/')}\n${content}`);
+    }
+  }
+  const specsText = specParts.join('\n\n');
+  const scopeDigest = buildScopeContextDigest(repoRoot, impactPaths, { maxFiles: 32, maxChars: 2400 });
+
+  return { impactPaths, tasksText, specsText, scopeDigest };
+}
+
+/**
+ * Single-Session Change Runner (opt-in via `--single-session`):
+ * - 1 continuous implementation harness session (no per-task cold starts)
+ * - 1 deterministic trusted test run
+ * - 1 independent review loop (Player != Referee preserved)
+ */
+export async function runSingleSessionChange({
+  repoRoot,
+  slug,
+  baseRef = 'origin/main',
+  hCfg,
+  opts = {},
+  adapterOverride = null,
+  signal = null,
+}) {
+  const startedAt = Date.now();
+  const runId = `single-${Date.now().toString(36)}`;
+  const runDir = sddRunDir(repoRoot, slug, runId);
+  ensureDir(runDir);
+  const implLogPath = path.join(runDir, 'single-session-impl.log');
+  const inPlaceIgnore = [`openspec/changes/${slug}/`, '.sdd/', '.asdlc/'];
+
+  const activeBranch = ensureSingleSessionBranch(repoRoot, slug, baseRef);
+  const ctx = collectChangeContext(repoRoot, slug);
+  const prompt = buildSingleSessionPrompt({ slug, repoRoot, ...ctx });
+  const beforeHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+
+  if (!opts.json && !opts.quiet) {
+    log.step(`[${slug}] Single-session mode on '${activeBranch}': running ${hCfg.harness} (${hCfg.implModel || 'default'}) across all tasks in one context...`);
+  }
+
+  let implOut = await invokeHarness({
+    harness: hCfg.harness,
+    role: 'impl',
+    model: hCfg.implModel,
+    prompt,
+    cwd: repoRoot,
+    logPath: implLogPath,
+    signal,
+    adapterOverride,
+  });
+
+  const revertedLocked = restoreLockedSpecFiles(repoRoot, slug);
+  if (revertedLocked.length > 0 && !opts.json && !opts.quiet) {
+    log.warn(`[${slug}] Restored locked spec file(s): ${revertedLocked.join(', ')}`);
+  }
+  commitCleanImplementation(repoRoot, `feat(${slug}): implement change via single-session runner`);
+
+  let afterHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+  const implElapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+  if (!opts.json && !opts.quiet) {
+    log.ok(`[${slug}] Single-session impl completed in ${implElapsedSec}s (${afterHead.slice(0, 8)})`);
+  }
+
+  // Deterministic outer-loop test verification (runs once; goal mode gets up to 2 self-heal rounds).
+  const isGoalMode = opts.runnerMode === 'goal';
+  const maxTestHealRounds = isGoalMode ? 2 : 0;
+  let testRun = null;
+  if (!opts.skipTests) {
+    for (let attempt = 0; attempt <= maxTestHealRounds; attempt += 1) {
+      if (!opts.json && !opts.quiet) {
+        log.step(`[${slug}] Running deterministic trusted test suite${attempt > 0 ? ` (after heal ${attempt}/${maxTestHealRounds})` : ''}...`);
+      }
+      testRun = await runTrustedTestInWorktree({
+        repoRoot,
+        worktreePath: repoRoot,
+        baseRef,
+        taskId: attempt === 0 ? 'single-session' : `single-session-heal-${attempt}`,
+        runId,
+        signal,
+        requireClean: true,
+        ignorePrefixes: inPlaceIgnore,
+      });
+      if (testRun.report.passed) break;
+      if (attempt >= maxTestHealRounds || signal?.aborted) break;
+
+      const tail = `${testRun.stdout || ''}\n${testRun.stderr || ''}`.trim().slice(-2000);
+      if (!opts.json && !opts.quiet) {
+        log.warn(`[${slug}] Trusted test failed (exit ${testRun.exitCode}); invoking goal-mode repair ${attempt + 1}/${maxTestHealRounds}...`);
+      }
+      implOut = await invokeHarness({
+        harness: hCfg.harness,
+        role: 'impl',
+        model: hCfg.implModel,
+        prompt: [
+          `The deterministic trusted test suite failed (exit ${testRun.exitCode}) for change '${slug}'.`,
+          'Fix the root cause without weakening/deleting tests or editing locked files under openspec/.',
+          'Commit your fix cleanly.',
+          '',
+          'Failure output (tail):',
+          '```',
+          tail,
+          '```',
+        ].join('\n'),
+        cwd: repoRoot,
+        sessionId: implOut?.sessionId || null,
+        logPath: path.join(runDir, `single-session-heal-${attempt + 1}.log`),
+        signal,
+        adapterOverride,
+      });
+      restoreLockedSpecFiles(repoRoot, slug);
+      commitCleanImplementation(repoRoot, `fix(${slug}): repair single-session test failure (round ${attempt + 1})`);
+      afterHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+    }
+
+    if (!testRun?.report?.passed) {
+      const result = {
+        exitCode: 1,
+        runId,
+        slug,
+        status: 'test_failed',
+        beforeHead,
+        headSha: afterHead,
+        sessionId: implOut?.sessionId || null,
+        durationMs: Date.now() - startedAt,
+        testExitCode: testRun?.exitCode ?? 1,
+      };
+      if (opts.json) {
+        jsonOut(result);
+      } else {
+        log.error(`[${slug}] Trusted test failed (exit ${testRun?.exitCode ?? 1}) after single-session impl.`);
+        log.hint(`next: run \`asdlc go ${slug} --single-session\` to resume or inspect ${implLogPath}`);
+      }
+      return result;
+    }
+    if (!opts.json && !opts.quiet) {
+      log.ok(`[${slug}] Trusted test suite passed`);
+    }
+    markTasksComplete(repoRoot, slug, runId);
+    afterHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || afterHead).trim();
+  }
+
+  // Outer-loop independent review (Player != Referee preserved).
+  const currentBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+  const reviewRef = (!currentBranch || currentBranch === 'HEAD') ? afterHead : currentBranch;
+  if (!opts.json && !opts.quiet) {
+    log.step(`[${slug}] Running independent review via ${hCfg.reviewHarness} (${hCfg.reviewModel || 'default'})...`);
+  }
+  const reviewLoop = await runReviewFixLoop({
+    implHarness: hCfg.harness,
+    implModel: hCfg.implModel,
+    reviewHarness: hCfg.reviewHarness,
+    reviewModel: hCfg.reviewModel,
+    repoRoot,
+    slug,
+    runId,
+    integrationBranch: reviewRef,
+    baseRef,
+    signal,
+    inPlace: true,
+    implAdapterOverride: adapterOverride,
+    reviewAdapterOverride: adapterOverride,
+  });
+
+  const approved = reviewLoop?.review?.verdict === 'APPROVE';
+  const durationMs = Date.now() - startedAt;
+  const finalHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || afterHead).trim();
+  const evidencePath = path.join(sddChangeDir(repoRoot, slug), 'single-session.json');
+  const evidence = {
+    mode: 'single-session',
+    runId,
+    slug,
+    beforeHead,
+    headSha: finalHead,
+    testExitCode: testRun ? testRun.exitCode : null,
+    reportDigest: testRun?.report?.reportDigest || null,
+    commandHash: testRun?.commandHash || null,
+    review: reviewLoop?.review
+      ? {
+          verdict: reviewLoop.review.verdict,
+          headSha: reviewLoop.review.headSha || finalHead,
+          harness: reviewLoop.review.harness || hCfg.reviewHarness,
+          model: reviewLoop.review.model || hCfg.reviewModel || null,
+        }
+      : null,
+    reviewFixRounds: reviewLoop?.rounds || 0,
+    finishedAt: new Date().toISOString(),
+  };
+  if (approved) {
+    ensureDir(sddChangeDir(repoRoot, slug));
+    writeText(evidencePath, `${JSON.stringify(evidence, null, 2)}\n`);
+  }
+
+  const result = {
+    exitCode: approved ? 0 : 1,
+    runId,
+    slug,
+    status: approved ? 'completed' : 'review_not_approved',
+    beforeHead,
+    headSha: finalHead,
+    sessionId: implOut.sessionId,
+    durationMs,
+    evidencePath: approved ? evidencePath : null,
+    review: reviewLoop?.review || null,
+    reviewFixRounds: reviewLoop?.rounds || 0,
+  };
+
+  if (opts.json) {
+    jsonOut(result);
+  } else if (approved) {
+    log.ok(`[${slug}] Single-session completed in ${(durationMs / 1000).toFixed(1)}s · review: APPROVE (${result.headSha.slice(0, 8)})`);
+  } else {
+    log.warn(`[${slug}] Single-session finished with review verdict: ${reviewLoop?.review?.verdict || 'UNKNOWN'}`);
+    log.hint(`next: inspect logs under .sdd/changes/${slug}/runs/${runId}/`);
+  }
+  return result;
+}
