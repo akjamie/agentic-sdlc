@@ -1671,7 +1671,7 @@ export async function executeApply(changeId, opts = {}) {
       slug,
       baseRef,
       hCfg,
-      opts,
+      opts: { ...opts, runnerMode },
     });
     if (out.exitCode !== 0) return out.exitCode;
     const shouldAutoPr = opts.autoPr === true || (runnerMode === 'goal' && opts.autoPr !== false);

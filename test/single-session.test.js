@@ -116,6 +116,10 @@ test('runSingleSessionChange executes 1 impl session, 1 trusted test, and 1 inde
     assert.equal(ev.testExitCode, 0);
     assert.ok(ev.reportDigest && ev.commandHash);
     assert.equal(ev.review?.verdict, 'APPROVE');
+
+    const tasksAfter = fs.readFileSync(path.join(repoRoot, 'openspec', 'changes', 'demo-fast', 'tasks.md'), 'utf8');
+    assert.doesNotMatch(tasksAfter, /^\s*-\s*\[\s\]/m, 'all tasks.md checkboxes should be marked [x]');
+    assert.match(tasksAfter, /trusted test suite passed/i);
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
   }
