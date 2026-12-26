@@ -171,6 +171,31 @@ test('triagePullRequest: extracts Major and Advisory findings from APPROVE summa
   assert.doesNotMatch(triage.advisoryComments[0].body, /DEBT-#1/, 'pre-existing tech debt is not a PR fix target');
 });
 
+test('triagePullRequest: ignores structured asdlc:event self-acks without keyword filtering', () => {
+  const triage = triagePullRequest({
+    issueComments: [
+      {
+        id: 'IC_bot_ack',
+        author: { login: 'akjamie' },
+        body: '<!-- asdlc:event:fix-applied sha=397350e5 -->\nAddressed PR review findings (`IC_1`) in `397350e5` via goal-mode auto-fix loop (verified & pushed).',
+      },
+      {
+        id: 'IC_human',
+        author: { login: 'akjamie' },
+        body: 'Addressed PR review findings earlier, please also fix the null check.',
+      },
+      {
+        id: 'IC_human_quote',
+        author: { login: 'reviewer' },
+        body: '> <!-- asdlc:event:fix-applied sha=397350e5 -->\n> Addressed PR review findings\n\nPlease also fix the edge case.',
+      },
+    ],
+    reviewThreads: [],
+  });
+  assert.equal(triage.topComments.length, 2);
+  assert.deepEqual(triage.topComments.map((c) => c.id), ['IC_human', 'IC_human_quote']);
+});
+
 test('triagePullRequest: flags hasHumanFeedback even when reviewDecision is COMMENTED (never missed)', () => {
   const result = triagePullRequest({
     reviewDecision: 'COMMENTED',

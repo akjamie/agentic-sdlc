@@ -787,10 +787,23 @@ ${proposalText}
           if (stagedMeta && stagedMeta.trim()) {
             safeCommit(repoRoot, `chore(${slug}): record PR metadata`);
             if (remoteUrl) {
-              try {
-                execFileSync('git', ['push', 'origin', currentBranch], { cwd: repoRoot, stdio: 'ignore' });
-              } catch (pushErr) {
-                log.warn(`PR metadata commit is local but push failed: ${pushErr.message}`);
+              let pushedMeta = false;
+              let lastPushErr = null;
+              for (let attempt = 1; attempt <= 2; attempt += 1) {
+                try {
+                  execFileSync('git', ['push', 'origin', currentBranch], { cwd: repoRoot, stdio: 'ignore' });
+                  pushedMeta = true;
+                  break;
+                } catch (pushErr) {
+                  lastPushErr = pushErr;
+                  if (attempt === 1) {
+                    try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000); } catch { /* ignore */ }
+                  }
+                }
+              }
+              if (!pushedMeta) {
+                log.warn(`PR metadata commit is local but push failed: ${lastPushErr?.message || 'unknown error'}`);
+                log.hint(`next: run \`git push origin ${currentBranch}\` to sync PR metadata`);
               }
             }
           }

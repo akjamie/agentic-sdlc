@@ -1578,7 +1578,7 @@ export async function executeApply(changeId, opts = {}) {
           : '';
         forge.postComment({
           pr: prRef,
-          body: `Addressed PR review findings (${refs}) in \`${finalSha.slice(0, 8)}\` via goal-mode auto-fix loop (verified & pushed).${deferredNote}`,
+          body: `<!-- asdlc:event:fix-applied sha=${finalSha.slice(0, 8)} -->\nAddressed PR review findings (${refs}) in \`${finalSha.slice(0, 8)}\` via goal-mode auto-fix loop (verified & pushed).${deferredNote}`,
         });
       } catch (err) {
         log.warn(`[PR #${prRef}] Could not post summary comment: ${err.message}`);

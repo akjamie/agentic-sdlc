@@ -336,6 +336,8 @@ export function register(program) {
     .addOption(hidden('--dispute <reason>', 'mark thread as spec-conflict (forbids auto-resolve and attaches human arbitration label)'))
     .addOption(hidden('--harness <name>', 'harness adapter for auto-fix (default: opencode)'))
     .addOption(hidden('--model <model>', 'override harness model'))
+    .addOption(hidden('--review-harness <name>', 'override CLI harness for independent review'))
+    .addOption(hidden('--review-model <model>', 'override review model'))
     .addOption(hidden('--runner-mode <mode>', 'runner mode context for Implementation PR fix (guided | goal)'))
     .addOption(hidden('--quiet', 'suppress non-essential output'))
     .addOption(hidden('--agent', 'internal agent runtime marker'))
