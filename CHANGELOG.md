@@ -2,6 +2,21 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.8.0] - 2026-12-26 — Default Single-Session Runner (3–4x Faster Inner Loop)
+
+### Added
+- **Single-session change runner (`src/run/single-session.js`)**: executes all tasks for a change in **one continuous in-place harness session** with `buildScopeContextDigest`, `tasks.md`, locked specs, and Impact scope injected up front, eliminating per-task cold starts and repeated `read`/`grep` loops.
+- **Safety guards in single-session mode**:
+  - Feature-branch guard (`ensureSingleSessionBranch`): switches to `impl/<slug>` when starting on `main`/`master`/`v2`/detached/`targetBranch`.
+  - Locked-spec guard (`restoreLockedSpecFiles`): reverts accidental edits to `proposal.md`, `specs/**`, and `.openspec.yaml` before committing.
+  - Deterministic trusted test execution + up to 2 `goal`-mode repair rounds reusing the warm session ID.
+  - Deterministically checks off `tasks.md` before `runReviewFixLoop` so `tasks-complete`, `tdd-evidence`, and `review.headSha` align.
+  - Emits `.sdd/changes/<slug>/single-session.json` evidence verified by `asdlc verify` (`evidence-binding` and `review-credential`).
+- **`--strict-tdd` opt-in flag** on `asdlc apply`: runs the legacy task-by-task DAG runner (also selected automatically for L3, `--worktree`, `--no-in-place`, and `--concurrency > 1`).
+
+### Changed
+- **`asdlc apply` / `asdlc go` now default to single-session mode** for L0 / L1 / L2 serial in-place runs, with `--auto-pr` (and `goal`-mode auto-PR default) wired directly through `createPR`.
+
 ## [2.6.4] - 2026-12-21 — PR Fix Impact-Scope Guard & Transactional Rollback
 
 ### Fixed
