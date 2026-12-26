@@ -1,6 +1,6 @@
 import path from 'node:path';
-import { exists, readText, ensureDir, walkFiles } from '../lib/fs.js';
-import { changeDir, sddRunDir } from '../lib/paths.js';
+import { exists, readText, writeText, ensureDir, walkFiles } from '../lib/fs.js';
+import { changeDir, sddChangeDir, sddRunDir } from '../lib/paths.js';
 import { git } from '../lib/git.js';
 import { log } from '../lib/log.js';
 import { jsonOut } from '../lib/cliutil.js';
@@ -215,15 +215,43 @@ export async function runSingleSessionChange({
 
   const approved = reviewLoop?.review?.verdict === 'APPROVE';
   const durationMs = Date.now() - startedAt;
+  const finalHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || afterHead).trim();
+  const evidencePath = path.join(sddChangeDir(repoRoot, slug), 'single-session.json');
+  const evidence = {
+    mode: 'single-session',
+    runId,
+    slug,
+    beforeHead,
+    headSha: finalHead,
+    testExitCode: testRun ? testRun.exitCode : null,
+    reportDigest: testRun?.report?.reportDigest || null,
+    commandHash: testRun?.commandHash || null,
+    review: reviewLoop?.review
+      ? {
+          verdict: reviewLoop.review.verdict,
+          headSha: reviewLoop.review.headSha || finalHead,
+          harness: reviewLoop.review.harness || hCfg.reviewHarness,
+          model: reviewLoop.review.model || hCfg.reviewModel || null,
+        }
+      : null,
+    reviewFixRounds: reviewLoop?.rounds || 0,
+    finishedAt: new Date().toISOString(),
+  };
+  if (approved) {
+    ensureDir(sddChangeDir(repoRoot, slug));
+    writeText(evidencePath, `${JSON.stringify(evidence, null, 2)}\n`);
+  }
+
   const result = {
     exitCode: approved ? 0 : 1,
     runId,
     slug,
     status: approved ? 'completed' : 'review_not_approved',
     beforeHead,
-    headSha: (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || afterHead).trim(),
+    headSha: finalHead,
     sessionId: implOut.sessionId,
     durationMs,
+    evidencePath: approved ? evidencePath : null,
     review: reviewLoop?.review || null,
     reviewFixRounds: reviewLoop?.rounds || 0,
   };

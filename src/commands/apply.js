@@ -1641,8 +1641,24 @@ export async function executeApply(changeId, opts = {}) {
     return guardCode;
   }
 
-  if (opts.singleSession || process.env.ASDLC_SINGLE_SESSION === '1') {
-    const baseRef = opts.targetBranch ?? opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
+  const baseRef = opts.targetBranch ?? opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
+  const runnerMode = resolveRunnerMode({ cliMode: opts.runnerMode, repoRoot, baseRef });
+  const levelInfo = readEffectiveLevel(repoRoot, slug, { baseRef });
+  const isHighRiskL3 = levelInfo?.effectiveLevel === 'L3';
+  const forceTaskByTask = Boolean(
+    opts.strictTdd
+    || opts.worktree
+    || opts.inPlace === false
+    || (opts.concurrency ?? 1) > 1
+    || isHighRiskL3
+  );
+  const useSingleSession = Boolean(
+    opts.singleSession
+    || process.env.ASDLC_SINGLE_SESSION === '1'
+    || (!forceTaskByTask && opts.singleSession !== false)
+  );
+
+  if (useSingleSession) {
     const hCfg = resolveHarnessConfig({
       repoRoot,
       cliHarness: opts.harness,
@@ -1657,7 +1673,23 @@ export async function executeApply(changeId, opts = {}) {
       hCfg,
       opts,
     });
-    return out.exitCode;
+    if (out.exitCode !== 0) return out.exitCode;
+    const shouldAutoPr = opts.autoPr === true || (runnerMode === 'goal' && opts.autoPr !== false);
+    if (shouldAutoPr && !opts.dryRun) {
+      const cleanTarget = String(baseRef || 'main').replace(/^origin\//, '');
+      const prResult = await createPR(slug, cleanTarget, {
+        mode: opts.mode,
+        org: opts.org,
+        repoRoot,
+        runnerMode,
+        verbose: Boolean(opts.verbose),
+        quiet: Boolean(opts.quiet),
+      });
+      if (prResult?.url && !opts.json && !opts.quiet) {
+        log.ok(`Implementation PR created: ${prResult.url}`);
+      }
+    }
+    return 0;
   }
 
   const dagPrep = ensureTasksYamlForApply(repoRoot, slug, { requireV2: explicitV2 });
@@ -1698,7 +1730,8 @@ export function register(program) {
     .option('--in-place', 'execute serial tasks directly in the main workspace root (default when concurrency=1)')
     .option('--no-in-place', 'disable in-place execution and use an isolated git worktree')
     .option('--worktree', 'run in an isolated git worktree under .asdlc/worktrees (implied when concurrency > 1)')
-    .option('--single-session', 'run all tasks continuously in one harness session, followed by one trusted test run and independent review')
+    .option('--single-session', 'run all tasks continuously in one harness session (default for L0/L1/L2 serial runs)')
+    .option('--strict-tdd', 'use legacy task-by-task DAG runner with per-task red/green replay (default for L3)')
     .option('--from-pr <pr>', 'triage review comments from a GitHub PR number or #N')
     .option('--resolve-thread <threadId>', 'reply and resolve a PR review thread (or escalate via --dispute)')
     .option('--commit <sha>', 'commit SHA to cite when resolving a review thread')

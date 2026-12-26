@@ -109,6 +109,13 @@ test('runSingleSessionChange executes 1 impl session, 1 trusted test, and 1 inde
 
     const calls = fs.readFileSync(callLogPath, 'utf8').trim().split(/\r?\n/);
     assert.deepEqual(calls, ['impl', 'review'], 'expected exactly 1 impl call and 1 review call');
+    assert.ok(out.evidencePath && fs.existsSync(out.evidencePath), 'expected single-session.json evidence');
+    const ev = JSON.parse(fs.readFileSync(out.evidencePath, 'utf8'));
+    assert.equal(ev.mode, 'single-session');
+    assert.equal(ev.headSha, out.headSha);
+    assert.equal(ev.testExitCode, 0);
+    assert.ok(ev.reportDigest && ev.commandHash);
+    assert.equal(ev.review?.verdict, 'APPROVE');
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
   }

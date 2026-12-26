@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { exists, readText, writeText, walkFiles } from '../lib/fs.js';
 import { readYaml, parseYaml } from '../lib/yaml.js';
-import { openspecDir, changeDir, resolveTasksYamlPath } from '../lib/paths.js';
+import { openspecDir, changeDir, sddChangeDir, resolveTasksYamlPath } from '../lib/paths.js';
 import { loadLedger, deriveState, reconcileWithGit, ledgerPath } from '../run/ledger.js';
 import { parseTasksYaml } from '../run/tasks-schema.js';
 import { requireRepo, toChangeSlug, readLintConfig, jsonOut } from '../lib/cliutil.js';
@@ -816,6 +816,29 @@ export function runVerify(changeId, opts = {}) {
       }
     } catch (err) {
       add('evidence-binding', 'fail', `ledger verification failed: ${err.message}`);
+    }
+  } else {
+    const ssPath = path.join(sddChangeDir(repoRoot, slug), 'single-session.json');
+    if (exists(ssPath)) {
+      try {
+        const ss = JSON.parse(readText(ssPath));
+        const headCommit = (git(['rev-parse', head], repoRoot, { allowFail: true }) || '').trim();
+        const matchesHead = Boolean(ss?.headSha && headCommit && ss.headSha === headCommit);
+        const testOk = ss?.testExitCode === 0 && Boolean(ss?.reportDigest) && Boolean(ss?.commandHash);
+        const reviewOk = ss?.review?.verdict === 'APPROVE';
+        if (matchesHead && testOk && reviewOk) {
+          add('evidence-binding', 'pass', `single-session verified (${ss.runId} · test digest + APPROVE @ ${ss.headSha.slice(0, 8)})`);
+          sddState = { review: ss.review, run: { integrationBranch: head } };
+        } else if (!matchesHead) {
+          add('evidence-binding', 'fail', `single-session evidence is stale (recorded ${String(ss?.headSha || '').slice(0, 8)}, current ${headCommit.slice(0, 8)})`);
+        } else if (!testOk) {
+          add('evidence-binding', 'fail', 'single-session evidence missing passing test digest');
+        } else {
+          add('evidence-binding', 'fail', `single-session review verdict is ${ss?.review?.verdict || 'missing'}`);
+        }
+      } catch (err) {
+        add('evidence-binding', 'fail', `invalid single-session.json: ${err.message}`);
+      }
     }
   }
 
