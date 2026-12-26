@@ -24,6 +24,7 @@ import { repairChangeState } from '../lib/contracts.js';
 import { loadLedger, deriveState, appendEvent } from '../run/ledger.js';
 import { computePlanDrift, renderPlanDriftSummary } from '../run/plan-evolution.js';
 import { generateTasksYamlFromSpecs } from '../run/planner.js';
+import { runSingleSessionChange } from '../run/single-session.js';
 import { assess, loadLatestAssessment } from '../assess/index.js';
 import {
   triagePullRequest,
@@ -1640,6 +1641,25 @@ export async function executeApply(changeId, opts = {}) {
     return guardCode;
   }
 
+  if (opts.singleSession || process.env.ASDLC_SINGLE_SESSION === '1') {
+    const baseRef = opts.targetBranch ?? opts.protectedBranch ?? resolveDefaultBranch(repoRoot);
+    const hCfg = resolveHarnessConfig({
+      repoRoot,
+      cliHarness: opts.harness,
+      cliReviewHarness: opts.reviewHarness || opts.harness,
+      cliModel: opts.model,
+      cliReviewModel: opts.reviewModel,
+    });
+    const out = await runSingleSessionChange({
+      repoRoot,
+      slug,
+      baseRef,
+      hCfg,
+      opts,
+    });
+    return out.exitCode;
+  }
+
   const dagPrep = ensureTasksYamlForApply(repoRoot, slug, { requireV2: explicitV2 });
   if (!dagPrep.ready || !dagPrep.path) {
     fail(`Cannot start V2 DAG runner for '${slug}': ${dagPrep.reason || 'tasks.yaml unavailable'}`, {
@@ -1678,6 +1698,7 @@ export function register(program) {
     .option('--in-place', 'execute serial tasks directly in the main workspace root (default when concurrency=1)')
     .option('--no-in-place', 'disable in-place execution and use an isolated git worktree')
     .option('--worktree', 'run in an isolated git worktree under .asdlc/worktrees (implied when concurrency > 1)')
+    .option('--single-session', 'run all tasks continuously in one harness session, followed by one trusted test run and independent review')
     .option('--from-pr <pr>', 'triage review comments from a GitHub PR number or #N')
     .option('--resolve-thread <threadId>', 'reply and resolve a PR review thread (or escalate via --dispute)')
     .option('--commit <sha>', 'commit SHA to cite when resolving a review thread')
