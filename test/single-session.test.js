@@ -120,6 +120,33 @@ test('runSingleSessionChange executes 1 impl session, 1 trusted test, and 1 inde
     const tasksAfter = fs.readFileSync(path.join(repoRoot, 'openspec', 'changes', 'demo-fast', 'tasks.md'), 'utf8');
     assert.doesNotMatch(tasksAfter, /^\s*-\s*\[\s\]/m, 'all tasks.md checkboxes should be marked [x]');
     assert.match(tasksAfter, /trusted test suite passed/i);
+
+    // Regression: runReviewFixLoop writes runner-events.jsonl; verify must still validate single-session.json when tasks.yaml is absent.
+    const sddDir = path.join(repoRoot, '.sdd', 'changes', 'demo-fast');
+    fs.writeFileSync(path.join(sddDir, 'runner-events.jsonl'), `${JSON.stringify({ type: 'review_finished', verdict: 'APPROVE', ts: new Date().toISOString() })}\n`, 'utf8');
+    assert.equal(fs.existsSync(path.join(sddDir, 'tasks.yaml')), false);
+    const binPath = path.resolve(process.cwd(), 'bin', 'asdlc.js');
+    let stdout = '';
+    try {
+      stdout = execFileSync(process.execPath, [
+        binPath, 'verify', 'demo-fast',
+        '--repo-root', repoRoot,
+        '--base', 'main',
+        '--head', 'HEAD',
+        '--protected-branch', 'main',
+        '--skip-openspec',
+        '--skip-external',
+        '--json',
+      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      stdout = err.stdout?.toString?.() ?? '';
+    }
+    const report = JSON.parse(stdout);
+    const eb = report.results.find((r) => r.name === 'evidence-binding');
+    const rc = report.results.find((r) => r.name === 'review-credential');
+    assert.equal(eb?.status, 'pass', `expected evidence-binding pass, got ${JSON.stringify(eb)}`);
+    assert.match(eb?.detail || '', /single-session verified/i);
+    assert.equal(rc?.status, 'pass', `expected review-credential pass, got ${JSON.stringify(rc)}`);
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
   }

@@ -783,63 +783,76 @@ export function runVerify(changeId, opts = {}) {
 
   let sddState = null;
   const sddLedgerFile = ledgerPath(repoRoot, slug);
-  if (exists(sddLedgerFile)) {
+  const tYamlPath = resolveTasksYamlPath(repoRoot, slug);
+  const ssPath = path.join(sddChangeDir(repoRoot, slug), 'single-session.json');
+  if (exists(sddLedgerFile) && exists(tYamlPath)) {
     try {
       const events = loadLedger(repoRoot, slug);
-      const tYamlPath = resolveTasksYamlPath(repoRoot, slug);
-      if (!exists(tYamlPath)) {
-        add('evidence-binding', 'fail', 'runner-events.jsonl exists but tasks.yaml is missing');
+      const parsedYaml = parseTasksYaml(readText(tYamlPath));
+      const tDoc = parsedYaml.ok ? parsedYaml.doc : null;
+      if (!tDoc) {
+        add('evidence-binding', 'fail', `invalid tasks.yaml: ${parsedYaml.errors.join('; ')}`);
       } else {
-        const parsedYaml = parseTasksYaml(readText(tYamlPath));
-        const tDoc = parsedYaml.ok ? parsedYaml.doc : null;
-        if (!tDoc) {
-          add('evidence-binding', 'fail', `invalid tasks.yaml: ${parsedYaml.errors.join('; ')}`);
+        sddState = deriveState(events, tDoc);
+        const rec = reconcileWithGit(sddState, repoRoot);
+        const tasksList = Object.values(sddState.tasks);
+        const notDone = tasksList.filter((t) => t.status !== 'done' && t.status !== 'skipped');
+        const missingDigests = tasksList.filter((t) => t.status === 'done' && (!t.greenCommit || !t.reportDigest || !t.testCmdHash));
+        const tasksMdMismatch = exists(tasksPath) && countUncheckedTasks(readText(tasksPath)) > 0 && notDone.length === 0;
+        if (rec.downgraded.length > 0) {
+          add('evidence-binding', 'fail', `ledger/Git mismatch: missing commit(s) for ${rec.downgraded.join(', ')}`);
+        } else if (notDone.length > 0) {
+          add('evidence-binding', 'fail', `${notDone.length} DAG task(s) not done in .sdd/ ledger`);
+        } else if (missingDigests.length > 0) {
+          add('evidence-binding', 'fail', `missing greenCommit/reportDigest/testCmdHash for ${missingDigests.map((t) => t.id).join(', ')}`);
+        } else if (tasksMdMismatch) {
+          add('evidence-binding', 'fail', 'tasks.md has unchecked tasks out of sync with .sdd/ ledger');
         } else {
-          sddState = deriveState(events, tDoc);
-          const rec = reconcileWithGit(sddState, repoRoot);
-          const tasksList = Object.values(sddState.tasks);
-          const notDone = tasksList.filter((t) => t.status !== 'done' && t.status !== 'skipped');
-          const missingDigests = tasksList.filter((t) => t.status === 'done' && (!t.greenCommit || !t.reportDigest || !t.testCmdHash));
-          const tasksMdMismatch = exists(tasksPath) && countUncheckedTasks(readText(tasksPath)) > 0 && notDone.length === 0;
-          if (rec.downgraded.length > 0) {
-            add('evidence-binding', 'fail', `ledger/Git mismatch: missing commit(s) for ${rec.downgraded.join(', ')}`);
-          } else if (notDone.length > 0) {
-            add('evidence-binding', 'fail', `${notDone.length} DAG task(s) not done in .sdd/ ledger`);
-          } else if (missingDigests.length > 0) {
-            add('evidence-binding', 'fail', `missing greenCommit/reportDigest/testCmdHash for ${missingDigests.map((t) => t.id).join(', ')}`);
-          } else if (tasksMdMismatch) {
-            add('evidence-binding', 'fail', 'tasks.md has unchecked tasks out of sync with .sdd/ ledger');
-          } else {
-            add('evidence-binding', 'pass', `${tasksList.length} DAG task(s) verified with Git + report digests`);
-          }
+          add('evidence-binding', 'pass', `${tasksList.length} DAG task(s) verified with Git + report digests`);
         }
       }
     } catch (err) {
       add('evidence-binding', 'fail', `ledger verification failed: ${err.message}`);
     }
-  } else {
-    const ssPath = path.join(sddChangeDir(repoRoot, slug), 'single-session.json');
-    if (exists(ssPath)) {
-      try {
-        const ss = JSON.parse(readText(ssPath));
-        const headCommit = (git(['rev-parse', head], repoRoot, { allowFail: true }) || '').trim();
-        const matchesHead = Boolean(ss?.headSha && headCommit && ss.headSha === headCommit);
-        const testOk = ss?.testExitCode === 0 && Boolean(ss?.reportDigest) && Boolean(ss?.commandHash);
-        const reviewOk = ss?.review?.verdict === 'APPROVE';
-        if (matchesHead && testOk && reviewOk) {
-          add('evidence-binding', 'pass', `single-session verified (${ss.runId} · test digest + APPROVE @ ${ss.headSha.slice(0, 8)})`);
-          sddState = { review: ss.review, run: { integrationBranch: head } };
-        } else if (!matchesHead) {
-          add('evidence-binding', 'fail', `single-session evidence is stale (recorded ${String(ss?.headSha || '').slice(0, 8)}, current ${headCommit.slice(0, 8)})`);
-        } else if (!testOk) {
-          add('evidence-binding', 'fail', 'single-session evidence missing passing test digest');
-        } else {
-          add('evidence-binding', 'fail', `single-session review verdict is ${ss?.review?.verdict || 'missing'}`);
+  } else if (exists(ssPath)) {
+    try {
+      const ss = JSON.parse(readText(ssPath));
+      const headCommit = (git(['rev-parse', head], repoRoot, { allowFail: true }) || '').trim();
+      let matchesHead = Boolean(ss?.headSha && headCommit && ss.headSha === headCommit);
+      let metadataOnlySuffix = false;
+      if (!matchesHead && ss?.headSha && headCommit) {
+        const ancestorOk = git(['merge-base', '--is-ancestor', ss.headSha, headCommit], repoRoot, { allowFail: true }) !== null;
+        if (ancestorOk) {
+          const between = (git(['diff', '--name-only', `${ss.headSha}..${headCommit}`], repoRoot, { allowFail: true }) || '')
+            .split(/\r?\n/)
+            .map((p) => p.trim().replace(/\\/g, '/'))
+            .filter(Boolean);
+          const sddPrefix = `.sdd/changes/${slug}/`;
+          const metaPrefix = `openspec/changes/${slug}/.openspec.yaml`;
+          if (between.length > 0 && between.every((p) => p.startsWith(sddPrefix) || p === metaPrefix)) {
+            matchesHead = true;
+            metadataOnlySuffix = true;
+          }
         }
-      } catch (err) {
-        add('evidence-binding', 'fail', `invalid single-session.json: ${err.message}`);
       }
+      const testOk = ss?.testExitCode === 0 && Boolean(ss?.reportDigest) && Boolean(ss?.commandHash);
+      const reviewOk = ss?.review?.verdict === 'APPROVE';
+      if (matchesHead && testOk && reviewOk) {
+        const suffixNote = metadataOnlySuffix ? ' (+ metadata-only commit)' : '';
+        add('evidence-binding', 'pass', `single-session verified (${ss.runId} · test digest + APPROVE @ ${ss.headSha.slice(0, 8)}${suffixNote})`);
+        sddState = { review: ss.review, run: { integrationBranch: metadataOnlySuffix ? ss.headSha : head } };
+      } else if (!matchesHead) {
+        add('evidence-binding', 'fail', `single-session evidence is stale (recorded ${String(ss?.headSha || '').slice(0, 8)}, current ${headCommit.slice(0, 8)})`);
+      } else if (!testOk) {
+        add('evidence-binding', 'fail', 'single-session evidence missing passing test digest');
+      } else {
+        add('evidence-binding', 'fail', `single-session review verdict is ${ss?.review?.verdict || 'missing'}`);
+      }
+    } catch (err) {
+      add('evidence-binding', 'fail', `invalid single-session.json: ${err.message}`);
     }
+  } else if (exists(sddLedgerFile)) {
+    add('evidence-binding', 'fail', 'runner-events.jsonl exists but tasks.yaml is missing');
   }
 
   const { rules } = readLintConfig(repoRoot);
