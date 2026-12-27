@@ -19,7 +19,7 @@ const PROTECTED_BRANCH_NAMES = new Set(['main', 'master', 'v2', 'HEAD']);
 function ensureSingleSessionBranch(repoRoot, slug, baseRef) {
   const cur = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
   const cleanTarget = String(baseRef || 'main').replace(/^origin\//, '');
-  if (cur && !PROTECTED_BRANCH_NAMES.has(cur) && cur !== cleanTarget) {
+  if (cur && !PROTECTED_BRANCH_NAMES.has(cur) && cur !== cleanTarget && !cur.startsWith('spec/')) {
     return cur;
   }
   const target = `impl/${slug}`;

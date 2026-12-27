@@ -72,17 +72,122 @@ function compactChangeFallback(repoRoot, slug) {
 }
 
 /**
+ * Check whether every staged path belongs to the safe archive allowlist
+ * (`openspec/` or `AGENTS.md`). Prevents accidental code edits from being
+ * auto-merged by an archive PR.
+ */
+export function isArchiveAllowlistOnly(paths = []) {
+  return paths.length > 0 && paths.every((raw) => {
+    const p = String(raw || '').trim().replace(/\\/g, '/');
+    return p === 'AGENTS.md' || p.startsWith('openspec/');
+  });
+}
+
+function stripOriginPrefix(ref) {
+  return String(ref || '').trim().replace(/^refs\/heads\//, '').replace(/^origin\//, '');
+}
+
+/**
+ * Resolve the archive target branch for a change:
+ * explicit `opts.targetBranch` -> `.openspec.yaml` `targetBranch` -> repo default branch.
+ */
+export function resolveArchiveTargetBranch(repoRoot, slug, explicitTarget = null) {
+  if (explicitTarget) return explicitTarget;
+  if (slug) {
+    const meta = readActiveChangeMeta(repoRoot, slug);
+    if (meta?.targetBranch) return meta.targetBranch;
+  }
+  return resolveDefaultBranch(repoRoot);
+}
+
+/**
+ * Create an isolated `chore/archive-<slug>` branch from `baseRef`, commit
+ * allowlisted archive files, push, open a PR targeting `baseBranch`, and
+ * always auto-merge (for any risk level L0-L3) using `--match-head-commit`.
+ */
+export function publishArchivePr(repoRoot, slugs, {
+  baseBranch,
+  commitSha,
+  archiveBranch,
+  origBranch = null,
+  ghRunner = null,
+} = {}) {
+  const cleanBase = stripOriginPrefix(baseBranch);
+  const list = (Array.isArray(slugs) ? slugs : [slugs]).filter(Boolean);
+  const runGh = ghRunner || ((args) => execFileSync('gh', args, {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    timeout: 60000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }));
+
+  const pushed = git(['push', '-u', 'origin', archiveBranch], repoRoot, { allowFail: true });
+  if (pushed === null) {
+    return { ok: false, stage: 'push', branch: archiveBranch, baseBranch: cleanBase, commitSha, merged: false, prUrl: null };
+  }
+
+  const title = list.length === 1
+    ? `chore(archive): archive ${list[0]}`
+    : `chore(archive): archive merged changes (${list.join(', ')})`;
+  const body = [
+    `Archives completed change(s) into \`openspec/changes/archive/\` and syncs living specs under \`openspec/specs/\`.`,
+    '',
+    `- **Changes**: ${list.map((s) => `\`${s}\``).join(', ')}`,
+    `- **Target branch**: \`${cleanBase}\``,
+    `- **Head commit**: \`${commitSha}\``,
+    `- **Policy**: Pure \`openspec/\` / \`AGENTS.md\` archive PR — auto-merge enabled for all risk levels.`,
+  ].join('\n');
+
+  let prUrl = null;
+  try {
+    prUrl = String(runGh(['pr', 'create', '--base', cleanBase, '--head', archiveBranch, '--title', title, '--body', body]) || '').trim();
+  } catch (err) {
+    return { ok: false, stage: 'pr-create', branch: archiveBranch, baseBranch: cleanBase, commitSha, merged: false, prUrl: null, error: err.message };
+  }
+
+  const prRef = prUrl || archiveBranch;
+  let merged = false;
+  let autoQueued = false;
+  try {
+    runGh(['pr', 'merge', prRef, '--squash', '--delete-branch', '--match-head-commit', commitSha]);
+    merged = true;
+  } catch {
+    try {
+      runGh(['pr', 'merge', prRef, '--auto', '--squash', '--delete-branch', '--match-head-commit', commitSha]);
+      autoQueued = true;
+    } catch (err) {
+      return { ok: true, stage: 'merge-pending', branch: archiveBranch, baseBranch: cleanBase, commitSha, merged: false, autoQueued: false, prUrl, error: err.message };
+    }
+  }
+
+  if (merged) {
+    git(['fetch', 'origin', cleanBase], repoRoot, { allowFail: true });
+    if (origBranch && origBranch === cleanBase) {
+      git(['checkout', cleanBase], repoRoot, { allowFail: true });
+      git(['pull', '--ff-only', 'origin', cleanBase], repoRoot, { allowFail: true });
+    }
+  }
+
+  return { ok: true, stage: merged ? 'merged' : 'auto-queued', branch: archiveBranch, baseBranch: cleanBase, commitSha, merged, autoQueued, prUrl };
+}
+
+/**
  * Stage and commit archive compaction output. Archive output must not remain as
  * uncommitted working-tree debt.
  */
-export function commitArchiveChanges(repoRoot, slugs = [], { message = null } = {}) {
+export function commitArchiveChanges(repoRoot, slugs = [], { message = null, allowOnlyAllowlist = false } = {}) {
   const list = (Array.isArray(slugs) ? slugs : [slugs]).filter(Boolean);
   if (list.length === 0) return null;
   const paths = ['openspec/changes', 'openspec/specs'];
   if (exists(path.join(repoRoot, 'AGENTS.md'))) paths.push('AGENTS.md');
   git(['add', '-A', '--', ...paths], repoRoot, { allowFail: true });
-  const staged = (git(['diff', '--cached', '--name-only'], repoRoot, { allowFail: true }) ?? '').trim();
-  if (!staged) return null;
+  const stagedRaw = (git(['diff', '--cached', '--name-only'], repoRoot, { allowFail: true }) ?? '').trim();
+  if (!stagedRaw) return null;
+  const stagedFiles = stagedRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  if (allowOnlyAllowlist && !isArchiveAllowlistOnly(stagedFiles)) {
+    git(['reset', 'HEAD', '--', ...stagedFiles], repoRoot, { allowFail: true });
+    throw new Error(`Archive allowlist violation: unexpected staged path(s): ${stagedFiles.join(', ')}`);
+  }
   const msg = message || (list.length === 1
     ? `chore(asdlc): archive ${list[0]}`
     : `chore(asdlc): archive merged changes (${list.join(', ')})`);
@@ -354,8 +459,55 @@ export function archiveChange(changeId, opts = {}) {
   }
 
   if (opts.commit !== false) {
-    const commit = commitArchiveChanges(repoRoot, [slug], { message: `chore(asdlc): archive ${slug}` });
-    if (commit) log.ok(`committed archive for ${slug} at ${commit.slice(0, 7)}`);
+    const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+    const usePr = opts.archivePr !== false && Boolean(remoteUrl);
+    const resolvedTarget = resolveArchiveTargetBranch(repoRoot, slug, opts.targetBranch ?? null);
+    const baseBranch = stripOriginPrefix(resolvedTarget);
+    const origBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+    const archiveBranch = `chore/archive-${slug}`;
+
+    let branched = false;
+    if (usePr && origBranch && origBranch !== archiveBranch) {
+      const startRef = git(['rev-parse', '--verify', `origin/${baseBranch}`], repoRoot, { allowFail: true })
+        ? `origin/${baseBranch}`
+        : baseBranch;
+      const co = git(['checkout', '-B', archiveBranch, startRef], repoRoot, { allowFail: true });
+      branched = co !== null;
+      if (!branched) {
+        log.warn(`could not switch to '${archiveBranch}' from '${startRef}'; committing archive locally`);
+      }
+    }
+
+    const commit = commitArchiveChanges(repoRoot, [slug], {
+      message: `chore(asdlc): archive ${slug}`,
+      allowOnlyAllowlist: branched,
+    });
+    if (commit) {
+      log.ok(`committed archive for ${slug} at ${commit.slice(0, 7)}`);
+      if (branched) {
+        const prRes = publishArchivePr(repoRoot, [slug], {
+          baseBranch,
+          commitSha: commit,
+          archiveBranch,
+          origBranch,
+          ghRunner: opts.ghRunner,
+        });
+        if (prRes.merged) {
+          log.ok(`archive PR merged into '${baseBranch}': ${prRes.prUrl}`);
+        } else if (prRes.autoQueued) {
+          log.ok(`archive PR opened with auto-merge enabled -> '${baseBranch}': ${prRes.prUrl}`);
+        } else if (prRes.prUrl) {
+          log.warn(`archive PR opened but auto-merge did not complete: ${prRes.prUrl}`);
+          log.hint(`next: gh pr merge ${prRes.prUrl} --squash --delete-branch`);
+        } else {
+          log.warn(`archive branch '${archiveBranch}' created locally (PR step '${prRes.stage}' failed)`);
+          log.hint(`next: git push -u origin ${archiveBranch} && gh pr create --base ${baseBranch} --head ${archiveBranch}`);
+        }
+        if (!prRes.merged && origBranch && origBranch !== 'HEAD' && origBranch !== archiveBranch) {
+          git(['checkout', origBranch], repoRoot, { allowFail: true });
+        }
+      }
+    }
   }
 
   // Refresh derived AST knowledge graph cache AFTER the archive commit so
@@ -426,8 +578,49 @@ export function archiveMergedChanges(opts = {}) {
   }
 
   if (opts.commit !== false) {
-    const commit = commitArchiveChanges(repoRoot, mergedSlugs);
-    if (commit) log.ok(`committed archive changes at ${commit.slice(0, 7)}`);
+    const remoteUrl = git(['remote', 'get-url', 'origin'], repoRoot, { allowFail: true });
+    const usePr = opts.archivePr !== false && Boolean(remoteUrl);
+    const baseBranch = stripOriginPrefix(targetRef);
+    const origBranch = (git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+    const archiveBranch = mergedSlugs.length === 1
+      ? `chore/archive-${mergedSlugs[0]}`
+      : `chore/archive-batch-${Date.now().toString(36)}`;
+
+    let branched = false;
+    if (usePr && origBranch && origBranch !== archiveBranch) {
+      const startRef = git(['rev-parse', '--verify', `origin/${baseBranch}`], repoRoot, { allowFail: true })
+        ? `origin/${baseBranch}`
+        : baseBranch;
+      const co = git(['checkout', '-B', archiveBranch, startRef], repoRoot, { allowFail: true });
+      branched = co !== null;
+    }
+
+    const commit = commitArchiveChanges(repoRoot, mergedSlugs, { allowOnlyAllowlist: branched });
+    if (commit) {
+      log.ok(`committed archive changes at ${commit.slice(0, 7)}`);
+      if (branched) {
+        const prRes = publishArchivePr(repoRoot, mergedSlugs, {
+          baseBranch,
+          commitSha: commit,
+          archiveBranch,
+          origBranch,
+          ghRunner: opts.ghRunner,
+        });
+        if (prRes.merged) {
+          log.ok(`archive PR merged into '${baseBranch}': ${prRes.prUrl}`);
+        } else if (prRes.autoQueued) {
+          log.ok(`archive PR opened with auto-merge enabled -> '${baseBranch}': ${prRes.prUrl}`);
+        } else if (prRes.prUrl) {
+          log.warn(`archive PR opened but auto-merge did not complete: ${prRes.prUrl}`);
+          log.hint(`next: gh pr merge ${prRes.prUrl} --squash --delete-branch`);
+        } else {
+          log.warn(`archive branch '${archiveBranch}' created locally (PR step '${prRes.stage}' failed)`);
+        }
+        if (!prRes.merged && origBranch && origBranch !== 'HEAD' && origBranch !== archiveBranch) {
+          git(['checkout', origBranch], repoRoot, { allowFail: true });
+        }
+      }
+    }
   }
 
   if (opts.graph !== false) {
@@ -454,6 +647,7 @@ export function register(program) {
     .option('--no-agents', 'skip updating AGENTS.md (default for non-constitutional changes)')
     .option('--no-graph', 'skip rebuilding knowledge graph')
     .option('--no-commit', 'leave archive output uncommitted (debug only)')
+    .option('--no-archive-pr', 'commit archive locally instead of opening an auto-merge archive PR')
     .option('--no-openspec', 'use native compaction without invoking openspec archive')
     .action((changeId, opts) => {
       if (opts.merged) {
@@ -465,13 +659,13 @@ export function register(program) {
       }
       const repoRoot = requireRepo(opts);
       const slug = toChangeSlug(changeId);
-      const targetRef = opts.targetBranch ?? resolveDefaultBranch(repoRoot);
+      const targetRef = resolveArchiveTargetBranch(repoRoot, slug, opts.targetBranch ?? null);
       if (!isChangeMergedAndComplete(repoRoot, slug, targetRef)) {
         fail(`cannot archive '${slug}': not merged and complete on '${targetRef}'`, {
           code: 'ARCHIVE_NOT_MERGED',
           hint: `Merge the change into '${targetRef}' first; open or unmerged changes must stay active.`,
         });
       }
-      process.exitCode = archiveChange(changeId, opts);
+      process.exitCode = archiveChange(changeId, { ...opts, targetBranch: targetRef });
     });
 }

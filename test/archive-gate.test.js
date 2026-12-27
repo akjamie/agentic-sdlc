@@ -9,6 +9,9 @@ import {
   findMergedUnarchivedChanges,
   findReviewReadyChanges,
   formatReviewReadyReminders,
+  isArchiveAllowlistOnly,
+  publishArchivePr,
+  resolveArchiveTargetBranch,
 } from '../src/commands/archive.js';
 import { newChange } from '../src/commands/new.js';
 
@@ -166,5 +169,75 @@ test('new preflight: unmerged ready-for-review PR prints reminder only and does 
     assert.ok(fs.existsSync(path.join(repo, 'openspec', 'changes', slug)));
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('archive allowlist only permits openspec/ and AGENTS.md', () => {
+  assert.equal(isArchiveAllowlistOnly(['openspec/specs/demo/spec.md', 'openspec/changes/archive/x/proposal.md']), true);
+  assert.equal(isArchiveAllowlistOnly(['AGENTS.md']), true);
+  assert.equal(isArchiveAllowlistOnly(['openspec/specs/demo/spec.md', 'src/index.js']), false);
+  assert.equal(isArchiveAllowlistOnly(['package.json']), false);
+  assert.equal(isArchiveAllowlistOnly([]), false);
+});
+
+test('resolveArchiveTargetBranch prefers explicit target, then .openspec.yaml targetBranch, then default branch', () => {
+  const repo = makeRepo('asdlc-archive-target-');
+  try {
+    const cdir = addChange(repo, 'branch-change', { checked: true });
+    fs.appendFileSync(path.join(cdir, '.openspec.yaml'), 'targetBranch: "release/2.x"\n');
+    assert.equal(resolveArchiveTargetBranch(repo, 'branch-change', 'hotfix/1'), 'hotfix/1');
+    assert.equal(resolveArchiveTargetBranch(repo, 'branch-change', null), 'release/2.x');
+    const cdir2 = addChange(repo, 'default-change', { checked: true });
+    assert.ok(fs.existsSync(cdir2));
+    assert.equal(resolveArchiveTargetBranch(repo, 'default-change', null), 'main');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('publishArchivePr pushes isolated branch, targets original targetBranch, and always auto-merges with head-commit lock', () => {
+  const repo = makeRepo('asdlc-archive-pr-');
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-archive-bare-'));
+  try {
+    git(['init', '--bare', '-q'], bare);
+    git(['remote', 'add', 'origin', bare], repo);
+    git(['push', '-u', 'origin', 'main'], repo);
+    git(['checkout', '-b', 'release/2.x'], repo);
+    git(['push', '-u', 'origin', 'release/2.x'], repo);
+
+    git(['checkout', '-b', 'chore/archive-demo-feat', 'origin/release/2.x'], repo);
+    fs.mkdirSync(path.join(repo, 'openspec', 'specs', 'demo'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'openspec', 'specs', 'demo', 'spec.md'), '# Archived\n');
+    git(['add', 'openspec'], repo);
+    git(['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'chore(asdlc): archive demo-feat'], repo);
+    const sha = git(['rev-parse', 'HEAD'], repo);
+
+    const ghCalls = [];
+    const res = publishArchivePr(repo, ['demo-feat'], {
+      baseBranch: 'origin/release/2.x',
+      commitSha: sha,
+      archiveBranch: 'chore/archive-demo-feat',
+      origBranch: 'release/2.x',
+      ghRunner: (args) => {
+        ghCalls.push(args);
+        if (args[0] === 'pr' && args[1] === 'create') return 'https://github.com/acme/demo/pull/99\n';
+        if (args[0] === 'pr' && args[1] === 'merge' && !args.includes('--auto')) {
+          throw new Error('required status checks pending');
+        }
+        return '';
+      },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.stage, 'auto-queued');
+    assert.equal(res.autoQueued, true);
+    assert.equal(res.baseBranch, 'release/2.x');
+    assert.equal(res.prUrl, 'https://github.com/acme/demo/pull/99');
+    assert.deepEqual(ghCalls[0].slice(0, 6), ['pr', 'create', '--base', 'release/2.x', '--head', 'chore/archive-demo-feat']);
+    assert.deepEqual(ghCalls[1], ['pr', 'merge', 'https://github.com/acme/demo/pull/99', '--squash', '--delete-branch', '--match-head-commit', sha]);
+    assert.deepEqual(ghCalls[2], ['pr', 'merge', 'https://github.com/acme/demo/pull/99', '--auto', '--squash', '--delete-branch', '--match-head-commit', sha]);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(bare, { recursive: true, force: true });
   }
 });
