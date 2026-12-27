@@ -2,6 +2,15 @@
 
 All notable changes to `@akjamie/agentic-sdlc` are documented in this file.
 
+## [2.8.1] - 2026-12-27 — Isolated Auto-Merge Archive PRs & Single-Session Fixes
+
+### Fixed
+- **Isolated archive PRs with always auto-merge (`src/commands/archive.js`)**: `asdlc archive` (and `auto-archive` inside `asdlc new`) no longer commits directly to protected target branches. It now creates an isolated `chore/archive-<slug>` branch from `origin/<targetBranch>` (resolved from explicit `--target-branch` -> `.openspec.yaml` `targetBranch` -> default branch), enforces a strict `openspec/**` / `AGENTS.md` allowlist, opens a PR targeting that exact `targetBranch`, and always attempts auto-merge for any risk level (L0–L3) using `--match-head-commit` (falling back to `--auto` when required status checks are pending).
+- **Single-session `evidence-binding` and `review-credential` fixes (`src/commands/verify.js`)**:
+  - Prefer DAG ledger validation only when both `runner-events.jsonl` and `tasks.yaml` exist; otherwise validate `single-session.json` (still fail-closed when neither `tasks.yaml` nor `single-session.json` is present).
+  - Allow a metadata-only suffix commit between `ss.headSha` and `HEAD` when the diff touches only `.sdd/changes/<slug>/**` or `openspec/changes/<slug>/.openspec.yaml`.
+- **`spec/*` branch protection (`src/run/single-session.js`)**: `ensureSingleSessionBranch` now switches off `spec/*` branches into `impl/<slug>` before running single-session implementation.
+
 ## [2.8.0] - 2026-12-26 — Default Single-Session Runner (3–4x Faster Inner Loop)
 
 ### Added
