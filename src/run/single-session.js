@@ -11,6 +11,8 @@ import {
   runReviewFixLoop,
 } from './harness.js';
 import { runTrustedTestInWorktree } from './testing.js';
+import { assess } from '../assess/index.js';
+import { isPureDocChange } from '../assess/rules/builtin.js';
 import { stageImplementationChanges } from '../commands/pr.js';
 
 const MAX_SPEC_PROMPT_CHARS = 16000;
@@ -276,10 +278,39 @@ export async function runSingleSessionChange({
   }
 
   // Deterministic outer-loop test verification (runs once; goal mode gets up to 2 self-heal rounds).
+  // Fail-closed exemption: genuine L0 pure-doc changes (no code, no governance files) skip the
+  // full-repo trusted test suite so pre-existing baseline red tests cannot trigger unrelated edits.
+  // The independent review loop (Player != Referee) still runs unconditionally.
+  const changedFromBase = (git(['diff', '--name-only', '--no-renames', `${baseRef}...HEAD`], repoRoot, { allowFail: true }) || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  let isPureDoc = false;
+  try {
+    const implAssessment = assess({
+      stage: 'impl',
+      changeId: slug,
+      changedFiles: changedFromBase,
+      repoRoot,
+      persist: false,
+    });
+    isPureDoc = isPureDocChange({ assessment: implAssessment, changedFiles: changedFromBase });
+  } catch {
+    isPureDoc = false;
+  }
+
   const isGoalMode = opts.runnerMode === 'goal';
   const maxTestHealRounds = isGoalMode ? 2 : 0;
   let testRun = null;
-  if (!opts.skipTests) {
+  let skippedTestsReason = null;
+  if (isPureDoc && !opts.skipTests) {
+    skippedTestsReason = 'pure_doc';
+    if (!opts.json && !opts.quiet) {
+      log.ok(`[${slug}] L0 pure-doc change: skipping full-repo trusted test suite (independent review still runs)`);
+    }
+    markTasksComplete(repoRoot, slug, runId);
+    afterHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || afterHead).trim();
+  } else if (!opts.skipTests) {
     for (let attempt = 0; attempt <= maxTestHealRounds; attempt += 1) {
       if (!opts.json && !opts.quiet) {
         log.step(`[${slug}] Running deterministic trusted test suite${attempt > 0 ? ` (after heal ${attempt}/${maxTestHealRounds})` : ''}...`);
@@ -411,6 +442,7 @@ export async function runSingleSessionChange({
     beforeHead,
     headSha: finalHead,
     testExitCode: testRun ? testRun.exitCode : null,
+    skippedTestsReason,
     reportDigest: testRun?.report?.reportDigest || null,
     commandHash: testRun?.commandHash || null,
     review: reviewLoop?.review

@@ -842,11 +842,13 @@ export function runVerify(changeId, opts = {}) {
           }
         }
       }
-      const testOk = ss?.testExitCode === 0 && Boolean(ss?.reportDigest) && Boolean(ss?.commandHash);
+      const pureDocSkip = pureDoc && ss?.skippedTestsReason === 'pure_doc';
+      const testOk = pureDocSkip || (ss?.testExitCode === 0 && Boolean(ss?.reportDigest) && Boolean(ss?.commandHash));
       const reviewOk = ss?.review?.verdict === 'APPROVE';
       if (matchesHead && testOk && reviewOk) {
         const suffixNote = metadataOnlySuffix ? ' (+ metadata-only commit)' : '';
-        add('evidence-binding', 'pass', `single-session verified (${ss.runId} · test digest + APPROVE @ ${ss.headSha.slice(0, 8)}${suffixNote})`);
+        const modeNote = pureDocSkip ? 'pure-doc review' : 'test digest';
+        add('evidence-binding', 'pass', `single-session verified (${ss.runId} · ${modeNote} + APPROVE @ ${ss.headSha.slice(0, 8)}${suffixNote})`);
         sddState = { review: ss.review, run: { integrationBranch: metadataOnlySuffix ? ss.headSha : head } };
       } else if (!matchesHead) {
         add('evidence-binding', 'fail', `single-session evidence is stale (recorded ${String(ss?.headSha || '').slice(0, 8)}, current ${headCommit.slice(0, 8)})`);
