@@ -1331,6 +1331,7 @@ export async function executeApply(changeId, opts = {}) {
     const preFixBranch = startBranch;
     const sddSnapshot = snapshotChangeSddState(prRepoRoot, prSlug);
     let fixOk = false;
+    let fixCommitted = false;
     try {
     await invokeHarness({
       harness: hCfg.harness,
@@ -1405,6 +1406,7 @@ export async function executeApply(changeId, opts = {}) {
     const prTasksYamlPath = resolveTasksYamlPath(prRepoRoot, prSlug);
     const parsedPrTasks = exists(prTasksYamlPath) ? parseTasksYaml(readText(prTasksYamlPath)) : { ok: false };
     const prFixRunId = `pr-fix-${Date.now()}`;
+    fixCommitted = true;
     log.step(`[PR #${prRef}] Running independent review via ${hCfg.reviewHarness} (${hCfg.reviewModel || 'default'})...`);
     const currentFixRef = (git(['rev-parse', '--abbrev-ref', 'HEAD'], prRepoRoot, { allowFail: true }) || '').trim();
     const reviewLoop = await runReviewFixLoop({
@@ -1599,7 +1601,9 @@ export async function executeApply(changeId, opts = {}) {
       if (!fixOk) {
         const currentHead = headSha(prRepoRoot);
         const dirtyNow = (git(['status', '--porcelain', '-uall'], prRepoRoot, { allowFail: true }) || '').trim();
-        if (currentHead && currentHead !== preFixHead) {
+        if (fixCommitted && currentHead && currentHead !== preFixHead && !dirtyNow) {
+          log.warn(`[PR #${prRef}] Preserved committed fix at ${String(currentHead).slice(0, 8)} (failure occurred after fix was committed, during review/verification).`);
+        } else if (currentHead && currentHead !== preFixHead) {
           const canRollback = git(['merge-base', '--is-ancestor', preFixHead, 'HEAD'], prRepoRoot, { allowFail: true }) !== null;
           if (canRollback) {
             git(['reset', '--hard', preFixHead], prRepoRoot, { allowFail: true });
