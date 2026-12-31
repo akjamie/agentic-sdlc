@@ -1465,6 +1465,17 @@ export function buildReviewVerdictRepairPrompt(rawReviewText = '') {
   ].join('\n');
 }
 
+export const REVIEW_PREVIEW_EXCLUDES = [
+  ':(exclude)package-lock.json',
+  ':(exclude)pnpm-lock.yaml',
+  ':(exclude)yarn.lock',
+  ':(exclude)openspec/changes/*/risk-history.jsonl',
+  ':(exclude)openspec/changes/*/risk-assessment.yaml',
+  ':(exclude)openspec/changes/*/intake/**',
+  ':(exclude)openspec/changes/*/explore.md',
+  ':(exclude)openspec/changes/*/clarifications.md',
+];
+
 export async function invokeReviewSession({
   harness,
   model = null,
@@ -1499,9 +1510,7 @@ export async function invokeReviewSession({
     `${baseRef}...${integrationBranch}`,
     '--',
     '.',
-    ':(exclude)package-lock.json',
-    ':(exclude)pnpm-lock.yaml',
-    ':(exclude)yarn.lock',
+    ...REVIEW_PREVIEW_EXCLUDES,
   ], repoRoot, { allowFail: true }) || diffText;
   const inlineDiff = previewDiff.length > REVIEW_INLINE_DIFF_MAX_CHARS
     ? previewDiff.slice(0, REVIEW_INLINE_DIFF_MAX_CHARS)
@@ -1541,8 +1550,8 @@ export async function invokeReviewSession({
       '```',
       '',
       truncated
-        ? `Inline diff preview (truncated to ${REVIEW_INLINE_DIFF_MAX_CHARS} of ${previewDiff.length} chars; lockfiles excluded — read ${fullDiffFilePath} for the full diff):`
-        : 'Diff:',
+        ? `Inline diff preview (truncated to ${REVIEW_INLINE_DIFF_MAX_CHARS} of ${previewDiff.length} chars; lockfiles & noisy change metadata excluded — read ${fullDiffFilePath} for the full diff):`
+        : 'Diff (lockfiles & noisy change metadata excluded from inline preview; full diff at ' + fullDiffFilePath + '):',
       '```diff',
       inlineDiff,
       '```',
