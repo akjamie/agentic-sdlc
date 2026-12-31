@@ -29,11 +29,19 @@ export function parseSpecAcceptanceCriteria(specText) {
   return acs;
 }
 
+// UI detection must be conservative: a false positive injects UI implementation tasks
+// into non-UI (e.g. docs-only or backend) changes. Bare common words such as "Component"
+// or "Visual" are NOT signals (architecture docs use them constantly); require either a
+// UI-specific heading or an explicit UI-state / responsive-breakpoint phrase.
+const UI_DESIGN_HEADING_RE = /^#{1,6}[ \t]+[^\n]*\b(?:UI\/UX|Visual|Responsive|Breakpoints?)\b/im;
+const UI_DESIGN_PHRASE_RE = /\b(?:Loading\s+Skeleton|Empty\s+State|responsive\s+breakpoints?)\b/i;
+const UI_SPEC_RE = /(Playwright|responsive\s+breakpoint|Empty,\s*Loading,\s*Error)/i;
+
 function hasUiSurface(designText, specEntries) {
-  if (designText && /(UI\/UX|Visual|Breakpoints|Loading\s+Skeleton|Empty\s+State|Component)/i.test(designText)) {
+  if (designText && (UI_DESIGN_HEADING_RE.test(designText) || UI_DESIGN_PHRASE_RE.test(designText))) {
     return true;
   }
-  return specEntries.some(({ content }) => /(Playwright|responsive\s+breakpoint|Empty,\s*Loading,\s*Error)/i.test(content));
+  return specEntries.some(({ content }) => UI_SPEC_RE.test(content));
 }
 
 /**

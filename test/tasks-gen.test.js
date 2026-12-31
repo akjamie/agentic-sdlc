@@ -84,3 +84,53 @@ test('WP1 applyGuard: auto-generates tasks.md in L1 Single-PR when missing, and 
   assert.equal(exit, 0);
   assert.ok(fs.existsSync(path.join(cdir, 'tasks.md')));
 });
+
+test('WP1 generateTasksFromSpecs: docs/architecture design mentioning "Component(s)"/"component flow" does NOT inject UI foundation tasks', () => {
+  const slug = 'docs-only';
+  const repo = initTmpRepo(slug);
+  const cdir = path.join(repo, 'openspec', 'changes', slug);
+
+  fs.writeFileSync(path.join(cdir, 'specs', 'auth', 'spec.md'), [
+    '### Requirement: Structured design documentation set',
+    '- [ ] AC1: Index and numbered docs exist (test: test/design-docs.test.ts)',
+  ].join('\n'));
+  // Real-world false positive: architecture prose with generic words that the old regex treated as UI signals
+  fs.writeFileSync(path.join(cdir, 'design.md'), [
+    '# Technical Design',
+    '## Documentation Architecture',
+    '| Doc | Questions |',
+    '| 02-architecture | Components, boundaries, flows |',
+    'Each doc has a Mermaid diagram: context/topology, component flow, state machine.',
+    'Component names at the logical boundary level are allowed.',
+    'Visual style of the Mermaid diagrams is left to the author.',
+  ].join('\n'));
+
+  const res = generateTasksFromSpecs(repo, slug);
+  assert.equal(res.generated, true);
+  assert.equal(res.uiTasksIncluded, false);
+  assert.equal(res.taskCount, 1);
+  const tasksText = fs.readFileSync(path.join(cdir, 'tasks.md'), 'utf8');
+  assert.doesNotMatch(tasksText, /UI\/UX Foundation|\[UI\/DESIGN\]|\[UI\/COMPONENTS\]/);
+  assert.match(tasksText, /\[SLICE\] Structured design documentation set: satisfy AC1/);
+});
+
+test('WP1 generateTasksFromSpecs: explicit UI signals (heading, phrase, spec-level Playwright) still inject UI foundation tasks', () => {
+  const cases = [
+    { name: 'heading-responsive', design: '# D\n## Responsive Layout\nGrid rules.\n', spec: '' },
+    { name: 'phrase-breakpoints', design: '# D\nMust support responsive breakpoints for mobile.\n', spec: '' },
+    { name: 'spec-playwright', design: '# D\nBackend only prose.\n', spec: '\nVisual checks run with Playwright snapshots.\n' },
+  ];
+  for (const c of cases) {
+    const slug = `ui-${c.name}`;
+    const repo = initTmpRepo(slug);
+    const cdir = path.join(repo, 'openspec', 'changes', slug);
+    fs.writeFileSync(path.join(cdir, 'specs', 'auth', 'spec.md'), [
+      '### Requirement: Screen',
+      '- [ ] AC1: Renders (test: test/screen.test.js)',
+      c.spec,
+    ].join('\n'));
+    fs.writeFileSync(path.join(cdir, 'design.md'), c.design);
+    const res = generateTasksFromSpecs(repo, slug);
+    assert.equal(res.uiTasksIncluded, true, `expected UI tasks for case ${c.name}`);
+  }
+});
