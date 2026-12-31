@@ -1455,6 +1455,33 @@ export async function executeApply(changeId, opts = {}) {
       }
     }
 
+    // Refresh single-session.json after an APPROVED pr-fix review so verify's
+    // evidence-binding check reflects the newly reviewed commit instead of the
+    // pre-fix SHA. Only updates an already-existing single-session record.
+    const prFixSsPath = path.join(sddChangeDir(prRepoRoot, prSlug), 'single-session.json');
+    if (exists(prFixSsPath)) {
+      try {
+        const prevSs = JSON.parse(readText(prFixSsPath));
+        const reviewedHead = headSha(prRepoRoot);
+        if (prevSs && typeof prevSs === 'object' && reviewedHead) {
+          const refreshed = {
+            ...prevSs,
+            headSha: reviewedHead,
+            runId: prFixRunId,
+            review: {
+              verdict: 'APPROVE',
+              headSha: reviewedHead,
+              harness: reviewLoop.review?.harness || hCfg.reviewHarness,
+              model: reviewLoop.review?.model || hCfg.reviewModel || null,
+            },
+            updatedBy: 'pr-fix',
+            finishedAt: new Date().toISOString(),
+          };
+          writeText(prFixSsPath, `${JSON.stringify(refreshed, null, 2)}\n`);
+        }
+      } catch { /* non-fatal; verify will report exact evidence state */ }
+    }
+
     log.step(`[PR #${prRef}] Running verification gates...`);
     // openingPr: true keeps pre-push verify read-only (no risk metadata / tree writes).
     const verifyResults = [];
