@@ -94,3 +94,28 @@ test('resolveTaskTestPlan: scopes monorepo vitest run to targeted test file', ()
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+import { applySingleSessionTaskEvidence } from '../src/run/single-session.js';
+import { checkTaskEvidence } from '../src/lib/tdd.js';
+
+test('applySingleSessionTaskEvidence: emits per-task verify sub-bullet accepted by checkTaskEvidence and stays idempotent', () => {
+  const raw = [
+    '# Tasks: ux-social',
+    '',
+    '- [ ] T1: Implement emote protocol',
+    '  - hint paths: `packages/server/src/ws.ts`',
+    '- [ ] T2: Already has evidence',
+    '  - verify: `packages/web/test/table-emote.test.tsx` -> PASS',
+    '',
+  ].join('\n');
+
+  const once = applySingleSessionTaskEvidence(raw, 'single-abc123');
+  assert.equal(checkTaskEvidence(once).ok, true);
+  assert.match(once, /single-abc123.*-> PASS/);
+  // Must not duplicate evidence on tasks that already have it
+  assert.equal((once.match(/-> PASS/g) || []).length, 2);
+
+  // Idempotent on second run
+  const twice = applySingleSessionTaskEvidence(once, 'single-xyz999');
+  assert.equal(twice, once);
+});

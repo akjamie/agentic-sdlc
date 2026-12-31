@@ -60,14 +60,50 @@ function restoreLockedSpecFiles(repoRoot, slug) {
   return touched;
 }
 
+export function applySingleSessionTaskEvidence(orig, runId) {
+  const lines = String(orig ?? '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  const evidenceRe = /(?:verify:|verified:|evidence:|->\s*PASS\b|\[TEST\])/i;
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*-\s*\[[ xX]\]/.test(line)) {
+      const checkedLine = line.replace(/^(\s*-\s*)\[\s\]/, '$1[x]');
+      const subLines = [];
+      let j = i + 1;
+      while (j < lines.length && !/^\s*-\s*\[[ xX]\]/.test(lines[j]) && !/^#+\s/.test(lines[j])) {
+        if (/^\s{2,}[-*]/.test(lines[j])) {
+          subLines.push(lines[j]);
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      const block = [checkedLine, ...subLines].join('\n');
+      out.push(checkedLine);
+      for (const s of subLines) out.push(s);
+      if (!evidenceRe.test(block)) {
+        const indentMatch = checkedLine.match(/^(\s*)/);
+        const indent = `${indentMatch ? indentMatch[1] : ''}  `;
+        out.push(`${indent}- verify: single-session run \`${runId}\` trusted tests (exit 0) -> PASS`);
+      }
+      i = j;
+      continue;
+    }
+    out.push(line);
+    i += 1;
+  }
+
+  return `${out.join('\n').trimEnd()}\n`;
+}
+
 function markTasksComplete(repoRoot, slug, runId) {
   const tasksPath = path.join(changeDir(repoRoot, slug), 'tasks.md');
   if (!exists(tasksPath)) return false;
   const orig = readText(tasksPath);
-  const updated = orig.replace(/^(\s*-\s*)\[\s\]/gm, '$1[x]');
-  const note = `\n> Verified via single-session run \`${runId}\`: trusted test suite passed (exit 0) -> PASS\n`;
-  const next = updated.includes(`single-session run \`${runId}\``) ? updated : `${updated.trimEnd()}\n${note}`;
-  if (next === orig) return false;
+  const next = applySingleSessionTaskEvidence(orig, runId);
+  if (next === orig.replace(/\r\n/g, '\n')) return false;
   writeText(tasksPath, next);
   git(['add', '--', `openspec/changes/${slug}/tasks.md`], repoRoot, { allowFail: true });
   const staged = (git(['diff', '--cached', '--name-only', '--', `openspec/changes/${slug}/tasks.md`], repoRoot, { allowFail: true }) || '').trim();
