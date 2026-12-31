@@ -1773,6 +1773,18 @@ export async function runReviewFixLoop({
         return { ok: false, rounds: round, reason: 'fix_dirty_worktree_before_test', dirtyPaths: fixDirtyPaths.slice(0, 10), review };
       }
 
+      const fixChangedTests = (git(['diff', '--name-only', '--no-renames', `${baseRef}...HEAD`], wt.worktreePath, { allowFail: true }) || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((f) => f && isTestFile(f));
+      const fixTestPlan = !testCommandOverride && fixChangedTests.length > 0
+        ? resolveTaskTestPlan({
+            repoRoot,
+            worktreePath: wt.worktreePath,
+            baseRef,
+            changedTestFiles: fixChangedTests,
+          })
+        : null;
       const testRun = await runTrustedTestInWorktree({
         repoRoot,
         worktreePath: wt.worktreePath,
@@ -1783,6 +1795,8 @@ export async function runReviewFixLoop({
         commandOverride: testCommandOverride,
         requireClean: true,
         ignorePrefixes: inPlaceIgnore,
+        steps: fixTestPlan?.steps || null,
+        allowUnstructured: fixTestPlan?.allowUnstructured ?? null,
       });
       if (!testRun.report.passed) {
         fixFailureReason = `trusted test failed: exit_${testRun.exitCode}`;

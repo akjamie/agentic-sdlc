@@ -607,7 +607,8 @@ export async function runSingleSessionChange({
     log.ok(`[${slug}] Single-session completed in ${(durationMs / 1000).toFixed(1)}s · review: APPROVE (${result.headSha.slice(0, 8)})`);
     log.info(`  timing: ${formatPhaseTimings(phaseTimings, durationMs)}`);
   } else {
-    log.warn(`[${slug}] Single-session finished with review verdict: ${reviewLoop?.review?.verdict || 'UNKNOWN'}`);
+    const reasonSuffix = reviewLoop?.reason ? ` (reason: ${reviewLoop.reason})` : '';
+    log.warn(`[${slug}] Single-session finished with review verdict: ${reviewLoop?.review?.verdict || 'UNKNOWN'}${reasonSuffix}`);
     log.info(`  timing: ${formatPhaseTimings(phaseTimings, durationMs)}`);
     log.hint(`next: inspect logs under .sdd/changes/${slug}/runs/${runId}/`);
   }
