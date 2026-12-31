@@ -3,7 +3,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Option } from 'commander';
 import { exists, readText, writeText, upsertYamlKey } from '../lib/fs.js';
-import { changeDir, openspecDir, resolveRepoRoot, resolveTasksYamlPath, sddRunDir } from '../lib/paths.js';
+import { changeDir, openspecDir, resolveRepoRoot, resolveTasksYamlPath, sddChangeDir, sddRunDir } from '../lib/paths.js';
 import { requireRepo, toChangeSlug, requireAgentRuntime, jsonOut } from '../lib/cliutil.js';
 import { lastCommitTouching, git, gitPush, resolveDefaultBranch, headSha } from '../lib/git.js';
 import { fail } from '../lib/errors.js';
