@@ -37,3 +37,60 @@ test('findOutOfScopeHealFiles: flags runtime files outside Impact envelope while
   // Empty Impact envelope does not falsely reject files
   assert.deepEqual(findOutOfScopeHealFiles(changed, { slug: 'docs-only', impactPaths: [] }), []);
 });
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { collectSingleSessionTargetTests } from '../src/run/single-session.js';
+import { resolveTaskTestPlan } from '../src/run/test-plan.js';
+
+test('collectSingleSessionTargetTests: merges changed test files and spec (test:) mappings, filters missing files', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-ss-targets-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'packages', 'server', 'test'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'packages', 'server', 'test', 'design-docs.test.ts'), 'test\n');
+    fs.writeFileSync(path.join(tmp, 'packages', 'server', 'test', 'extra.test.ts'), 'test\n');
+
+    const targets = collectSingleSessionTargetTests({
+      repoRoot: tmp,
+      specsText: [
+        '- [ ] AC1: docs exist (test: packages/server/test/design-docs.test.ts)',
+        '- [ ] AC2: missing (test: packages/server/test/does-not-exist.test.ts)',
+      ].join('\n'),
+      changedFiles: [
+        'docs/design/README.md',
+        'packages/server/test/design-docs.test.ts',
+        'packages/server/test/extra.test.ts',
+      ],
+    });
+    assert.deepEqual(targets, [
+      'packages/server/test/design-docs.test.ts',
+      'packages/server/test/extra.test.ts',
+    ]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveTaskTestPlan: scopes monorepo vitest run to targeted test file', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-ss-plan-'));
+  try {
+    const pkgDir = path.join(tmp, 'packages', 'server');
+    fs.mkdirSync(path.join(pkgDir, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ name: 'root', scripts: { test: 'npm test --workspaces' } }));
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'server', scripts: { test: 'vitest run' } }));
+    fs.writeFileSync(path.join(pkgDir, 'test', 'design-docs.test.ts'), 'test\n');
+
+    const plan = resolveTaskTestPlan({
+      repoRoot: tmp,
+      worktreePath: tmp,
+      baseRef: 'HEAD',
+      changedTestFiles: ['packages/server/test/design-docs.test.ts'],
+    });
+    assert.equal(plan.source, 'workspace-auto');
+    assert.equal(plan.steps.length, 1);
+    assert.match(plan.steps[0].command, /design-docs\.test\.ts/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -11,6 +11,8 @@ import {
   runReviewFixLoop,
 } from './harness.js';
 import { runTrustedTestInWorktree } from './testing.js';
+import { resolveTaskTestPlan } from './test-plan.js';
+import { isTestFile } from '../lib/tdd.js';
 import { assess } from '../assess/index.js';
 import { isPureDocChange } from '../assess/rules/builtin.js';
 import { stageImplementationChanges } from '../commands/pr.js';
@@ -229,6 +231,23 @@ export function buildSingleSessionHealPrompt({ slug, exitCode, tail, impactPaths
   return lines.join('\n');
 }
 
+export function collectSingleSessionTargetTests({ repoRoot = null, specsText = '', changedFiles = [] } = {}) {
+  const candidates = new Set();
+  for (const f of changedFiles || []) {
+    const norm = String(f || '').replace(/\\/g, '/').trim();
+    if (norm && isTestFile(norm)) candidates.add(norm);
+  }
+  const specRe = /\(test:\s*([^)]+?)\s*\)/gi;
+  let m;
+  while ((m = specRe.exec(String(specsText || ''))) !== null) {
+    const raw = m[1].trim().replace(/\\/g, '/');
+    if (raw) candidates.add(raw);
+  }
+  return Array.from(candidates)
+    .filter((rel) => !repoRoot || exists(path.join(repoRoot, rel)))
+    .sort();
+}
+
 export async function runSingleSessionChange({
   repoRoot,
   slug,
@@ -312,8 +331,26 @@ export async function runSingleSessionChange({
     afterHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || afterHead).trim();
   } else if (!opts.skipTests) {
     for (let attempt = 0; attempt <= maxTestHealRounds; attempt += 1) {
+      const currentChanged = (git(['diff', '--name-only', '--no-renames', `${baseRef}...HEAD`], repoRoot, { allowFail: true }) || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const targetTestFiles = opts.fullTests
+        ? []
+        : collectSingleSessionTargetTests({ repoRoot, specsText: ctx.specsText, changedFiles: currentChanged });
+      const scopedPlan = targetTestFiles.length > 0
+        ? resolveTaskTestPlan({
+            repoRoot,
+            worktreePath: repoRoot,
+            baseRef,
+            changedTestFiles: targetTestFiles,
+          })
+        : null;
+      const scopeLabel = scopedPlan && scopedPlan.source !== 'trusted-fallback'
+        ? `scoped trusted tests (${scopedPlan.source}: ${scopedPlan.coveredTestFiles?.length || targetTestFiles.length} file(s))`
+        : 'deterministic trusted test suite';
       if (!opts.json && !opts.quiet) {
-        log.step(`[${slug}] Running deterministic trusted test suite${attempt > 0 ? ` (after heal ${attempt}/${maxTestHealRounds})` : ''}...`);
+        log.step(`[${slug}] Running ${scopeLabel}${attempt > 0 ? ` (after heal ${attempt}/${maxTestHealRounds})` : ''}...`);
       }
       testRun = await runTrustedTestInWorktree({
         repoRoot,
@@ -324,6 +361,8 @@ export async function runSingleSessionChange({
         signal,
         requireClean: true,
         ignorePrefixes: inPlaceIgnore,
+        steps: scopedPlan?.steps || null,
+        allowUnstructured: scopedPlan?.allowUnstructured ?? null,
       });
       if (testRun.report.passed) break;
       if (attempt >= maxTestHealRounds || signal?.aborted) break;
