@@ -333,6 +333,7 @@ export async function runChangeDag(changeId, opts = {}) {
           '.asdlc/',
           '.sdd/**/runner-events.jsonl',
           '.sdd/**/dag-state.json',
+  '.sdd/**/single-session.json',
           '.sdd/**/runs/',
           '.sdd/**/tasks.yaml',
           `openspec/changes/${slug}/risk-assessment.yaml`,

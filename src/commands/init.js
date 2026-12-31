@@ -142,6 +142,7 @@ export function initRepo(opts = {}) {
     '.asdlc/',
     '.sdd/**/runner-events.jsonl',
     '.sdd/**/dag-state.json',
+  '.sdd/**/single-session.json',
     '.sdd/**/runs/',
     // Node.js / TypeScript / Frontend
     'node_modules/',
