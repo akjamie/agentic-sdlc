@@ -234,3 +234,35 @@ export function isTestOrDocFile(filePath = '') {
   return TEST_AND_DOC_PATTERNS.some((p) => p.test(norm));
 }
 
+/**
+ * Fail-closed check for whether a change qualifies for the L0 pure-doc exemption
+ * (waiving BDD/AC->test mapping and TDD evidence in favor of lightweight review).
+ * Requires:
+ *  1) Assessment level is strictly L0 with explicit doc evaluation evidence (`V1_AI_DOC_EVALUATION`),
+ *  2) No security (v2) or topology (v3) signals fired,
+ *  3) If substantive changedFiles are provided, EVERY substantive file is a pure L0 doc file
+ *     and NONE matches `HARD_GOV_PLANE` (AGENTS.md, skills, workflows, harness.lock, etc.).
+ */
+export function isPureDocChange({ assessment = null, changedFiles = [] } = {}) {
+  if (!assessment || assessment.risk?.level !== 'L0') return false;
+  const v1 = assessment.vectors?.v1_intent;
+  const v2 = assessment.vectors?.v2_security;
+  const v3 = assessment.vectors?.v3_topology;
+  if (!v1 || v1.level !== 'L0') return false;
+  const hasDocEval = Array.isArray(v1.evidence) && v1.evidence.some((e) => e.id === 'V1_AI_DOC_EVALUATION');
+  if (!hasDocEval) return false;
+  if (v2 && v2.no_signal === false) return false;
+  if (v3 && v3.no_signal === false) return false;
+
+  const govRule = HARD_RULES.find((r) => r.id === 'HARD_GOV_PLANE');
+  const substantive = (changedFiles || [])
+    .map((f) => String(f).replace(/\\/g, '/'))
+    .filter((f) => !isChangeMetadataFile(f));
+
+  for (const file of substantive) {
+    if (govRule && govRule.patterns.some((p) => p.test(file))) return false;
+    if (!isPureL0File(file)) return false;
+  }
+  return true;
+}
+

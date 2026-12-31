@@ -17,6 +17,7 @@ import { classifyPR } from '../lib/prtype.js';
 import { isSinglePrLevel, requiresHumanReview, readChangeLevel, readEffectiveLevel } from '../lib/level.js';
 import { resolveWorkflowMode } from '../lib/config.js';
 import { assess, renderCheckSummary, loadRiskHistory } from '../assess/index.js';
+import { isPureDocChange } from '../assess/rules/builtin.js';
 import { checkTestPresence, checkTaskEvidence, isTestFile } from '../lib/tdd.js';
 import { runTests, parseSpecAcceptanceCriteria } from './test.js';
 import { verdictOf, reviewedShaOf, hasBlockingFindings } from './lint.js';
@@ -776,9 +777,15 @@ export function runVerify(changeId, opts = {}) {
   const scopeCreep = checkScopeCreep(cdir, slug, changedFiles, { isSinglePr, specFiles });
   add('scope-creep-guard', scopeCreep.ok ? 'pass' : 'fail', scopeCreep.detail);
 
+  const pureDoc = isPureDocChange({ assessment, changedFiles });
+
   if (exists(tasksPath)) {
-    const evidence = checkTaskEvidence(readText(tasksPath));
-    add('tdd-evidence', evidence.ok ? 'pass' : 'fail', evidence.detail);
+    if (pureDoc) {
+      add('tdd-evidence', 'skip', 'L0 pure-doc change (no code/TDD evidence required)');
+    } else {
+      const evidence = checkTaskEvidence(readText(tasksPath));
+      add('tdd-evidence', evidence.ok ? 'pass' : 'fail', evidence.detail);
+    }
   }
 
   let sddState = null;
@@ -855,13 +862,17 @@ export function runVerify(changeId, opts = {}) {
     add('evidence-binding', 'fail', 'runner-events.jsonl exists but tasks.yaml is missing');
   }
 
-  const { rules } = readLintConfig(repoRoot);
-  const findings = [];
-  for (const file of specFiles) {
-    for (const fnd of lintSpecText(readText(path.join(cdir, 'specs', file)), { repoRoot, rules })) findings.push({ ...fnd, file });
+  if (pureDoc) {
+    add('BDD + acceptance criteria', 'skip', 'L0 pure-doc change (review only; no BDD/AC test mapping required)');
+  } else {
+    const { rules } = readLintConfig(repoRoot);
+    const findings = [];
+    for (const file of specFiles) {
+      for (const fnd of lintSpecText(readText(path.join(cdir, 'specs', file)), { repoRoot, rules })) findings.push({ ...fnd, file });
+    }
+    const blockers = countBlockers(findings);
+    add('BDD + acceptance criteria', blockers === 0 ? 'pass' : 'fail', blockers === 0 ? `${findings.length} advisory finding(s)` : `${blockers} blocker(s)`);
   }
-  const blockers = countBlockers(findings);
-  add('BDD + acceptance criteria', blockers === 0 ? 'pass' : 'fail', blockers === 0 ? `${findings.length} advisory finding(s)` : `${blockers} blocker(s)`);
 
   if (opts.skipOpenspec) {
     add('openspec-validate', 'skip', '--skip-openspec');

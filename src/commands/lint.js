@@ -5,6 +5,7 @@ import { requireRepo, toChangeSlug, readLintConfig, jsonOut } from '../lib/cliut
 import { lintSpecText, countBlockers } from '../lib/speclint.js';
 import { assess } from '../assess/index.js';
 import { resolveWorkflowMode } from '../lib/config.js';
+import { isPureDocChange } from '../assess/rules/builtin.js';
 import { log } from '../lib/log.js';
 import { printGateReport } from '../lib/tui.js';
 import { recordEvent, getChangeIteration, writeGitHubStepSummary } from '../lib/telemetry.js';
@@ -214,15 +215,17 @@ export function runLint(changeId, opts = {}) {
     currLvl = lvlMatch ? lvlMatch[1].toUpperCase() : null;
   }
   const agentAssessPath = path.join(cdir, '.agent-assess.json');
+  let specAssessment = null;
   if (currLvl || exists(agentAssessPath) || exists(path.join(cdir, 'risk-history.jsonl'))) {
     const resolvedMode = resolveWorkflowMode({ cliMode: opts.mode, repoRoot });
-    const assessment = assess({
+    specAssessment = assess({
       stage: 'spec',
       changeId: slug,
       repoRoot,
       mode: resolvedMode,
       persist: true
     });
+    const assessment = specAssessment;
     const effectiveLevel = assessment.risk.level;
     if (exists(metaPath) && currLvl !== effectiveLevel) {
       let metaText = readText(metaPath);
@@ -237,24 +240,29 @@ export function runLint(changeId, opts = {}) {
     add('governance level', 'pass', `${effectiveLevel} (${assessment.governance.workflow_mode})`);
   }
 
-  const { rules } = readLintConfig(repoRoot);
-  const findings = [];
-  for (const file of specFiles) {
-    // Spec stage: check the AC->test MAPPING exists, but not that the test file
-    // exists yet (the test is written during implementation; `asdlc verify`
-    // enforces existence).
-    for (const fnd of lintSpecText(readText(path.join(cdir, 'specs', file)), { rules })) findings.push({ ...fnd, file });
+  const pureDoc = isPureDocChange({ assessment: specAssessment });
+  if (pureDoc) {
+    add('BDD + acceptance criteria', 'skip', 'L0 pure-doc change (review only; no BDD/AC test mapping required)');
+  } else {
+    const { rules } = readLintConfig(repoRoot);
+    const findings = [];
+    for (const file of specFiles) {
+      // Spec stage: check the AC->test MAPPING exists, but not that the test file
+      // exists yet (the test is written during implementation; `asdlc verify`
+      // enforces existence).
+      for (const fnd of lintSpecText(readText(path.join(cdir, 'specs', file)), { rules })) findings.push({ ...fnd, file });
+    }
+    const blockers = countBlockers(findings);
+    let bddDetail = blockers === 0 ? `${findings.length} advisory finding(s)` : `${blockers} blocker(s)`;
+    if (blockers > 0) {
+      const list = findings
+        .map((f) => `${f.code}: ${f.message}${f.location ? ` (${f.location})` : ''}`)
+        .slice(0, 5);
+      const overflow = findings.length > 5 ? ` (+${findings.length - 5} more)` : '';
+      bddDetail = `${blockers} blocker(s) [${list.join('; ')}${overflow}] (see docs/spec-format.md)`;
+    }
+    add('BDD + acceptance criteria', blockers === 0 ? 'pass' : 'fail', bddDetail);
   }
-  const blockers = countBlockers(findings);
-  let bddDetail = blockers === 0 ? `${findings.length} advisory finding(s)` : `${blockers} blocker(s)`;
-  if (blockers > 0) {
-    const list = findings
-      .map((f) => `${f.code}: ${f.message}${f.location ? ` (${f.location})` : ''}`)
-      .slice(0, 5);
-    const overflow = findings.length > 5 ? ` (+${findings.length - 5} more)` : '';
-    bddDetail = `${blockers} blocker(s) [${list.join('; ')}${overflow}] (see docs/spec-format.md)`;
-  }
-  add('BDD + acceptance criteria', blockers === 0 ? 'pass' : 'fail', bddDetail);
 
   const tasksYamlPath = resolveTasksYamlPath(repoRoot, slug);
   const hasTasksYaml = exists(tasksYamlPath);
