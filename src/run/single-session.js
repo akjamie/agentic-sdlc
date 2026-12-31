@@ -161,6 +161,72 @@ function collectChangeContext(repoRoot, slug) {
  * - 1 deterministic trusted test run
  * - 1 independent review loop (Player != Referee preserved)
  */
+function globToRegExp(pattern) {
+  const norm = String(pattern || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  let re = '^';
+  for (let i = 0; i < norm.length; i += 1) {
+    const ch = norm[i];
+    if (ch === '*') {
+      if (norm[i + 1] === '*') {
+        re += '.*';
+        i += 1;
+        if (norm[i + 1] === '/') i += 1;
+      } else {
+        re += '[^/]*';
+      }
+    } else if (ch === '?') {
+      re += '[^/]';
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      re += `\\${ch}`;
+    } else {
+      re += ch;
+    }
+  }
+  if (norm.endsWith('/')) re += '.*';
+  return new RegExp(`${re}$`, 'i');
+}
+
+export function findOutOfScopeHealFiles(changedFiles = [], { slug = '', impactPaths = [] } = {}) {
+  if (!Array.isArray(impactPaths) || impactPaths.length === 0) return [];
+  const allowPrefixes = [
+    slug ? `openspec/changes/${slug}/` : null,
+    '.sdd/',
+    '.asdlc/',
+  ].filter(Boolean);
+  const matchers = impactPaths.map((p) => globToRegExp(p));
+
+  const out = [];
+  for (const raw of changedFiles) {
+    const f = String(raw || '').replace(/\\/g, '/').trim();
+    if (!f) continue;
+    if (allowPrefixes.some((pfx) => f.startsWith(pfx))) continue;
+    if (matchers.some((re) => re.test(f))) continue;
+    out.push(f);
+  }
+  return Array.from(new Set(out));
+}
+
+export function buildSingleSessionHealPrompt({ slug, exitCode, tail, impactPaths = [] }) {
+  const lines = [
+    `The deterministic trusted test suite failed (exit ${exitCode}) for change '${slug}'.`,
+    'Fix ONLY root causes introduced by this change without weakening/deleting tests or editing locked files under openspec/.',
+  ];
+  if (Array.isArray(impactPaths) && impactPaths.length > 0) {
+    lines.push('Allowed file scope (Impact envelope — DO NOT edit files outside this list):');
+    for (const p of impactPaths) lines.push(`- ${p}`);
+  }
+  lines.push(
+    'If a failing test is a pre-existing baseline failure unrelated to this change, DO NOT modify unrelated runtime/source files to force it green — stop immediately and report it.',
+    'Commit your fix cleanly.',
+    '',
+    'Failure output (tail):',
+    '```',
+    tail,
+    '```',
+  );
+  return lines.join('\n');
+}
+
 export async function runSingleSessionChange({
   repoRoot,
   slug,
@@ -231,6 +297,7 @@ export async function runSingleSessionChange({
       if (testRun.report.passed) break;
       if (attempt >= maxTestHealRounds || signal?.aborted) break;
 
+      const preHealHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
       const tail = `${testRun.stdout || ''}\n${testRun.stderr || ''}`.trim().slice(-2000);
       if (!opts.json && !opts.quiet) {
         log.warn(`[${slug}] Trusted test failed (exit ${testRun.exitCode}); invoking goal-mode repair ${attempt + 1}/${maxTestHealRounds}...`);
@@ -239,16 +306,12 @@ export async function runSingleSessionChange({
         harness: hCfg.harness,
         role: 'impl',
         model: hCfg.implModel,
-        prompt: [
-          `The deterministic trusted test suite failed (exit ${testRun.exitCode}) for change '${slug}'.`,
-          'Fix the root cause without weakening/deleting tests or editing locked files under openspec/.',
-          'Commit your fix cleanly.',
-          '',
-          'Failure output (tail):',
-          '```',
+        prompt: buildSingleSessionHealPrompt({
+          slug,
+          exitCode: testRun.exitCode,
           tail,
-          '```',
-        ].join('\n'),
+          impactPaths: ctx.impactPaths,
+        }),
         cwd: repoRoot,
         sessionId: implOut?.sessionId || null,
         logPath: path.join(runDir, `single-session-heal-${attempt + 1}.log`),
@@ -258,6 +321,34 @@ export async function runSingleSessionChange({
       restoreLockedSpecFiles(repoRoot, slug);
       commitCleanImplementation(repoRoot, `fix(${slug}): repair single-session test failure (round ${attempt + 1})`);
       afterHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+
+      if (preHealHead && afterHead && preHealHead !== afterHead) {
+        const healChanged = (git(['diff', '--name-only', `${preHealHead}..${afterHead}`], repoRoot, { allowFail: true }) || '')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const outOfScope = findOutOfScopeHealFiles(healChanged, { slug, impactPaths: ctx.impactPaths });
+        if (outOfScope.length > 0) {
+          const result = {
+            exitCode: 1,
+            runId,
+            slug,
+            status: 'scope_violation',
+            beforeHead,
+            headSha: afterHead,
+            outOfScopeFiles: outOfScope,
+            sessionId: implOut?.sessionId || null,
+            durationMs: Date.now() - startedAt,
+          };
+          if (opts.json) {
+            jsonOut(result);
+          } else {
+            log.error(`[${slug}] Goal-mode repair modified file(s) outside Impact scope: ${outOfScope.join(', ')}`);
+            log.hint(`next: revert out-of-scope edits (e.g. git revert ${afterHead.slice(0, 7)}) — pre-existing baseline failures must not be fixed inside this change.`);
+          }
+          return result;
+        }
+      }
     }
 
     if (!testRun?.report?.passed) {
