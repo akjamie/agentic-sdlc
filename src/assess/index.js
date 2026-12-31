@@ -72,7 +72,15 @@ export function assess({
     // 1. Evaluate Three Risk Vectors
     const v1 = evaluateV1Intent({ requirement: effectiveReq, changedFiles, changeType, agentContext: effectiveAgentContext, stage });
     const v2 = evaluateV2Security({ requirement: effectiveReq, changedFiles, repoRoot, baseRef: effectiveBase, fileSemantics });
-    const v3 = evaluateV3Topology({ requirement: effectiveReq, changedFiles, repoRoot, changeId, baseRef: effectiveBase, fileSemantics });
+    const v3 = evaluateV3Topology({
+      requirement: effectiveReq,
+      changedFiles,
+      repoRoot,
+      changeId,
+      baseRef: effectiveBase,
+      fileSemantics,
+      isPureDocIntent: Boolean(v1.aiJudgment?.is_pure_doc)
+    });
 
     // Inferred or provided Change Type
     const effectiveType = changeType || v1.inferredType || 'change';

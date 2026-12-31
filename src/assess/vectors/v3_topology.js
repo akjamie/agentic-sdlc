@@ -4,7 +4,22 @@ import { HARD_RULES, isTestOrDocFile, isChangeMetadataFile } from '../rules/buil
 import { getGraphTopologyMetrics } from '../../lib/graphify.js';
 import { analyzeFileSemantics, batchAnalyzeFileSemantics } from '../semantics.js';
 
-export function evaluateV3Topology({ requirement = '', changedFiles = [], repoRoot = null, changeId = null, baseRef = null, fileSemantics = null } = {}) {
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isHubExplicitlyNamedInReq(hubFile, reqLower) {
+  if (!reqLower) return false;
+  const hub = String(hubFile).replace(/\\/g, '/').toLowerCase();
+  const base = path.basename(hub);
+  // Leading: not glued to an identifier char (blocks "myfs.js"), but "/" or "./" prefixes are fine
+  // so partial paths ("server/src/auth.ts") match. Trailing: not followed by identifier char or ".ext"
+  // so sentence-ending periods ("update auth.ts.") still count as an explicit mention (fail-safe).
+  const wrap = (token) => new RegExp(`(?<![a-z0-9_-])${escapeRegExp(token)}(?![a-z0-9_-])(?!\\.[a-z0-9])`, 'i');
+  return wrap(hub).test(reqLower) || wrap(base).test(reqLower);
+}
+
+export function evaluateV3Topology({ requirement = '', changedFiles = [], repoRoot = null, changeId = null, baseRef = null, fileSemantics = null, isPureDocIntent = false } = {}) {
   const req = String(requirement || '').toLowerCase();
   const evidence = [];
   const unresolved = [];
@@ -144,7 +159,9 @@ export function evaluateV3Topology({ requirement = '', changedFiles = [], repoRo
                     const matched = directHitFiles !== null
                       ? (directHitFiles.has(hubFile) || startLabels.has(hubFile) || startLabels.has(baseName))
                       : (queryContent.includes(hubFile) || queryContent.includes(baseName));
-                    if (matched) {
+                    // Guard against fuzzy keyword false positives on pure-doc tasks (e.g. "key design docs"
+                    // hitting auth.ts via "key"): require explicit file mention in requirement text.
+                    if (matched && (!isPureDocIntent || isHubExplicitlyNamedInReq(hubFile, req))) {
                       hitHubs.push({ file: hubFile, inDegree: inDeg });
                     }
                   }

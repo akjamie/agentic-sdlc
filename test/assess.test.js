@@ -587,3 +587,79 @@ test('verify: local runVerify includes uncommitted working-tree docker-compose.y
   }
 });
 
+test('assess: pure-doc explore.md fuzzy hub hits do not false-escalate to L2, while explicit file mentions and impl edits still escalate', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asdlc-doc-hub-guard-'));
+  try {
+    writeGraphFixture(tmp);
+    const changeId = 'doc-hub-guard-test';
+    const cdir = path.join(tmp, 'openspec', 'changes', changeId);
+    fs.mkdirSync(cdir, { recursive: true });
+
+    const bfsDirectHitExplore = `# Explore: ${changeId}
+
+## Query: generate key design docs this project
+
+Graph: 55 nodes, 52 edges | Traversal: BFS depth=2 | Start: ['exists()'] | 26 nodes found
+NODE exists() [src=src/lib/fs.js community=1]
+`;
+    fs.writeFileSync(path.join(cdir, 'explore.md'), bfsDirectHitExplore);
+
+    // 1. Fuzzy keyword hit on pure-doc task ("key design docs") -> MUST NOT escalate to L2
+    const recFuzzyDoc = assess({
+      stage: 'new',
+      changeId,
+      requirement: 'generate key design docs for this project and put them under /docs',
+      repoRoot: tmp,
+      persist: false
+    });
+    assert.equal(recFuzzyDoc.risk.level, 'L0');
+    assert.ok(!recFuzzyDoc.vectors.v3_topology.evidence.some((e) => e.id === 'V3_GRAPHIFY_GOD_NODE'));
+
+    // 2. Substring trap ("myfs.js") must NOT match hub "fs.js"
+    const recSubstringDoc = assess({
+      stage: 'new',
+      changeId,
+      requirement: 'generate design docs for myfs.js helper usage',
+      repoRoot: tmp,
+      persist: false
+    });
+    assert.equal(recSubstringDoc.risk.level, 'L0');
+    assert.ok(!recSubstringDoc.vectors.v3_topology.evidence.some((e) => e.id === 'V3_GRAPHIFY_GOD_NODE'));
+
+    // 3. Explicit hub filename in requirement ("update fs.js") -> MUST STILL escalate to L2
+    const recExplicitHub = assess({
+      stage: 'new',
+      changeId,
+      requirement: 'generate design docs and update fs.js behavior',
+      repoRoot: tmp,
+      persist: false
+    });
+    assert.equal(recExplicitHub.risk.level, 'L2');
+    assert.ok(recExplicitHub.vectors.v3_topology.evidence.some((e) => e.id === 'V3_GRAPHIFY_GOD_NODE'));
+
+    // 3b. Sentence-ending period and partial-path mentions must still count as explicit (fail-safe)
+    for (const req of [
+      'generate design docs and then update fs.js.',
+      'generate design docs covering lib/fs.js, plus notes',
+      'generate design docs (see ./src/lib/fs.js)'
+    ]) {
+      const r = assess({ stage: 'new', changeId, requirement: req, repoRoot: tmp, persist: false });
+      assert.equal(r.risk.level, 'L2', `expected L2 for: ${req}`);
+    }
+
+    // 4. Physical changedFiles touching hub at impl stage -> MUST ALWAYS escalate to L2
+    const recImplHub = assess({
+      stage: 'impl',
+      changeId,
+      requirement: 'generate key design docs for this project and put them under /docs',
+      changedFiles: ['src/lib/fs.js'],
+      repoRoot: tmp,
+      persist: false
+    });
+    assert.equal(recImplHub.risk.level, 'L2');
+    assert.ok(recImplHub.vectors.v3_topology.evidence.some((e) => e.id === 'V3_GRAPHIFY_GOD_NODE'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
