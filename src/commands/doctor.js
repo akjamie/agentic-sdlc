@@ -13,6 +13,7 @@ import { resolveHarnessConfig } from '../lib/config.js';
 import { probeHarnessSync, probeHarnessRoundTrip } from '../run/harness.js';
 import { jsonOut, toChangeSlug } from '../lib/cliutil.js';
 import { validateChangeContracts, repairChangeState } from '../lib/contracts.js';
+import { checkHarnessDrift } from '../lib/harness-lock.js';
 
 // Environment + setup health. Exit non-zero only on a critical failure
 // (no OpenSpec project, or the managed schema is not installed / is overridden).
@@ -99,6 +100,9 @@ export function doctor(opts = {}) {
 
     const gstatus = graphStatus(repoRoot);
     add('knowledge graph', gstatus === 'fresh' ? 'pass' : 'warn', gstatus);
+
+    const drift = checkHarnessDrift(repoRoot);
+    add('harness lock', drift.status === 'up-to-date' ? 'pass' : 'warn', drift.detail);
 
     gi = path.join(repoRoot, '.gitignore');
     ignored = exists(gi) && readText(gi).split(/\r?\n/).some((l) => l.trim() === GITIGNORE_LINE);

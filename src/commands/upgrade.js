@@ -143,7 +143,7 @@ export function upgradeSchema() {
 
 import { installGlobalSkills } from './skills.js';
 
-export function runUpgrade(opts = {}) {
+export async function runUpgrade(opts = {}) {
   log.info('=== Upgrading Agentic SDLC Toolchain ===');
   log.info('');
 
@@ -160,7 +160,7 @@ export function runUpgrade(opts = {}) {
       installGlobalSkills(opts);
     } else {
       if (exists(openspecDir(repoRoot))) {
-        updateRepo({ repoRoot, ...opts });
+        await updateRepo({ repoRoot, ...opts });
       } else {
         upgradeSkills(repoRoot);
       }
@@ -191,7 +191,10 @@ export function register(program) {
     .option('--no-skills', 'skip refreshing skills')
     .option('--no-doctor', 'skip running post-upgrade doctor check')
     .option('--repo-root <path>')
-    .action((opts) => {
-      process.exitCode = runUpgrade(opts);
+    .option('--target <branch>', 'target integration branch for the harness update PR')
+    .option('--no-pr', 'commit harness updates on isolated branch without pushing or opening a PR')
+    .option('-y, --yes', 'skip interactive confirmation prompts')
+    .action(async (opts) => {
+      process.exitCode = await runUpgrade(opts);
     });
 }

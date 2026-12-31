@@ -45,12 +45,14 @@ export const HARD_RULES = [
     patterns: [
       /(^|\/)AGENTS\.md$/i,
       /(^|\/)(CLAUDE|GEMINI)\.md$/i,
-      /(^|\/)\.github\/(copilot-instructions|prompts)\//i,
+      /(^|\/)\.github\/(copilot-instructions|prompts|skills)\//i,
       /(^|\/)assets\/commands\//i,
       /(^|\/)\.sdd\/policy\.yaml$/i,
       /(^|\/)\.sdlc\//i,
+      /(^|\/)\.asdlc\/harness\.lock$/i,
       /(^|\/)openspec\/config\.yaml$/i,
-      /(^|\/)(assets|\.agents)\/skills\/.*SKILL\.md$/i
+      /(^|\/)(assets|\.agents)\/skills\/.*SKILL\.md$/i,
+      /(^|\/)\.agents\/workflows\//i
     ],
     summary: 'Modifies core Agent governance constitution or agent instructions'
   },

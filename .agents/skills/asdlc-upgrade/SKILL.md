@@ -22,6 +22,30 @@ asdlc upgrade
 - `--no-graphify`: Skip upgrading Graphify.
 - `--no-schema`: Skip refreshing the BU-managed schema.
 - `--no-doctor`: Skip the post-upgrade health check.
+- `--target <branch>`: Target integration branch for the isolated harness update PR.
+- `--no-pr`: Commit harness updates on an isolated branch without pushing or opening a PR.
+- `-y, --yes`: Skip interactive target branch confirmation.
+
+---
+
+## Governance Rule: Never Mix Harness Updates into Spec/Impl PRs
+
+> [!IMPORTANT]
+> **IDE agents MUST NOT** manually copy or commit `.agents/`, `.github/skills/`, `.github/prompts/`, `AGENTS.md` routing blocks, or `.asdlc/harness.lock` into an active `spec/*` or `feat/*` branch.
+> Always run `asdlc update` (which uses an isolated git worktree rooted at the target integration branch and opens a dedicated `chore/asdlc-update-v<ver>` PR labeled `asdlc:harness-update`).
+
+```powershell
+# Refresh local graphify KB + open an isolated harness update PR
+asdlc update
+
+# Explicit target branch (e.g. GitFlow develop or v2)
+asdlc update --target develop
+
+# Commit on isolated branch only (no push / PR)
+asdlc update --no-pr
+```
+
+Target branch precedence: `--target` > `openspec/config.yaml` (`targetBranch`/`defaultBranch`) > `.asdlc/harness.lock` (`targetBranch`) > `origin/HEAD` (or `main`/`master`). If unresolved in non-TTY mode, `asdlc update` fails closed and never falls back to a `spec/*` or `feat/*` branch.
 
 ---
 

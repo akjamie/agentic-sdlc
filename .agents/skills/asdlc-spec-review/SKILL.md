@@ -152,6 +152,7 @@ Format the comment body strictly as (keeping the hidden `<!-- asdlc:review-round
 ## 🤖 AI Spec Review — `<CHANGE_ID>`
 
 > **Reviewer**: AI Independent Spec Reviewer (`asdlc-spec-review`)
+> **Skill Version**: `<cliVersion from .asdlc/harness.lock or asdlc --version>`
 > **Commit SHA**: <headRefOid>
 > **Verdict**: ✅ APPROVE | 🔴 NEEDS_REVISION
 
