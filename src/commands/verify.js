@@ -836,7 +836,8 @@ export function runVerify(changeId, opts = {}) {
             .filter(Boolean);
           const sddPrefix = `.sdd/changes/${slug}/`;
           const metaPrefix = `openspec/changes/${slug}/.openspec.yaml`;
-          if (between.length > 0 && between.every((p) => p.startsWith(sddPrefix) || p === metaPrefix)) {
+          const tasksPrefix = `openspec/changes/${slug}/tasks.md`;
+          if (between.length > 0 && between.every((p) => p.startsWith(sddPrefix) || p === metaPrefix || p === tasksPrefix)) {
             matchesHead = true;
             metadataOnlySuffix = true;
           }
