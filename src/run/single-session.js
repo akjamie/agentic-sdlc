@@ -10,7 +10,7 @@ import {
   invokeHarness,
   runReviewFixLoop,
 } from './harness.js';
-import { runTrustedTestInWorktree, resolveTrustedTestCommand } from './testing.js';
+import { runTrustedTestInWorktree, resolveTrustedTestCommand, isWorktreeClean } from './testing.js';
 import { resolveTaskTestPlan, computePlanCommandHash } from './test-plan.js';
 import {
   getTreeSha,
@@ -362,14 +362,15 @@ export async function runSingleSessionChange({
       const useTestCache = !opts.fullTests && !process.env.CI;
       let cacheKey = null;
       let treeSha = null;
-      if (useTestCache) {
+      let cacheCmdHash = null;
+      if (useTestCache && isWorktreeClean(repoRoot, { ignorePrefixes: inPlaceIgnore })) {
         try {
           treeSha = getTreeSha(repoRoot, 'HEAD');
-          const cmdHash = scopedPlan?.steps?.length
+          cacheCmdHash = scopedPlan?.steps?.length
             ? computePlanCommandHash(scopedPlan.steps)
             : resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath: repoRoot }).commandHash;
-          if (treeSha && cmdHash) {
-            cacheKey = buildDeterministicTestCacheKey({ treeSha, commandHash: cmdHash, scope: cacheScope });
+          if (treeSha && cacheCmdHash) {
+            cacheKey = buildDeterministicTestCacheKey({ treeSha, commandHash: cacheCmdHash, scope: cacheScope });
             const cached = readCachedTestResult(repoRoot, cacheKey);
             if (cached) {
               phaseTimings.testsLabel = 'cached';
@@ -377,7 +378,7 @@ export async function runSingleSessionChange({
                 exitCode: 0,
                 stdout: '',
                 stderr: '',
-                commandHash: cached.commandHash || cmdHash,
+                commandHash: cached.commandHash || cacheCmdHash,
                 report: { passed: true, reportDigest: cached.reportDigest || null },
               };
               if (!opts.json && !opts.quiet) {
@@ -413,7 +414,7 @@ export async function runSingleSessionChange({
               passed: true,
               scope: cacheScope,
               treeSha,
-              commandHash: testRun.commandHash,
+              commandHash: cacheCmdHash || testRun.commandHash,
               reportDigest: testRun.report?.reportDigest || null,
             });
           } catch { /* cache write is best-effort */ }
