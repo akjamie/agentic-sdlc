@@ -10,8 +10,15 @@ import {
   invokeHarness,
   runReviewFixLoop,
 } from './harness.js';
-import { runTrustedTestInWorktree } from './testing.js';
-import { resolveTaskTestPlan } from './test-plan.js';
+import { runTrustedTestInWorktree, resolveTrustedTestCommand } from './testing.js';
+import { resolveTaskTestPlan, computePlanCommandHash } from './test-plan.js';
+import {
+  getTreeSha,
+  buildDeterministicTestCacheKey,
+  readCachedTestResult,
+  writeCachedTestResult,
+  formatPhaseTimings,
+} from './test-cache.js';
 import { isTestFile } from '../lib/tdd.js';
 import { assess } from '../assess/index.js';
 import { isPureDocChange } from '../assess/rules/builtin.js';
@@ -258,6 +265,7 @@ export async function runSingleSessionChange({
   signal = null,
 }) {
   const startedAt = Date.now();
+  const phaseTimings = { implMs: 0, testsMs: 0, healMs: 0, reviewMs: 0, testsLabel: '' };
   const runId = `single-${Date.now().toString(36)}`;
   const runDir = sddRunDir(repoRoot, slug, runId);
   ensureDir(runDir);
@@ -291,7 +299,8 @@ export async function runSingleSessionChange({
   commitCleanImplementation(repoRoot, `feat(${slug}): implement change via single-session runner`);
 
   let afterHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
-  const implElapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+  phaseTimings.implMs = Date.now() - startedAt;
+  const implElapsedSec = (phaseTimings.implMs / 1000).toFixed(1);
   if (!opts.json && !opts.quiet) {
     log.ok(`[${slug}] Single-session impl completed in ${implElapsedSec}s (${afterHead.slice(0, 8)})`);
   }
@@ -349,9 +358,40 @@ export async function runSingleSessionChange({
       const scopeLabel = scopedPlan && scopedPlan.source !== 'trusted-fallback'
         ? `scoped trusted tests (${scopedPlan.source}: ${scopedPlan.coveredTestFiles?.length || targetTestFiles.length} file(s))`
         : 'deterministic trusted test suite';
+      const cacheScope = scopedPlan && scopedPlan.source !== 'trusted-fallback' ? 'scoped' : 'full';
+      const useTestCache = !opts.fullTests && !process.env.CI;
+      let cacheKey = null;
+      let treeSha = null;
+      if (useTestCache) {
+        try {
+          treeSha = getTreeSha(repoRoot, 'HEAD');
+          const cmdHash = scopedPlan?.steps?.length
+            ? computePlanCommandHash(scopedPlan.steps)
+            : resolveTrustedTestCommand(repoRoot, { baseRef, worktreePath: repoRoot }).commandHash;
+          if (treeSha && cmdHash) {
+            cacheKey = buildDeterministicTestCacheKey({ treeSha, commandHash: cmdHash, scope: cacheScope });
+            const cached = readCachedTestResult(repoRoot, cacheKey);
+            if (cached) {
+              phaseTimings.testsLabel = 'cached';
+              testRun = {
+                exitCode: 0,
+                stdout: '',
+                stderr: '',
+                commandHash: cached.commandHash || cmdHash,
+                report: { passed: true, reportDigest: cached.reportDigest || null },
+              };
+              if (!opts.json && !opts.quiet) {
+                log.ok(`[${slug}] Reused cached test result (tree ${treeSha.slice(0, 7)}, ${cacheScope})`);
+              }
+              break;
+            }
+          }
+        } catch { /* cache lookup is best-effort; fall through to execution */ }
+      }
       if (!opts.json && !opts.quiet) {
         log.step(`[${slug}] Running ${scopeLabel}${attempt > 0 ? ` (after heal ${attempt}/${maxTestHealRounds})` : ''}...`);
       }
+      const testStart = Date.now();
       testRun = await runTrustedTestInWorktree({
         repoRoot,
         worktreePath: repoRoot,
@@ -364,7 +404,22 @@ export async function runSingleSessionChange({
         steps: scopedPlan?.steps || null,
         allowUnstructured: scopedPlan?.allowUnstructured ?? null,
       });
-      if (testRun.report.passed) break;
+      phaseTimings.testsMs += Date.now() - testStart;
+      phaseTimings.testsLabel = cacheScope;
+      if (testRun.report.passed) {
+        if (useTestCache && cacheKey) {
+          try {
+            writeCachedTestResult(repoRoot, cacheKey, {
+              passed: true,
+              scope: cacheScope,
+              treeSha,
+              commandHash: testRun.commandHash,
+              reportDigest: testRun.report?.reportDigest || null,
+            });
+          } catch { /* cache write is best-effort */ }
+        }
+        break;
+      }
       if (attempt >= maxTestHealRounds || signal?.aborted) break;
 
       const preHealHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
@@ -372,6 +427,7 @@ export async function runSingleSessionChange({
       if (!opts.json && !opts.quiet) {
         log.warn(`[${slug}] Trusted test failed (exit ${testRun.exitCode}); invoking goal-mode repair ${attempt + 1}/${maxTestHealRounds}...`);
       }
+      const healStart = Date.now();
       implOut = await invokeHarness({
         harness: hCfg.harness,
         role: 'impl',
@@ -388,9 +444,36 @@ export async function runSingleSessionChange({
         signal,
         adapterOverride,
       });
+      phaseTimings.healMs += Date.now() - healStart;
       restoreLockedSpecFiles(repoRoot, slug);
       commitCleanImplementation(repoRoot, `fix(${slug}): repair single-session test failure (round ${attempt + 1})`);
       afterHead = (git(['rev-parse', 'HEAD'], repoRoot, { allowFail: true }) || '').trim();
+
+      // Strict STOP on 1-round no-progress (Plan B): if repair produced zero code changes
+      // (e.g. pre-existing baseline failures outside scope), stop cleanly instead of burning another round.
+      if (preHealHead && afterHead && preHealHead === afterHead) {
+        const durationMs = Date.now() - startedAt;
+        const result = {
+          exitCode: 1,
+          runId,
+          slug,
+          status: 'no_progress',
+          beforeHead,
+          headSha: afterHead,
+          sessionId: implOut?.sessionId || null,
+          durationMs,
+          timings: phaseTimings,
+          testExitCode: testRun?.exitCode ?? 1,
+        };
+        if (opts.json) {
+          jsonOut(result);
+        } else {
+          log.error(`[${slug}] Stopped: goal-mode repair made no progress (0 file changes in round ${attempt + 1}/${maxTestHealRounds}).`);
+          log.info(`  timing: ${formatPhaseTimings(phaseTimings, durationMs)}`);
+          log.hint(`next: inspect ${path.join(runDir, `single-session-heal-${attempt + 1}.log`)} — likely a pre-existing baseline failure.`);
+        }
+        return result;
+      }
 
       if (preHealHead && afterHead && preHealHead !== afterHead) {
         const healChanged = (git(['diff', '--name-only', `${preHealHead}..${afterHead}`], repoRoot, { allowFail: true }) || '')
@@ -454,6 +537,7 @@ export async function runSingleSessionChange({
   if (!opts.json && !opts.quiet) {
     log.step(`[${slug}] Running independent review via ${hCfg.reviewHarness} (${hCfg.reviewModel || 'default'})...`);
   }
+  const reviewStart = Date.now();
   const reviewLoop = await runReviewFixLoop({
     implHarness: hCfg.harness,
     implModel: hCfg.implModel,
@@ -469,6 +553,7 @@ export async function runSingleSessionChange({
     implAdapterOverride: adapterOverride,
     reviewAdapterOverride: adapterOverride,
   });
+  phaseTimings.reviewMs = Date.now() - reviewStart;
 
   const approved = reviewLoop?.review?.verdict === 'APPROVE';
   const durationMs = Date.now() - startedAt;
@@ -512,14 +597,17 @@ export async function runSingleSessionChange({
     evidencePath: approved ? evidencePath : null,
     review: reviewLoop?.review || null,
     reviewFixRounds: reviewLoop?.rounds || 0,
+    timings: phaseTimings,
   };
 
   if (opts.json) {
     jsonOut(result);
   } else if (approved) {
     log.ok(`[${slug}] Single-session completed in ${(durationMs / 1000).toFixed(1)}s · review: APPROVE (${result.headSha.slice(0, 8)})`);
+    log.info(`  timing: ${formatPhaseTimings(phaseTimings, durationMs)}`);
   } else {
     log.warn(`[${slug}] Single-session finished with review verdict: ${reviewLoop?.review?.verdict || 'UNKNOWN'}`);
+    log.info(`  timing: ${formatPhaseTimings(phaseTimings, durationMs)}`);
     log.hint(`next: inspect logs under .sdd/changes/${slug}/runs/${runId}/`);
   }
   return result;
