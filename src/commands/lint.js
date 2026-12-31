@@ -241,6 +241,7 @@ export function runLint(changeId, opts = {}) {
   }
 
   const pureDoc = isPureDocChange({ assessment: specAssessment });
+  let blockers = 0;
   if (pureDoc) {
     add('BDD + acceptance criteria', 'skip', 'L0 pure-doc change (review only; no BDD/AC test mapping required)');
   } else {
@@ -252,7 +253,7 @@ export function runLint(changeId, opts = {}) {
       // enforces existence).
       for (const fnd of lintSpecText(readText(path.join(cdir, 'specs', file)), { rules })) findings.push({ ...fnd, file });
     }
-    const blockers = countBlockers(findings);
+    blockers = countBlockers(findings);
     let bddDetail = blockers === 0 ? `${findings.length} advisory finding(s)` : `${blockers} blocker(s)`;
     if (blockers > 0) {
       const list = findings

@@ -864,6 +864,7 @@ export function runVerify(changeId, opts = {}) {
     add('evidence-binding', 'fail', 'runner-events.jsonl exists but tasks.yaml is missing');
   }
 
+  let blockers = 0;
   if (pureDoc) {
     add('BDD + acceptance criteria', 'skip', 'L0 pure-doc change (review only; no BDD/AC test mapping required)');
   } else {
@@ -872,7 +873,7 @@ export function runVerify(changeId, opts = {}) {
     for (const file of specFiles) {
       for (const fnd of lintSpecText(readText(path.join(cdir, 'specs', file)), { repoRoot, rules })) findings.push({ ...fnd, file });
     }
-    const blockers = countBlockers(findings);
+    blockers = countBlockers(findings);
     add('BDD + acceptance criteria', blockers === 0 ? 'pass' : 'fail', blockers === 0 ? `${findings.length} advisory finding(s)` : `${blockers} blocker(s)`);
   }
 
